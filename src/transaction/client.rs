@@ -151,6 +151,20 @@ impl Client {
         })
     }
 
+    /// Configure the Tokio runtime handle used for background store-liveness health-check loops.
+    ///
+    /// Call this immediately after constructing the client, before any store health checks run.
+    #[must_use]
+    pub fn with_liveness_runtime(self, handle: tokio::runtime::Handle) -> Self {
+        self.pd.set_liveness_runtime(handle);
+        self
+    }
+
+    /// Stop any running background store-liveness health-check loops.
+    pub fn shutdown_liveness(&self) {
+        self.pd.shutdown_liveness();
+    }
+
     /// Creates a new optimistic [`Transaction`].
     ///
     /// Use the transaction to issue requests like [`get`](Transaction::get) or

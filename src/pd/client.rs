@@ -277,6 +277,8 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     kv_client_cache: Arc<RwLock<HashMap<String, KvC::KvClient>>>,
     enable_codec: bool,
     region_cache: Arc<RegionCache<RetryClient<Cl>>>,
+    /// Optional Tokio runtime handle for [`StoreLiveness`] background health-check loops.
+    liveness_runtime: OnceLock<tokio::runtime::Handle>,
     /// See [`PdClient::store_liveness`]; built on first use.
     store_liveness: OnceLock<StoreLiveness>,
     /// See [`PdClient::lock_resolver_state`].
@@ -344,7 +346,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
             // the store itself.
             let region_cache = self.region_cache.clone();
             let kv_connect = self.kv_connect.clone();
-            StoreLiveness::with_store_probe(Arc::new(move |store_id| {
+            let liveness = StoreLiveness::with_store_probe(Arc::new(move |store_id| {
                 let region_cache = region_cache.clone();
                 let kv_connect = kv_connect.clone();
                 async move {
@@ -371,7 +373,11 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
                     ProbeOutcome::Liveness(kv_connect.check_liveness(&store.address).await)
                 }
                 .boxed()
-            }))
+            }));
+            match self.liveness_runtime.get().cloned() {
+                Some(handle) => liveness.with_runtime(handle),
+                None => liveness,
+            }
         }))
     }
 
@@ -477,10 +483,30 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             kv_connect: Arc::new(kv_connect(security_mgr)),
             enable_codec,
             region_cache: Arc::new(RegionCache::new(pd)),
+            liveness_runtime: OnceLock::new(),
             store_liveness: OnceLock::new(),
             lock_resolver: LockResolverState::default(),
             low_resolution_ts: LowResolutionTs::default(),
         })
+    }
+
+    /// Configure the Tokio runtime handle used for [`StoreLiveness`] background health-check
+    /// loops.
+    ///
+    /// Returns `true` if the handle was installed, or `false` if a handle was already set or
+    /// `store_liveness` has already been initialized.
+    pub fn set_liveness_runtime(&self, handle: tokio::runtime::Handle) -> bool {
+        if self.store_liveness.get().is_some() {
+            return false;
+        }
+        self.liveness_runtime.set(handle).is_ok()
+    }
+
+    /// Stop any running [`StoreLiveness`] background health-check loops.
+    pub fn shutdown_liveness(&self) {
+        if let Some(liveness) = self.store_liveness.get() {
+            liveness.shutdown();
+        }
     }
 
     async fn kv_client_for(&self, store: &metapb::Store) -> Result<KvC::KvClient> {
@@ -829,5 +855,46 @@ pub mod test {
         assert_eq!(ranges2.0, vec![make_key_range(k3, k4)]);
         assert_eq!(ranges3.1.id(), 3);
         assert_eq!(ranges3.0, vec![make_key_range(k5, k6)]);
+    }
+
+    #[tokio::test]
+    async fn test_set_liveness_runtime_and_shutdown() {
+        let client = pd_rpc_client().await;
+        // Safe to call shutdown before store_liveness is initialized.
+        client.shutdown_liveness();
+
+        let handle = tokio::runtime::Handle::current();
+        assert!(client.set_liveness_runtime(handle.clone()));
+        // Second attempt fails because OnceLock is already set.
+        assert!(!client.set_liveness_runtime(handle));
+        assert!(client.liveness_runtime.get().is_some());
+
+        // Populate store_liveness and verify shutdown_liveness stops it cleanly.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let liveness = client.store_liveness.get_or_init(|| {
+            StoreLiveness::with_timing_and_runtime(
+                Arc::new(move |_| {
+                    probe_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Some(Liveness::Unreachable) }.boxed()
+                }),
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(60),
+                client.liveness_runtime.get().cloned(),
+            )
+        });
+        assert_eq!(liveness.check(1).await, Liveness::Unreachable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        client.shutdown_liveness();
+        // After shutdown, check does not run additional probes.
+        assert_eq!(liveness.check(2).await, Liveness::Reachable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Setting runtime after store_liveness is already initialized returns false.
+        let client2 = pd_rpc_client().await;
+        client2.store_liveness.get_or_init(|| {
+            StoreLiveness::new(Arc::new(|_| async { Some(Liveness::Reachable) }.boxed()))
+        });
+        assert!(!client2.set_liveness_runtime(tokio::runtime::Handle::current()));
     }
 }
