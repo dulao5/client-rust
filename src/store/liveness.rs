@@ -75,6 +75,8 @@ struct Inner {
     probe: StoreProbe,
     timeout: Duration,
     interval: Duration,
+    runtime: Option<tokio::runtime::Handle>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     next_generation: AtomicU64,
     /// Only stores that are not reachable or have a probe in flight have an entry.
     stores: Mutex<HashMap<StoreId, Entry>>,
@@ -86,24 +88,31 @@ struct Entry {
     probe: Option<(u64, SharedProbe)>,
 }
 
+impl Drop for StoreLiveness {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl StoreLiveness {
     pub fn new(probe: LivenessProbe) -> StoreLiveness {
         StoreLiveness::with_timing(probe, STORE_LIVENESS_TIMEOUT, HEALTH_CHECK_INTERVAL)
     }
 
     pub(crate) fn with_store_probe(probe: StoreProbe) -> StoreLiveness {
-        StoreLiveness {
-            inner: Arc::new(Inner {
-                probe,
-                timeout: STORE_LIVENESS_TIMEOUT,
-                interval: HEALTH_CHECK_INTERVAL,
-                next_generation: AtomicU64::new(0),
-                stores: Mutex::new(HashMap::new()),
-            }),
-        }
+        StoreLiveness::from_parts(probe, STORE_LIVENESS_TIMEOUT, HEALTH_CHECK_INTERVAL, None)
     }
 
     pub fn with_timing(probe: LivenessProbe, timeout: Duration, interval: Duration) -> Self {
+        StoreLiveness::with_timing_and_runtime(probe, timeout, interval, None)
+    }
+
+    pub fn with_timing_and_runtime(
+        probe: LivenessProbe,
+        timeout: Duration,
+        interval: Duration,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Self {
         let wrapped: StoreProbe = Arc::new(move |store_id| {
             let fut = probe(store_id);
             async move {
@@ -117,15 +126,49 @@ impl StoreLiveness {
             }
             .boxed()
         });
+        StoreLiveness::from_parts(wrapped, timeout, interval, runtime)
+    }
+
+    fn from_parts(
+        probe: StoreProbe,
+        timeout: Duration,
+        interval: Duration,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Self {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         StoreLiveness {
             inner: Arc::new(Inner {
-                probe: wrapped,
+                probe,
                 timeout,
                 interval,
+                runtime,
+                shutdown_tx,
                 next_generation: AtomicU64::new(0),
                 stores: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Spawn recurring health-check loops on `handle` instead of the caller's Tokio runtime.
+    #[must_use]
+    pub fn with_runtime(mut self, handle: tokio::runtime::Handle) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.runtime = Some(handle);
+            return self;
+        }
+        let inner = self.inner.clone();
+        self.shutdown();
+        StoreLiveness::from_parts(
+            inner.probe.clone(),
+            inner.timeout,
+            inner.interval,
+            Some(handle),
+        )
+    }
+
+    /// Stop all running health-check loops promptly and prevent new loops from spawning.
+    pub fn shutdown(&self) {
+        self.inner.shutdown_tx.send_replace(true);
     }
 
     /// The cached state of a store (client-go `getLivenessState`): reachable unless a check
@@ -142,6 +185,10 @@ impl StoreLiveness {
     /// reachable, mark it so and start its health-check loop. Concurrent checks share one
     /// probe; a store already marked is not probed again (its loop is running).
     pub async fn check(&self, store_id: StoreId) -> Liveness {
+        if *self.inner.shutdown_tx.borrow() {
+            return self.get(store_id);
+        }
+
         let (generation, probe) = {
             let mut stores = self.inner.lock();
             let entry = stores.entry(store_id).or_insert(Entry {
@@ -170,7 +217,10 @@ impl StoreLiveness {
             if matches!(&entry.probe, Some((g, _)) if *g == generation) {
                 entry.probe = None;
                 if let ProbeOutcome::Liveness(liveness) = &result {
-                    if *liveness != Liveness::Reachable && entry.state == Liveness::Reachable {
+                    if *liveness != Liveness::Reachable
+                        && entry.state == Liveness::Reachable
+                        && !*self.inner.shutdown_tx.borrow()
+                    {
                         info!(
                             storeID = store_id,
                             liveness:? = liveness;
@@ -210,18 +260,36 @@ impl Inner {
     }
 
     /// client-go `startHealthCheckLoop`: probe the store every `interval` until it is
-    /// reachable again (or gone), then forget it. The loop holds the state weakly: it ends
-    /// with the cluster client.
+    /// reachable again (or gone), then forget it. The loop holds the state weakly and
+    /// observes `shutdown_tx` so it exits promptly on `shutdown()` or `Drop`.
     fn spawn_health_check_loop(self: &Arc<Self>, store_id: StoreId) {
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
         let weak = Arc::downgrade(self);
         let interval = self.interval;
-        tokio::spawn(async move {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let fut = async move {
             loop {
-                tokio::time::sleep(interval).await;
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *shutdown_rx.borrow() {
+                    return;
+                }
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                let result = inner.probe_once(store_id).await;
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    result = inner.probe_once(store_id) => result,
+                };
                 let mut stores = inner.lock();
                 let Some(entry) = stores.get_mut(&store_id) else {
                     return;
@@ -251,7 +319,15 @@ impl Inner {
                     ProbeOutcome::Liveness(liveness) => entry.state = liveness,
                 }
             }
-        });
+        };
+        match &self.runtime {
+            Some(handle) => {
+                handle.spawn(fut);
+            }
+            None => {
+                tokio::spawn(fut);
+            }
+        }
     }
 }
 
@@ -433,5 +509,146 @@ mod tests {
                 && r.kv("addr") == Some("127.0.0.1:20160")
                 && r.kv("state") == Some("removed")
         }));
+    }
+
+    #[test]
+    fn health_check_loop_runs_on_injected_runtime() {
+        let caller_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-liveness-caller")
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctrl_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-liveness-ctrl")
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let probe_calls = calls.clone();
+        let probe: LivenessProbe = Arc::new(move |_| {
+            let tx = tx.clone();
+            let call_idx = probe_calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let thread_name = std::thread::current().name().map(str::to_owned);
+                let _ = tx.send((call_idx, thread_name));
+                if call_idx == 0 {
+                    Some(Liveness::Unreachable)
+                } else {
+                    Some(Liveness::Reachable)
+                }
+            }
+            .boxed()
+        });
+
+        let liveness = Arc::new(
+            StoreLiveness::with_timing(probe, Duration::from_secs(1), Duration::from_millis(10))
+                .with_runtime(ctrl_rt.handle().clone()),
+        );
+
+        let liveness_for_caller = liveness.clone();
+        caller_rt.block_on(async move {
+            let check_res = tokio::spawn(async move { liveness_for_caller.check(1).await })
+                .await
+                .unwrap();
+            assert_eq!(check_res, Liveness::Unreachable);
+
+            let (first_idx, first_thread) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for initial probe")
+                .expect("probe channel closed");
+            assert_eq!(first_idx, 0);
+            assert_eq!(first_thread.as_deref(), Some("test-liveness-caller"));
+
+            let (loop_idx, loop_thread) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for background health-check probe")
+                .expect("probe channel closed");
+            assert_eq!(loop_idx, 1);
+            assert_eq!(loop_thread.as_deref(), Some("test-liveness-ctrl"));
+            assert_ne!(loop_thread, first_thread);
+
+            // Wait briefly for the loop to record Reachable and exit cleanly.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while liveness.get(1) != Liveness::Reachable {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "store did not transition back to Reachable"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            liveness.shutdown();
+        });
+
+        ctrl_rt.shutdown_timeout(Duration::from_secs(5));
+        caller_rt.shutdown_timeout(Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn shutdown_terminates_sleeping_loop_promptly_and_prevents_subsequent_probes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let probe: LivenessProbe = Arc::new(move |_| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            async { Some(Liveness::Unreachable) }.boxed()
+        });
+
+        let liveness =
+            StoreLiveness::with_timing(probe, Duration::from_secs(1), Duration::from_secs(60));
+        assert_eq!(liveness.check(1).await, Liveness::Unreachable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::weak_count(&liveness.inner), 1);
+
+        let start = std::time::Instant::now();
+        liveness.shutdown();
+        while Arc::weak_count(&liveness.inner) > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "health-check loop did not exit promptly after shutdown()"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent checks after shutdown do not invoke the probe or spawn new loops.
+        assert_eq!(liveness.check(1).await, Liveness::Unreachable);
+        assert_eq!(liveness.check(2).await, Liveness::Reachable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::weak_count(&liveness.inner), 0);
+    }
+
+    #[tokio::test]
+    async fn drop_terminates_sleeping_loop_promptly() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let probe: LivenessProbe = Arc::new(move |_| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            async { Some(Liveness::Unreachable) }.boxed()
+        });
+
+        let liveness =
+            StoreLiveness::with_timing(probe, Duration::from_secs(1), Duration::from_secs(60));
+        // Hold a strong reference to `inner` so `shutdown_tx` remains alive; only `Drop`
+        // signaling `shutdown()` can wake the 60s sleeping loop.
+        let inner_handle = liveness.inner.clone();
+        assert_eq!(liveness.check(1).await, Liveness::Unreachable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::weak_count(&inner_handle), 1);
+
+        let start = std::time::Instant::now();
+        drop(liveness);
+        while Arc::weak_count(&inner_handle) > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "health-check loop did not exit promptly on Drop"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
