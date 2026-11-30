@@ -1,14 +1,19 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::sync::atomic;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::debug;
 
 use super::apply_read_context;
+use super::execute_point_get;
+use super::OwnedReadContext;
 use super::Transaction;
+use super::TransactionOptions;
 use super::TransactionStatus;
 use crate::backoff::Backoff;
 use crate::metrics::BackoffType;
@@ -23,6 +28,7 @@ use crate::request::plan::is_grpc_error;
 use crate::request::plan::liveness_target;
 use crate::request::plan::not_leader_hint_is_unreachable;
 use crate::request::plan::GrpcErrorAction;
+use crate::request::plan::ReadTimeout;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
@@ -30,16 +36,793 @@ use crate::request::Plan;
 use crate::request::PlanBuilder;
 use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
-use crate::store::HasKeyErrors;
 use crate::store::HasRegionError;
+use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::MutationIterator;
-use crate::transaction::lowering::new_scan_request;
+use crate::transaction::requests::new_scan_request as raw_new_scan_request;
+use crate::transaction::resolve_locks_with_expiry;
+use crate::transaction::LockBackoff;
+use crate::transaction::ReadLockHints;
 use crate::BoundRange;
 use crate::Error;
 use crate::Key;
 use crate::KvPair;
 use crate::Result;
 use crate::Value;
+
+/// Options controlling a streaming transactional range scan ([`KVScanner`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Scan keys in descending order when `true` (covering `[lower_bound, upper_bound)`).
+    pub reverse: bool,
+    /// Number of pairs requested per page RPC. Values `<= 1` fall back to `256`.
+    pub batch_size: u32,
+    /// Return only keys (`ScanRequest.key_only`).
+    pub key_only: bool,
+    /// Sample step (`ScanRequest.sample_step`); skips `sample_step - 1` keys after each returned key.
+    pub sample_step: u32,
+    /// Skip filling TiKV block cache (`Context.not_fill_cache`).
+    pub not_fill_cache: bool,
+    /// Optional per-page scan read deadline (`Context.max_execution_duration_ms` and first-attempt
+    /// timeout). Unlike `get` / `batch_get`, scans default to `None` and do not inherit
+    /// `TransactionOptions::read_timeout` (matching client-go `scan.go:265`); set this explicitly
+    /// to enforce a per-page scan timeout.
+    pub read_timeout: Option<Duration>,
+    /// Task identifier forwarded in `Context.task_id`.
+    pub task_id: u64,
+    /// Resource group tag forwarded in `Context.resource_group_tag`.
+    pub resource_group_tag: Vec<u8>,
+    /// Resource group name forwarded in `Context.resource_control_context.resource_group_name`.
+    pub resource_group_name: String,
+    /// Optional override for `Context.priority` (falls back to `TransactionOptions::priority` when `None`).
+    pub priority: Option<kvrpcpb::CommandPri>,
+    /// Optional override for `Context.request_source` (falls back to `TransactionOptions::request_source` when `None`).
+    pub request_source: Option<String>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            reverse: false,
+            batch_size: SCANNER_BATCH_SIZE,
+            key_only: false,
+            sample_step: 0,
+            not_fill_cache: false,
+            read_timeout: None,
+            task_id: 0,
+            resource_group_tag: Vec::new(),
+            resource_group_name: String::new(),
+            priority: None,
+            request_source: None,
+        }
+    }
+}
+
+impl ScanOptions {
+    /// Create a default [`ScanOptions`] (forward scan, batch size 256).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set whether to scan in reverse (descending) key order.
+    #[must_use]
+    pub fn reverse(mut self, reverse: bool) -> Self {
+        self.reverse = reverse;
+        self
+    }
+
+    /// Set the scan batch size per page RPC (values `<= 1` fall back to `256`).
+    #[must_use]
+    pub fn batch_size(mut self, batch_size: u32) -> Self {
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Set whether TiKV may omit values (`ScanRequest.key_only`).
+    #[must_use]
+    pub fn key_only(mut self, key_only: bool) -> Self {
+        self.key_only = key_only;
+        self
+    }
+
+    /// Set `ScanRequest.sample_step`.
+    #[must_use]
+    pub fn sample_step(mut self, sample_step: u32) -> Self {
+        self.sample_step = sample_step;
+        self
+    }
+
+    /// Set `Context.not_fill_cache`.
+    #[must_use]
+    pub fn not_fill_cache(mut self, not_fill_cache: bool) -> Self {
+        self.not_fill_cache = not_fill_cache;
+        self
+    }
+
+    /// Set the first-attempt per-page scan timeout (`Context.max_execution_duration_ms`).
+    ///
+    /// Unlike `get` / `batch_get`, scans do not inherit `TransactionOptions::read_timeout`
+    /// (matching client-go `scan.go:265`) and default to `None` unless opted in here.
+    #[must_use]
+    pub fn read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.read_timeout = timeout.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// Set `Context.task_id`.
+    #[must_use]
+    pub fn task_id(mut self, task_id: u64) -> Self {
+        self.task_id = task_id;
+        self
+    }
+
+    /// Set `Context.resource_group_tag`.
+    #[must_use]
+    pub fn resource_group_tag(mut self, tag: impl Into<Vec<u8>>) -> Self {
+        self.resource_group_tag = tag.into();
+        self
+    }
+
+    /// Set `Context.resource_control_context.resource_group_name`.
+    #[must_use]
+    pub fn resource_group_name(mut self, name: impl Into<String>) -> Self {
+        self.resource_group_name = name.into();
+        self
+    }
+
+    /// Override `Context.priority` for this scan.
+    #[must_use]
+    pub fn priority(mut self, priority: Option<kvrpcpb::CommandPri>) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Override `Context.request_source` for this scan.
+    #[must_use]
+    pub fn request_source(mut self, source: Option<String>) -> Self {
+        self.request_source = source.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Return the normalized batch size (`256` when `batch_size <= 1`).
+    pub fn effective_batch_size(&self) -> u32 {
+        normalize_batch_size(self.batch_size)
+    }
+}
+
+/// Outcome of fetching one scan page via [`KVScanner::next_page`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageStatus {
+    /// A scan RPC executed (its page buffer may contain zero or more pairs).
+    Fetched {
+        /// Number of raw pairs returned by the RPC before bounds checks and per-pair lock handling.
+        raw_pairs: usize,
+        /// Whether additional page RPCs may still be required to finish the range.
+        has_more_pages: bool,
+    },
+    /// The scanner already reached end-of-range; no RPC was issued.
+    Exhausted,
+}
+
+#[derive(Clone, Debug)]
+struct BufferedScanPair {
+    key: Key,
+    value: Value,
+    error: Option<kvrpcpb::KeyError>,
+}
+
+/// Owned, configurable forward/reverse streaming TiKV scanner with `O(batch_size)` memory.
+///
+/// Created via [`Snapshot::into_scanner`](crate::Snapshot::into_scanner),
+/// [`Snapshot::scanner_with_options`](crate::Snapshot::scanner_with_options), or
+/// [`TransactionClient::scanner`](crate::TransactionClient::scanner). Unlike [`Scanner`], it does
+/// not borrow any snapshot or transaction, so callers holding a [`Snapshot`](crate::Snapshot)
+/// behind a mutex can construct the scanner (0 RPCs at construction), drop the lock, and stream
+/// pairs or pages asynchronously.
+pub struct KVScanner<PdC: PdClient = PdRpcClient> {
+    status: Arc<AtomicU8>,
+    pd_client: Arc<PdC>,
+    keyspace: Keyspace,
+    timestamp: Timestamp,
+    retry_options: RetryOptions,
+    lock_hints: ReadLockHints,
+    read_context: OwnedReadContext,
+    read_timeout: Option<Duration>,
+    point_get_read_timeout: Option<Duration>,
+    batch_size: u32,
+    key_only: bool,
+    sample_step: u32,
+    reverse: bool,
+    lower_bound: Key,
+    upper_bound: Option<Key>,
+    next_start: Key,
+    next_end: Option<Key>,
+    cache: VecDeque<BufferedScanPair>,
+    eof: bool,
+    valid: bool,
+}
+
+impl<PdC: PdClient> KVScanner<PdC> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        pd_client: Arc<PdC>,
+        keyspace: Keyspace,
+        timestamp: Timestamp,
+        txn_options: &TransactionOptions,
+        lock_hints: ReadLockHints,
+        status: Arc<AtomicU8>,
+        range: BoundRange,
+        scan_options: ScanOptions,
+    ) -> Self {
+        let (lower_bound, upper_bound) = range.into_keys();
+        let range_empty = upper_bound
+            .as_ref()
+            .is_some_and(|end| !end.is_empty() && &lower_bound >= end);
+
+        let batch_size = scan_options.effective_batch_size();
+        // Match client-go scan.go:265: scan pages do not inherit TransactionOptions::read_timeout;
+        // only explicit ScanOptions::read_timeout applies to ScanRequest, while single-key lock
+        // resolution via point get (`resolveCurrentLock`) still uses TransactionOptions::read_timeout.
+        let read_timeout = scan_options.read_timeout.filter(|d| !d.is_zero());
+        let point_get_read_timeout = txn_options.read_timeout;
+        let priority = scan_options.priority.or(txn_options.priority);
+        let request_source = scan_options
+            .request_source
+            .filter(|s| !s.is_empty())
+            .or_else(|| txn_options.request_source.clone());
+        let not_fill_cache = scan_options.not_fill_cache || txn_options.not_fill_cache;
+        let task_id = if scan_options.task_id != 0 {
+            scan_options.task_id
+        } else {
+            txn_options.task_id
+        };
+        let resource_group_tag = if !scan_options.resource_group_tag.is_empty() {
+            scan_options.resource_group_tag
+        } else {
+            txn_options.resource_group_tag.clone()
+        };
+        let resource_group_name = if !scan_options.resource_group_name.is_empty() {
+            scan_options.resource_group_name
+        } else {
+            txn_options.resource_group_name.clone()
+        };
+
+        let read_context = OwnedReadContext {
+            priority,
+            request_source,
+            not_fill_cache,
+            task_id,
+            resource_group_tag,
+            resource_group_name,
+        };
+
+        KVScanner {
+            status,
+            pd_client,
+            keyspace,
+            timestamp,
+            retry_options: txn_options.retry_options.clone(),
+            lock_hints,
+            read_context,
+            read_timeout,
+            point_get_read_timeout,
+            batch_size,
+            key_only: scan_options.key_only,
+            sample_step: scan_options.sample_step,
+            reverse: scan_options.reverse,
+            next_start: lower_bound.clone(),
+            next_end: upper_bound.clone(),
+            lower_bound,
+            upper_bound,
+            cache: VecDeque::new(),
+            eof: range_empty,
+            valid: true,
+        }
+    }
+
+    pub(crate) fn from_transaction(
+        txn: &Transaction<PdC>,
+        range: BoundRange,
+        options: ScanOptions,
+    ) -> Self {
+        let status = match txn.get_status() {
+            // Owned read-only scanners survive dropping the parent Snapshot/Transaction.
+            TransactionStatus::ReadOnly => {
+                Arc::new(AtomicU8::new(TransactionStatus::ReadOnly as u8))
+            }
+            other => Arc::new(AtomicU8::new(other as u8)),
+        };
+        Self::new(
+            txn.rpc.clone(),
+            txn.keyspace,
+            txn.timestamp.clone(),
+            &txn.options,
+            txn.lock_hints.clone(),
+            status,
+            range,
+            options,
+        )
+    }
+
+    fn from_borrowed_transaction(
+        txn: &Transaction<PdC>,
+        range: BoundRange,
+        options: ScanOptions,
+    ) -> Self {
+        Self::new(
+            txn.rpc.clone(),
+            txn.keyspace,
+            txn.timestamp.clone(),
+            &txn.options,
+            txn.lock_hints.clone(),
+            txn.status.clone(),
+            range,
+            options,
+        )
+    }
+
+    /// Return whether the scanner is still valid (not closed, exhausted, or failed).
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Return whether more page RPCs may be needed after draining buffered pairs.
+    pub fn has_more_pages(&self) -> bool {
+        self.valid && !self.eof
+    }
+
+    /// Return the number of buffered pairs remaining in the current page.
+    pub fn current_page_remaining(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Return `true` if the next buffered pair carries a per-pair error requiring remote resolution.
+    pub fn next_pair_needs_lock_resolution(&self) -> bool {
+        self.cache.front().is_some_and(|pair| pair.error.is_some())
+    }
+
+    /// Close and invalidate the scanner, releasing any buffered page entries immediately.
+    pub fn close(&mut self) {
+        self.cache.clear();
+        self.eof = true;
+        self.valid = false;
+    }
+
+    /// Advance to the next pair in scan order, fetching pages lazily from TiKV as needed.
+    ///
+    /// Returns `Ok(None)` upon reaching EOF and invalidates the scanner. Calling `next` again after
+    /// EOF, cancellation via [`KVScanner::close`], or an error returns an invalid-scanner error.
+    pub async fn next(&mut self) -> Result<Option<KvPair>> {
+        if !self.valid {
+            return Err(invalid_scanner_error());
+        }
+        loop {
+            match self.next_in_page().await {
+                Ok(Some(pair)) => return Ok(Some(pair)),
+                Ok(None) => {}
+                Err(err) => {
+                    self.valid = false;
+                    return Err(err);
+                }
+            }
+            match self.next_page().await {
+                Ok(PageStatus::Fetched { .. }) => continue,
+                Ok(PageStatus::Exhausted) => {
+                    self.valid = false;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.valid = false;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Consume the next pair from the already-fetched page buffer without issuing a new scan RPC.
+    ///
+    /// If a buffered pair carries a per-pair lock (`pair.error`), resolves it with a single-key
+    /// `Get` and skips the pair if the resolved value is absent or empty (including when
+    /// `key_only` is enabled), matching client-go `resolveCurrentLock`. Returns `Ok(None)` when
+    /// the current page buffer is empty or the stream hit its key bound.
+    pub async fn next_in_page(&mut self) -> Result<Option<KvPair>> {
+        if !self.valid {
+            return Err(invalid_scanner_error());
+        }
+        while let Some(pair) = self.cache.pop_front() {
+            let out_of_range = if !self.reverse {
+                self.upper_bound
+                    .as_ref()
+                    .is_some_and(|end| !end.is_empty() && pair.key >= *end)
+            } else {
+                !self.lower_bound.is_empty() && pair.key < self.lower_bound
+            };
+            if out_of_range {
+                self.cache.clear();
+                self.eof = true;
+                return Ok(None);
+            }
+
+            if let Some(key_err) = pair.error {
+                if key_err.locked.is_none() {
+                    self.cache.clear();
+                    self.valid = false;
+                    return Err(Error::KeyError(Box::new(key_err)));
+                }
+                match self.resolve_current_lock(pair.key.clone()).await {
+                    Ok(Some(value)) if !value.is_empty() => {
+                        return Ok(Some(KvPair::new(pair.key, value)));
+                    }
+                    Ok(_) => continue,
+                    Err(err) => {
+                        self.cache.clear();
+                        self.valid = false;
+                        return Err(err);
+                    }
+                }
+            }
+
+            return Ok(Some(KvPair::new(pair.key, pair.value)));
+        }
+        Ok(None)
+    }
+
+    /// Execute at most one page `ScanRequest` RPC and replace the internal page buffer.
+    ///
+    /// Precondition: all buffered pairs from the current page must be drained
+    /// (`current_page_remaining() == 0`) before calling `next_page`. Calling `next_page` while
+    /// pairs remain returns an error without discarding buffered pairs or invalidating the scanner.
+    ///
+    /// Returns [`PageStatus::Exhausted`] without sending an RPC when already at EOF. Empty pages
+    /// returned by TiKV return [`PageStatus::Fetched`] so callers can run per-RPC checks (such as
+    /// GC safepoint visibility) on every response.
+    pub async fn next_page(&mut self) -> Result<PageStatus> {
+        if !self.valid {
+            return Err(invalid_scanner_error());
+        }
+        if !self.cache.is_empty() {
+            return Err(Error::StringError(
+                "next_page called with unconsumed pairs in current page".to_owned(),
+            ));
+        }
+        if let Err(err) = self.check_allow_operation() {
+            self.valid = false;
+            return Err(err);
+        }
+        if self.eof {
+            return Ok(PageStatus::Exhausted);
+        }
+
+        match self.fetch_remote_page().await {
+            Ok((pairs, raw_pairs)) => {
+                self.cache = pairs;
+                Ok(PageStatus::Fetched {
+                    raw_pairs,
+                    has_more_pages: !self.eof,
+                })
+            }
+            Err(err) => {
+                self.valid = false;
+                Err(err)
+            }
+        }
+    }
+
+    async fn resolve_current_lock(&self, key: Key) -> Result<Option<Value>> {
+        let encoded_key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
+        let retry_options = self.retry_options.for_read();
+        execute_point_get(
+            self.pd_client.clone(),
+            self.keyspace,
+            self.timestamp.clone(),
+            encoded_key,
+            retry_options,
+            self.lock_hints.clone(),
+            self.point_get_read_timeout,
+            self.read_context.clone(),
+        )
+        .await
+    }
+
+    /// Fetch one TiKV page, scanning a single currently located region with retries for region
+    /// errors and response-level locks, while preserving per-pair errors.
+    async fn fetch_remote_page(&mut self) -> Result<(VecDeque<BufferedScanPair>, usize)> {
+        let keyspace = self.keyspace;
+        // One budget per page, matching client-go `Scanner.getData` (`scannerNextMaxBackoff`,
+        // txnsnapshot/scan.go:115), shared by region retries and response-level lock resolution.
+        let retry_options = self.retry_options.for_read();
+        let mut region_backoff = retry_options.region_backoff.clone();
+        let mut lock_backoff = LockBackoff::new(retry_options.lock_backoff);
+        let page_read_timeout = self.read_timeout.map(|d| ReadTimeout::new(d, false));
+
+        loop {
+            let (enc_lower, enc_upper) = if !self.reverse {
+                encode_txn_bounds(&self.next_start, self.upper_bound.as_ref(), keyspace)
+            } else {
+                encode_txn_bounds(&self.lower_bound, self.next_end.as_ref(), keyspace)
+            };
+
+            let region = if !self.reverse {
+                self.pd_client
+                    .region_for_key(&Key::from(enc_lower.clone()))
+                    .await?
+            } else {
+                self.pd_client
+                    .region_for_end_key(&Key::from(enc_upper.clone()))
+                    .await?
+            };
+
+            let (req_lower, req_upper) = if !self.reverse {
+                let region_end = region.region.end_key.clone();
+                let span_end =
+                    if region_end.is_empty() || (!enc_upper.is_empty() && region_end > enc_upper) {
+                        enc_upper.clone()
+                    } else {
+                        region_end
+                    };
+                (enc_lower.clone(), span_end)
+            } else {
+                let region_start = region.region.start_key.clone();
+                let span_start = if region_start.is_empty()
+                    || (!enc_lower.is_empty() && enc_lower > region_start)
+                {
+                    enc_lower.clone()
+                } else {
+                    region_start
+                };
+                (span_start, enc_upper.clone())
+            };
+
+            // Store liveness: a cached leader on a store known to be unreachable is skipped in
+            // favor of another voter (`liveness_target`).
+            let Some(target) = liveness_target(&*self.pd_client, &region) else {
+                let error = Error::LeaderNotFound {
+                    region: region.ver_id(),
+                };
+                self.retry_region_client_error(&region, &mut region_backoff, error)
+                    .await?;
+                continue;
+            };
+            let fallback_peer = target
+                .leader
+                .clone()
+                .filter(|_| target.leader != region.leader);
+
+            let region_store = match self
+                .pd_client
+                .clone()
+                .map_region_to_store(target.clone())
+                .await
+            {
+                Ok(store) => store,
+                Err(error) => {
+                    self.retry_region_client_error(&target, &mut region_backoff, error)
+                        .await?;
+                    continue;
+                }
+            };
+
+            let mut request = raw_new_scan_request(
+                req_lower.clone(),
+                req_upper.clone(),
+                self.timestamp.version(),
+                self.batch_size,
+                self.key_only,
+                self.reverse,
+            );
+            request.sample_step = self.sample_step;
+            apply_read_context(&self.read_context, &mut request.context);
+
+            let plan = match PlanBuilder::new(self.pd_client.clone(), keyspace, request)
+                .read_lock_hints(self.lock_hints.clone())
+                .read_timeout_state(page_read_timeout.clone())
+                .single_region_with_store(region_store.clone())
+                .await
+            {
+                Ok(builder) => builder.plan(),
+                Err(error) => {
+                    self.retry_region_client_error(&target, &mut region_backoff, error)
+                        .await?;
+                    continue;
+                }
+            };
+
+            let mut response = match plan.execute().await {
+                Ok(response) => response,
+                Err(error) if is_grpc_error(&error) => {
+                    self.retry_region_client_error(&target, &mut region_backoff, error)
+                        .await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+
+            if let Some(region_error) = response.region_error() {
+                if region_error
+                    .server_is_busy
+                    .as_ref()
+                    .is_some_and(|b| b.reason.contains("deadline is exceeded"))
+                    && plan.sent_with_read_timeout()
+                {
+                    // Retry at once with the default timeout when the configurable read deadline
+                    // expired on the first attempt.
+                    continue;
+                }
+                let hint_unreachable =
+                    not_leader_hint_is_unreachable(&*self.pd_client, &region_error);
+                crate::request::plan::retry_on_region_error(
+                    self.pd_client.clone(),
+                    &mut region_backoff,
+                    region_error,
+                    region_store,
+                    hint_unreachable,
+                    || {},
+                )
+                .await?;
+                continue;
+            }
+            if let Some(peer) = fallback_peer {
+                // The peer handled a leader request and becomes the cached leader.
+                if let Err(error) = self.pd_client.update_leader(region.ver_id(), peer).await {
+                    debug!(error:? = error; "scanner: failed to update leader after fallback");
+                }
+            }
+
+            if let Some(key_err) = response.error.take() {
+                let Some(lock) = key_err.locked else {
+                    return Err(Error::KeyError(Box::new(key_err)));
+                };
+                let found = resolve_locks_with_expiry(
+                    vec![lock],
+                    self.timestamp.clone(),
+                    self.pd_client.clone(),
+                    keyspace,
+                    retry_options.region_backoff.clone(),
+                )
+                .await?;
+                if !found.live.is_empty() {
+                    lock_backoff
+                        .wait_or_exhausted(
+                            found.ms_before_expired,
+                            self.pd_client.clone(),
+                            found.live,
+                        )
+                        .await?;
+                }
+                continue;
+            }
+
+            for pair in &mut response.pairs {
+                if pair.key.is_empty() {
+                    if let Some(ref key_err) = pair.error {
+                        if let Some(ref lock) = key_err.locked {
+                            pair.key = lock.key.clone();
+                        } else {
+                            return Err(Error::KeyError(Box::new(key_err.clone())));
+                        }
+                    }
+                }
+            }
+
+            let raw_pairs = response.pairs.len();
+            if raw_pairs as u32 == self.batch_size {
+                let last_enc_key = response
+                    .pairs
+                    .last()
+                    .expect("a full page is never empty")
+                    .key
+                    .clone();
+                if !self.reverse {
+                    let next_enc_start = Key::from(last_enc_key).next_key();
+                    let next_enc_slice: &[u8] = &next_enc_start;
+                    if !enc_upper.is_empty() && next_enc_slice >= enc_upper.as_slice() {
+                        self.eof = true;
+                    }
+                    self.next_start = next_enc_start.truncate_keyspace(keyspace);
+                } else {
+                    if last_enc_key.is_empty()
+                        || (!enc_lower.is_empty()
+                            && last_enc_key.as_slice() <= enc_lower.as_slice())
+                    {
+                        self.eof = true;
+                    }
+                    self.next_end = Some(Key::from(last_enc_key).truncate_keyspace(keyspace));
+                }
+            } else if !self.reverse {
+                if req_upper.is_empty()
+                    || (!enc_upper.is_empty() && req_upper.as_slice() >= enc_upper.as_slice())
+                {
+                    self.eof = true;
+                } else {
+                    self.next_start = Key::from(req_upper).truncate_keyspace(keyspace);
+                }
+            } else if region.region.start_key.is_empty()
+                || (!enc_lower.is_empty() && req_lower.as_slice() <= enc_lower.as_slice())
+            {
+                self.eof = true;
+            } else {
+                self.next_end = Some(Key::from(req_lower).truncate_keyspace(keyspace));
+            }
+
+            let page = response
+                .pairs
+                .into_iter()
+                .map(|pair| BufferedScanPair {
+                    key: Key::from(pair.key).truncate_keyspace(keyspace),
+                    value: pair.value,
+                    error: pair.error,
+                })
+                .collect();
+            return Ok((page, raw_pairs));
+        }
+    }
+
+    async fn retry_region_client_error(
+        &self,
+        region: &RegionWithLeader,
+        backoff: &mut Backoff,
+        error: Error,
+    ) -> Result<()> {
+        self.pd_client
+            .invalidate_region_cache(region.ver_id())
+            .await;
+        if is_grpc_error(&error) {
+            if let Ok(store_id) = region.get_store_id() {
+                if matches!(
+                    grpc_error_action(&error),
+                    GrpcErrorAction::TryNextPeerAndInvalidate
+                ) {
+                    check_store_liveness(&self.pd_client, store_id).await;
+                }
+                self.pd_client.invalidate_store_cache(store_id).await;
+            }
+        }
+        let t = if is_grpc_error(&error) {
+            BackoffType::TikvRpc
+        } else {
+            BackoffType::RegionMiss
+        };
+        backoff.backoff(t, error).await
+    }
+
+    fn check_allow_operation(&self) -> Result<()> {
+        match TransactionStatus::from(self.status.load(atomic::Ordering::Acquire)) {
+            TransactionStatus::ReadOnly | TransactionStatus::Active => Ok(()),
+            TransactionStatus::Committed
+            | TransactionStatus::Rolledback
+            | TransactionStatus::StartedCommit
+            | TransactionStatus::StartedRollback
+            | TransactionStatus::Dropped => Err(Error::OperationAfterCommitError),
+        }
+    }
+}
+
+fn encode_txn_bounds(lower: &Key, upper: Option<&Key>, keyspace: Keyspace) -> (Vec<u8>, Vec<u8>) {
+    let enc_lower: Vec<u8> = lower.clone().encode_keyspace(keyspace, KeyMode::Txn).into();
+    let enc_upper: Vec<u8> = match upper {
+        Some(u) if !u.is_empty() => u.clone().encode_keyspace(keyspace, KeyMode::Txn).into(),
+        _ => match keyspace {
+            Keyspace::Enable { keyspace_id } => Key::EMPTY
+                .encode_keyspace(
+                    Keyspace::Enable {
+                        keyspace_id: keyspace_id + 1,
+                    },
+                    KeyMode::Txn,
+                )
+                .into(),
+            _ => Vec::new(),
+        },
+    };
+    (enc_lower, enc_upper)
+}
+
+fn normalize_batch_size(batch_size: u32) -> u32 {
+    if batch_size <= 1 {
+        SCANNER_BATCH_SIZE
+    } else {
+        batch_size
+    }
+}
 
 impl<PdC: PdClient> Transaction<PdC> {
     /// Create a paginated transactional scanner over a range, the equivalent
@@ -113,7 +896,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 /// error.
 pub struct Scanner<'a, PdC: PdClient = PdRpcClient> {
     local: MutationCursor<'a>,
-    remote: RemoteScanner<PdC>,
+    remote: RemoteCursor<PdC>,
     valid: bool,
 }
 
@@ -127,40 +910,35 @@ struct MutationCursor<'a> {
     keyspace: Keyspace,
 }
 
-/// The TiKV side of the union iterator.
-///
-/// It owns all RPC, region-retry, and pagination state and stays positioned on
-/// at most one remote pair. The public `Scanner` only needs to compare and
-/// consume that current pair.
-struct RemoteScanner<PdC: PdClient> {
-    status: Arc<AtomicU8>,
-    pd_client: Arc<PdC>,
-    keyspace: Keyspace,
-    timestamp: Timestamp,
-    retry_options: RetryOptions,
-    priority: Option<kvrpcpb::CommandPri>,
-    request_source: Option<String>,
-    end: Option<Key>,
-    next_start: Key,
-    cache: std::vec::IntoIter<KvPair>,
+/// The TiKV side of the union iterator backed by [`KVScanner`].
+struct RemoteCursor<PdC: PdClient> {
+    inner: KVScanner<PdC>,
     current: Option<KvPair>,
-    eof: bool,
 }
 
 impl<'a, PdC: PdClient> Scanner<'a, PdC> {
     fn new(txn: &'a mut Transaction<PdC>, start: Key, end: Option<Key>) -> Scanner<'a, PdC> {
-        // TiKV and client-go use an empty end key to represent an unbounded
-        // range, so only a non-empty upper bound participates in this check.
         let range_empty = end
             .as_ref()
             .is_some_and(|end| !end.is_empty() && &start >= end);
         let keyspace = txn.keyspace;
-        let remote = RemoteScanner::new(txn, start.clone(), end.clone(), range_empty);
+        let bound_range = BoundRange::new(
+            std::ops::Bound::Included(start.clone()),
+            match end.clone() {
+                Some(e) if !e.is_empty() => std::ops::Bound::Excluded(e),
+                _ => std::ops::Bound::Unbounded,
+            },
+        );
+        let inner =
+            KVScanner::from_borrowed_transaction(txn, bound_range.clone(), ScanOptions::default());
+        let remote = RemoteCursor {
+            inner,
+            current: None,
+        };
         let mutations = if range_empty {
             None
         } else {
-            let range: BoundRange = (start.clone(), end.clone()).into();
-            let range = range.encode_keyspace(keyspace, KeyMode::Txn);
+            let range = bound_range.encode_keyspace(keyspace, KeyMode::Txn);
             Some(txn.buffer.mutation_iter(range))
         };
 
@@ -265,35 +1043,10 @@ impl<'a> MutationCursor<'a> {
     }
 }
 
-impl<PdC: PdClient> RemoteScanner<PdC> {
-    fn new(txn: &Transaction<PdC>, start: Key, end: Option<Key>, range_empty: bool) -> Self {
-        RemoteScanner {
-            status: txn.status.clone(),
-            pd_client: txn.rpc.clone(),
-            keyspace: txn.keyspace,
-            timestamp: txn.timestamp.clone(),
-            retry_options: txn.options.retry_options.clone(),
-            priority: txn.options.priority,
-            request_source: txn.options.request_source.clone(),
-            end,
-            next_start: start,
-            cache: Vec::new().into_iter(),
-            current: None,
-            eof: range_empty,
-        }
-    }
-
-    /// Position on a TiKV pair, skipping empty regions as needed.
+impl<PdC: PdClient> RemoteCursor<PdC> {
     async fn ensure_current(&mut self) -> Result<()> {
-        while self.current.is_none() {
-            if let Some(pair) = self.cache.next() {
-                self.current = Some(pair);
-            } else if self.eof {
-                break;
-            } else {
-                let page = self.fetch_remote_page().await?;
-                self.cache = page.into_iter();
-            }
+        if self.current.is_none() && self.inner.is_valid() {
+            self.current = self.inner.next().await?;
         }
         Ok(())
     }
@@ -303,237 +1056,9 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
     }
 
     fn take_current(&mut self) -> KvPair {
-        let pair = self
-            .current
+        self.current
             .take()
-            .expect("remote scanner must be valid when it is selected");
-        self.current = self.cache.next();
-        pair
-    }
-
-    /// Fetch the next TiKV page, scanning exactly one currently located region.
-    ///
-    /// The request is clamped to the first region overlapping the remaining
-    /// range and its RPC limit is always `SCANNER_BATCH_SIZE`. A region error
-    /// causes the current start key to be located again, so a split never turns
-    /// one page into a multi-region fan-out.
-    ///
-    /// The page state machine follows client-go's `Scanner.getData`
-    /// (txnkv/txnsnapshot/scan.go): a full page means more data may remain in
-    /// this region span; resume after the last returned key with `next_key()`
-    /// (the key+'\x00' successor trick client-go's `NextKey` uses). When that
-    /// lands exactly on the range end the scan is done; otherwise, if the
-    /// span holds an exact multiple of the batch size, the next page can come
-    /// back empty, same as client-go discovering EOF on its next getData. A
-    /// short page means the TiKV span has been fully emitted: if it was the
-    /// last region in the range the remote stream is done, otherwise the next
-    /// page starts at the region's end key.
-    async fn fetch_remote_page(&mut self) -> Result<Vec<KvPair>> {
-        self.check_allow_operation()?;
-        let keyspace = self.keyspace;
-        // One budget per page, as client-go's `Scanner.getData` (`scannerNextMaxBackoff`,
-        // txnsnapshot/scan.go:115), shared by the page's retries and lock resolution.
-        let retry_options = self.retry_options.for_read();
-        let mut region_backoff = retry_options.region_backoff.clone();
-
-        loop {
-            let range: BoundRange = (self.next_start.clone(), self.end.clone()).into();
-            let (enc_start, enc_end) = range.encode_keyspace(keyspace, KeyMode::Txn).into_keys();
-            let enc_start: Vec<u8> = enc_start.into();
-            let enc_end: Vec<u8> = enc_end.map(Into::into).unwrap_or_default();
-
-            // Locate only the region holding the current start key; paginating
-            // region-sequentially never needs the rest of the range. On every
-            // retry this is rebuilt from `next_start`, so a split can only
-            // select the first child. A start key with no region is an error
-            // rather than EOF.
-            let region = self
-                .pd_client
-                .region_for_key(&Key::from(enc_start.clone()))
-                .await?;
-
-            // Clamp the request to the intersection of the region and the
-            // remaining range. The start key already lies inside the region,
-            // so only the end needs clamping; an empty end key is unbounded.
-            let region_end: Vec<u8> = region.end_key().into();
-            let (span, span_end) =
-                if region_end.is_empty() || (!enc_end.is_empty() && region_end > enc_end) {
-                    // The region covers the rest of the range.
-                    let span: BoundRange = if enc_end.is_empty() {
-                        BoundRange::range_from(enc_start.clone().into())
-                    } else {
-                        (enc_start.clone(), enc_end.clone()).into()
-                    };
-                    (span, enc_end.clone())
-                } else {
-                    let span: BoundRange = (enc_start.clone(), region_end.clone()).into();
-                    (span, region_end)
-                };
-
-            // Store liveness: a cached leader on a store known to be unreachable is not
-            // tried; the page goes to another voter instead (see `liveness_target`).
-            let Some(target) = liveness_target(&*self.pd_client, &region) else {
-                let error = Error::LeaderNotFound {
-                    region: region.ver_id(),
-                };
-                self.retry_region_client_error(&region, &mut region_backoff, error)
-                    .await?;
-                continue;
-            };
-            let fallback_peer = target
-                .leader
-                .clone()
-                .filter(|_| target.leader != region.leader);
-
-            let region_store = match self
-                .pd_client
-                .clone()
-                .map_region_to_store(target.clone())
-                .await
-            {
-                Ok(store) => store,
-                Err(error) => {
-                    self.retry_region_client_error(&target, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-            };
-
-            let mut request = new_scan_request(
-                span,
-                self.timestamp.clone(),
-                SCANNER_BATCH_SIZE,
-                false,
-                false,
-            );
-            apply_read_context(
-                self.priority,
-                self.request_source.as_deref(),
-                &mut request.context,
-            );
-            let plan = match PlanBuilder::new(self.pd_client.clone(), keyspace, request)
-                .single_region_with_store(region_store.clone())
-                .await
-            {
-                Ok(builder) => builder
-                    .resolve_lock(
-                        self.timestamp.clone(),
-                        retry_options.lock_backoff.clone(),
-                        keyspace,
-                    )
-                    .lock_region_backoff(retry_options.region_backoff.clone())
-                    .plan(),
-                Err(error) => {
-                    self.retry_region_client_error(&target, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-            };
-
-            let mut response = match plan.execute().await {
-                Ok(response) => response,
-                Err(error) if is_grpc_error(&error) => {
-                    self.retry_region_client_error(&target, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-
-            if let Some(region_error) = response.region_error() {
-                let hint_unreachable =
-                    not_leader_hint_is_unreachable(&*self.pd_client, &region_error);
-                crate::request::plan::retry_on_region_error(
-                    self.pd_client.clone(),
-                    &mut region_backoff,
-                    region_error,
-                    region_store,
-                    hint_unreachable,
-                    || {},
-                )
-                .await?;
-                continue;
-            }
-            if let Some(peer) = fallback_peer {
-                // The peer took a leader request: it is the leader now (client-go
-                // `onSendSuccess` → `switchWorkLeaderToPeer`,
-                // internal/locate/replica_selector.go:636-638).
-                if let Err(error) = self.pd_client.update_leader(region.ver_id(), peer).await {
-                    debug!(error:? = error; "scanner: failed to update leader after fallback");
-                }
-            }
-            if let Some(errors) = response.key_errors() {
-                return Err(Error::MultipleKeyErrors(errors));
-            }
-
-            let page: Vec<KvPair> = response.pairs.into_iter().map(Into::into).collect();
-            if page.len() as u32 == SCANNER_BATCH_SIZE {
-                let last = page.last().expect("a full page is never empty");
-                let next_start = last.key().clone().truncate_keyspace(keyspace).next_key();
-                // A full page can land exactly on the range end; stop there
-                // instead of issuing an empty-range RPC for the next page.
-                if self
-                    .end
-                    .as_ref()
-                    .is_some_and(|end| !end.is_empty() && next_start >= *end)
-                {
-                    self.eof = true;
-                }
-                self.next_start = next_start;
-            } else if span_end.is_empty()
-                || (!enc_end.is_empty() && span_end.as_slice() >= enc_end.as_slice())
-            {
-                self.eof = true;
-            } else {
-                self.next_start = Key::from(span_end).truncate_keyspace(keyspace);
-            }
-            return Ok(page.truncate_keyspace(keyspace));
-        }
-    }
-
-    /// Invalidate the failed location and apply the transaction's region
-    /// backoff before locating the current start key again. `region`'s leader
-    /// is the peer the request was sent to; after a connection-level failure
-    /// its store's liveness is checked (client-go `onSendFail` →
-    /// `replicaSelector.onSendFailure` → `checkLiveness`,
-    /// internal/locate/replica_selector.go:609-625).
-    async fn retry_region_client_error(
-        &self,
-        region: &RegionWithLeader,
-        backoff: &mut Backoff,
-        error: Error,
-    ) -> Result<()> {
-        self.pd_client
-            .invalidate_region_cache(region.ver_id())
-            .await;
-        if is_grpc_error(&error) {
-            if let Ok(store_id) = region.get_store_id() {
-                if matches!(
-                    grpc_error_action(&error),
-                    GrpcErrorAction::TryNextPeerAndInvalidate
-                ) {
-                    check_store_liveness(&self.pd_client, store_id).await;
-                }
-                self.pd_client.invalidate_store_cache(store_id).await;
-            }
-        }
-        let t = if is_grpc_error(&error) {
-            BackoffType::TikvRpc
-        } else {
-            BackoffType::RegionMiss
-        };
-        backoff.backoff(t, error).await
-    }
-
-    fn check_allow_operation(&self) -> Result<()> {
-        match TransactionStatus::from(self.status.load(atomic::Ordering::Acquire)) {
-            TransactionStatus::ReadOnly | TransactionStatus::Active => Ok(()),
-            TransactionStatus::Committed
-            | TransactionStatus::Rolledback
-            | TransactionStatus::StartedCommit
-            | TransactionStatus::StartedRollback
-            | TransactionStatus::Dropped => Err(Error::OperationAfterCommitError),
-        }
+            .expect("remote cursor must be valid when selected")
     }
 }
 
@@ -579,6 +1104,8 @@ mod tests {
     use crate::store::Liveness;
     use crate::store::RegionStore;
     use crate::store::Store;
+    use crate::timestamp::TimestampExt;
+    use crate::BoundRange;
     use crate::Key;
     use crate::KvPair;
 
@@ -586,18 +1113,42 @@ mod tests {
         data: &BTreeMap<Vec<u8>, Vec<u8>>,
         scan: &kvrpcpb::ScanRequest,
     ) -> kvrpcpb::ScanResponse {
-        let pairs = data
-            .range(scan.start_key.clone()..)
-            .take_while(|(key, _)| {
-                scan.end_key.is_empty() || key.as_slice() < scan.end_key.as_slice()
-            })
-            .take(scan.limit as usize)
-            .map(|(key, value)| kvrpcpb::KvPair {
-                key: key.clone(),
-                value: value.clone(),
-                ..Default::default()
-            })
-            .collect();
+        let step = usize::try_from(scan.sample_step.max(1)).unwrap_or(1);
+        let to_pair = |(key, value): (&Vec<u8>, &Vec<u8>)| kvrpcpb::KvPair {
+            key: key.clone(),
+            value: if scan.key_only {
+                Vec::new()
+            } else {
+                value.clone()
+            },
+            ..Default::default()
+        };
+        let pairs = if !scan.reverse {
+            data.range(scan.start_key.clone()..)
+                .take_while(|(key, _)| {
+                    scan.end_key.is_empty() || key.as_slice() < scan.end_key.as_slice()
+                })
+                .step_by(step)
+                .take(scan.limit as usize)
+                .map(to_pair)
+                .collect()
+        } else {
+            let iter: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> = if scan.start_key.is_empty()
+            {
+                Box::new(data.range(scan.end_key.clone()..).rev())
+            } else if scan.end_key.as_slice() < scan.start_key.as_slice() {
+                Box::new(
+                    data.range(scan.end_key.clone()..scan.start_key.clone())
+                        .rev(),
+                )
+            } else {
+                Box::new(std::iter::empty())
+            };
+            iter.step_by(step)
+                .take(scan.limit as usize)
+                .map(to_pair)
+                .collect()
+        };
         kvrpcpb::ScanResponse {
             pairs,
             ..Default::default()
@@ -674,6 +1225,17 @@ mod tests {
             }
             let key: &[u8] = key.into();
             if key < Self::SPLIT_KEY {
+                Ok(Self::left_region())
+            } else {
+                Ok(Self::right_region())
+            }
+        }
+
+        async fn region_for_end_key(&self, end_key: &Key) -> crate::Result<RegionWithLeader> {
+            if !self.split.load(Ordering::SeqCst) {
+                return Ok(Self::unsplit_region());
+            }
+            if Self::left_region().contains_by_end(end_key) {
                 Ok(Self::left_region())
             } else {
                 Ok(Self::right_region())
@@ -1316,5 +1878,1397 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    struct RegionCacheBackedPdClient {
+        cache: Arc<crate::region_cache::RegionCache<TestRetryPdClient>>,
+        kv: MockKvClient,
+    }
+
+    struct TestRetryPdClient {
+        regions: Vec<RegionWithLeader>,
+        get_region_calls: AtomicUsize,
+        get_prev_region_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::pd::RetryClientTrait for TestRetryPdClient {
+        async fn get_region(self: Arc<Self>, key: Vec<u8>) -> crate::Result<RegionWithLeader> {
+            self.get_region_calls.fetch_add(1, Ordering::SeqCst);
+            let k: Key = key.clone().into();
+            self.regions
+                .iter()
+                .find(|r| r.contains(&k))
+                .cloned()
+                .ok_or(crate::Error::RegionForKeyNotFound { key })
+        }
+
+        async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> crate::Result<RegionWithLeader> {
+            self.get_prev_region_calls.fetch_add(1, Ordering::SeqCst);
+            let k: Key = key.clone().into();
+            let current = self
+                .regions
+                .iter()
+                .find(|r| r.contains(&k))
+                .cloned()
+                .ok_or_else(|| crate::Error::RegionForKeyNotFound { key: key.clone() })?;
+            self.regions
+                .iter()
+                .find(|r| {
+                    !current.region.start_key.is_empty()
+                        && r.region.end_key == current.region.start_key
+                })
+                .cloned()
+                .ok_or(crate::Error::RegionForKeyNotFound { key })
+        }
+
+        async fn get_region_by_id(
+            self: Arc<Self>,
+            id: RegionId,
+        ) -> crate::Result<RegionWithLeader> {
+            self.regions
+                .iter()
+                .find(|r| r.id() == id)
+                .cloned()
+                .ok_or(crate::Error::RegionNotFoundInResponse { region_id: id })
+        }
+
+        async fn get_store(
+            self: Arc<Self>,
+            id: crate::region::StoreId,
+        ) -> crate::Result<metapb::Store> {
+            Ok(metapb::Store {
+                id,
+                address: format!("127.0.0.1:{}", 20160 + id),
+                ..Default::default()
+            })
+        }
+
+        async fn get_all_stores(self: Arc<Self>) -> crate::Result<Vec<metapb::Store>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_timestamp(self: Arc<Self>) -> crate::Result<Timestamp> {
+            Ok(Timestamp::default())
+        }
+
+        async fn get_timestamp_silent(self: Arc<Self>) -> crate::Result<Timestamp> {
+            Ok(Timestamp::default())
+        }
+
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> crate::Result<bool> {
+            Ok(true)
+        }
+
+        async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait]
+    impl PdClient for RegionCacheBackedPdClient {
+        type KvClient = MockKvClient;
+
+        async fn map_region_to_store(
+            self: Arc<Self>,
+            region: RegionWithLeader,
+        ) -> crate::Result<RegionStore> {
+            let addr = format!("127.0.0.1:{}", 20160 + region.get_store_id().unwrap_or(0));
+            Ok(RegionStore::new(region, Arc::new(self.kv.clone())).with_store_address(addr))
+        }
+
+        async fn region_for_key(&self, key: &Key) -> crate::Result<RegionWithLeader> {
+            self.cache.get_region_by_key(key).await
+        }
+
+        async fn region_for_end_key(&self, end_key: &Key) -> crate::Result<RegionWithLeader> {
+            self.cache.get_region_by_end_key(end_key).await
+        }
+
+        async fn region_for_id(&self, id: RegionId) -> crate::Result<RegionWithLeader> {
+            self.cache.get_region_by_id(id).await
+        }
+
+        async fn all_stores(&self) -> crate::Result<Vec<Store>> {
+            Ok(vec![Store::new(Arc::new(self.kv.clone()))])
+        }
+
+        async fn get_timestamp(self: Arc<Self>) -> crate::Result<Timestamp> {
+            Ok(Timestamp::default())
+        }
+
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> crate::Result<bool> {
+            Ok(true)
+        }
+
+        async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
+            unreachable!()
+        }
+
+        async fn update_leader(
+            &self,
+            ver_id: RegionVerId,
+            leader: metapb::Peer,
+        ) -> crate::Result<()> {
+            self.cache.update_leader(ver_id, leader).await
+        }
+
+        async fn invalidate_region_cache(&self, ver_id: RegionVerId) {
+            self.cache.invalidate_region_cache(ver_id).await;
+        }
+
+        async fn invalidate_store_cache(&self, store_id: crate::region::StoreId) {
+            self.cache.invalidate_store_cache(store_id).await;
+        }
+    }
+
+    async fn collect_kv_scanner<PdC: PdClient>(
+        scanner: &mut super::KVScanner<PdC>,
+    ) -> crate::Result<Vec<KvPair>> {
+        let mut out = Vec::new();
+        while let Some(pair) = scanner.next().await? {
+            out.push(pair);
+        }
+        Ok(out)
+    }
+
+    #[rstest::rstest]
+    #[case(Keyspace::Disable)]
+    #[case(Keyspace::Enable { keyspace_id: 0 })]
+    #[tokio::test]
+    async fn kv_scanner_forward_and_reverse_across_three_regions_with_region_cache(
+        #[case] keyspace: Keyspace,
+    ) {
+        let r1 = scanner_test_region(1, vec![], vec![b'm'], 1);
+        let r2 = scanner_test_region(2, vec![b'm'], vec![b'z'], 1);
+        let r3 = scanner_test_region(3, vec![b'z'], vec![], 1);
+        let regions = match keyspace {
+            Keyspace::Disable => vec![r1, r2, r3],
+            Keyspace::Enable { .. } => vec![
+                scanner_test_region(
+                    1,
+                    vec![],
+                    Key::from(b"m".to_vec())
+                        .encode_keyspace(keyspace, KeyMode::Txn)
+                        .into(),
+                    1,
+                ),
+                scanner_test_region(
+                    2,
+                    Key::from(b"m".to_vec())
+                        .encode_keyspace(keyspace, KeyMode::Txn)
+                        .into(),
+                    Key::from(b"z".to_vec())
+                        .encode_keyspace(keyspace, KeyMode::Txn)
+                        .into(),
+                    1,
+                ),
+                scanner_test_region(
+                    3,
+                    Key::from(b"z".to_vec())
+                        .encode_keyspace(keyspace, KeyMode::Txn)
+                        .into(),
+                    vec![],
+                    1,
+                ),
+            ],
+            _ => unreachable!(),
+        };
+
+        let mut data = BTreeMap::new();
+        for raw_key in [b"a0".as_slice(), b"a1", b"m0", b"m1", b"m2", b"z0", b"z1"] {
+            let enc: Vec<u8> = Key::from(raw_key.to_vec())
+                .encode_keyspace(keyspace, KeyMode::Txn)
+                .into();
+            data.insert(
+                enc,
+                format!("val_{}", String::from_utf8_lossy(raw_key)).into_bytes(),
+            );
+        }
+        let expected_fwd: Vec<KvPair> =
+            [b"a0".as_slice(), b"a1", b"m0", b"m1", b"m2", b"z0", b"z1"]
+                .into_iter()
+                .map(|k| {
+                    KvPair::new(
+                        k.to_vec(),
+                        format!("val_{}", String::from_utf8_lossy(k)).into_bytes(),
+                    )
+                })
+                .collect();
+        let expected_rev: Vec<KvPair> = expected_fwd.iter().cloned().rev().collect();
+
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions,
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone()));
+        let recorded_reqs = Arc::new(Mutex::new(Vec::new()));
+        let recorded_reqs_c = recorded_reqs.clone();
+        let data_c = data.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            recorded_reqs_c.lock().unwrap().push((
+                scan.start_key.clone(),
+                scan.end_key.clone(),
+                scan.limit,
+                scan.reverse,
+            ));
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: cache.clone(),
+            kv,
+        });
+
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic().read_only(),
+            keyspace,
+        );
+
+        // 1. Reverse scan across full range (..) on cold cache -> exercises GetRegion & GetPrevRegion.
+        let mut rev_scanner = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().reverse(true).batch_size(2),
+        );
+        let rev_pairs = collect_kv_scanner(&mut rev_scanner).await.unwrap();
+        assert_eq!(rev_pairs, expected_rev);
+        assert_invalid_scanner(rev_scanner.next().await);
+        // Under Keyspace::Disable, empty end_key finds r3 by walking r1->r2->r3 (caching all 3).
+        // Under Keyspace::Enable, bounded keyspace upper x\0\0\1 finds r3 directly via GetRegion
+        // and stepping back across r3.start and r2.start caches r2 and r1 via GetPrevRegion.
+        let misses_after_cold_rev = retry_pd.get_region_calls.load(Ordering::SeqCst);
+        let prev_misses_after_cold_rev = retry_pd.get_prev_region_calls.load(Ordering::SeqCst);
+        assert!(misses_after_cold_rev >= 1);
+        match keyspace {
+            Keyspace::Disable => assert_eq!(prev_misses_after_cold_rev, 0),
+            Keyspace::Enable { .. } => assert_eq!(prev_misses_after_cold_rev, 2),
+            _ => unreachable!(),
+        }
+
+        // 2. Second reverse scan hits warm cache with ZERO PD RPCs.
+        let mut rev_warm = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().reverse(true).batch_size(2),
+        );
+        assert_eq!(
+            collect_kv_scanner(&mut rev_warm).await.unwrap(),
+            expected_rev
+        );
+        assert_eq!(
+            retry_pd.get_region_calls.load(Ordering::SeqCst),
+            misses_after_cold_rev
+        );
+        assert_eq!(
+            retry_pd.get_prev_region_calls.load(Ordering::SeqCst),
+            prev_misses_after_cold_rev
+        );
+
+        // 3. Invalidate r1 & r2, then reverse scan bounded end=z -> forces cache misses hitting GetPrevRegion.
+        for rid in [1, 2] {
+            let r = pd_client.region_for_id(rid).await.unwrap();
+            pd_client.invalidate_region_cache(r.ver_id()).await;
+        }
+        let mut rev_boundary = txn.owned_scanner(
+            (..b"z".to_vec()).into(),
+            super::ScanOptions::default().reverse(true).batch_size(10),
+        );
+        let got_boundary = collect_kv_scanner(&mut rev_boundary).await.unwrap();
+        let expected_before_z: Vec<KvPair> = expected_rev
+            .iter()
+            .filter(|p| p.key() < &Key::from(b"z".to_vec()))
+            .cloned()
+            .collect();
+        assert_eq!(got_boundary, expected_before_z);
+        assert_eq!(
+            retry_pd.get_prev_region_calls.load(Ordering::SeqCst),
+            prev_misses_after_cold_rev + 2,
+            "cache misses on region start boundaries [z] and [m] must invoke GetPrevRegion"
+        );
+
+        // 4. Forward scan across all 3 regions with batch_size=2.
+        let mut fwd_scanner = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().reverse(false).batch_size(2),
+        );
+        let fwd_pairs = collect_kv_scanner(&mut fwd_scanner).await.unwrap();
+        assert_eq!(fwd_pairs, expected_fwd);
+        assert_invalid_scanner(fwd_scanner.next().await);
+    }
+
+    #[tokio::test]
+    async fn kv_scanner_batch_size_boundaries_short_pages_and_empty_inverted_ranges() {
+        let mut data = BTreeMap::new();
+        // Put 4 items in region2 ([10], [250, 250]) and 1 item in region3 ([250, 250], []);
+        // region1 ([], [10]) is empty.
+        for i in 0..4u8 {
+            data.insert(vec![20, i], vec![i]);
+        }
+        data.insert(vec![250, 250, 1], vec![99]);
+
+        let recorded_limits = Arc::new(Mutex::new(Vec::new()));
+        let recorded_reqs = Arc::new(Mutex::new(Vec::new()));
+        let limits_c = recorded_limits.clone();
+        let reqs_c = recorded_reqs.clone();
+        let data_c = data.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                limits_c.lock().unwrap().push(scan.limit);
+                reqs_c.lock().unwrap().push((
+                    scan.start_key.clone(),
+                    scan.end_key.clone(),
+                    scan.reverse,
+                    scan.key_only,
+                    scan.sample_step,
+                ));
+                Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+            },
+        )));
+
+        let txn = Transaction::new(
+            Timestamp::from_version(50),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+
+        // 1. Inverted and empty ranges produce 0 RPCs for both forward and reverse.
+        for range in [
+            BoundRange::from("z".to_owned().."a".to_owned()),
+            BoundRange::from("a".to_owned().."a".to_owned()),
+            BoundRange::from("b".to_owned()..="a".to_owned()),
+        ] {
+            for reverse in [false, true] {
+                let mut s = txn.owned_scanner(
+                    range.clone(),
+                    super::ScanOptions::default().reverse(reverse).batch_size(4),
+                );
+                assert_eq!(s.next().await.unwrap(), None);
+                assert_invalid_scanner(s.next().await);
+            }
+        }
+        assert!(recorded_reqs.lock().unwrap().is_empty());
+
+        // 2. batch_size <= 1 falls back to 256.
+        for bad_batch_size in [0, 1] {
+            let mut s = txn.owned_scanner(
+                (..).into(),
+                super::ScanOptions::default().batch_size(bad_batch_size),
+            );
+            assert_eq!(collect_kv_scanner(&mut s).await.unwrap().len(), 5);
+            assert!(recorded_limits
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&lim| lim == super::SCANNER_BATCH_SIZE));
+            recorded_limits.lock().unwrap().clear();
+            recorded_reqs.lock().unwrap().clear();
+        }
+
+        // 3. Reverse scan exact-multiple full page (4 pairs in region2 with batch_size = 2):
+        // region3 (1 pair, short page) -> region2 page 1 ([20,3],[20,2], full) ->
+        // region2 page 2 ([20,1],[20,0], full) -> region2 page 3 (empty, short -> advances to r1) ->
+        // region1 (empty, loc.start_key == "" -> EOF).
+        let mut rev_exact = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().reverse(true).batch_size(2),
+        );
+        let rev_pairs = collect_kv_scanner(&mut rev_exact).await.unwrap();
+        let expected_rev: Vec<KvPair> = data
+            .iter()
+            .rev()
+            .map(|(k, v)| KvPair::new(k.clone(), v.clone()))
+            .collect();
+        assert_eq!(rev_pairs, expected_rev);
+        let trace = std::mem::take(&mut *recorded_reqs.lock().unwrap());
+        assert_eq!(
+            trace,
+            vec![
+                (vec![], vec![250, 250], true, false, 0),
+                (vec![250, 250], vec![10], true, false, 0),
+                (vec![20, 2], vec![10], true, false, 0),
+                (vec![20, 0], vec![10], true, false, 0),
+                (vec![10], vec![], true, false, 0),
+            ]
+        );
+
+        // 4. Reverse full page stops immediately without extra RPC when last_key == lower_bound.
+        let mut rev_bounded_exact = txn.owned_scanner(
+            (vec![20, 0]..vec![20, 4]).into(),
+            super::ScanOptions::default().reverse(true).batch_size(2),
+        );
+        let got = collect_kv_scanner(&mut rev_bounded_exact).await.unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(
+            recorded_reqs.lock().unwrap().len(),
+            2,
+            "full page ending exactly on lower_bound [20,0] stops with 0 extra RPCs"
+        );
+        recorded_reqs.lock().unwrap().clear();
+
+        // 5. key_only and sample_step propagate cleanly.
+        let mut sampled = txn.owned_scanner(
+            (vec![20, 0]..vec![20, 4]).into(),
+            super::ScanOptions::default()
+                .key_only(true)
+                .sample_step(2)
+                .batch_size(10),
+        );
+        let sampled_pairs = collect_kv_scanner(&mut sampled).await.unwrap();
+        assert_eq!(
+            sampled_pairs,
+            vec![
+                KvPair::new(vec![20, 0], vec![]),
+                KvPair::new(vec![20, 2], vec![]),
+            ]
+        );
+        assert_eq!(
+            *recorded_reqs.lock().unwrap(),
+            vec![(vec![20, 0], vec![20, 4], false, true, 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn kv_scanner_reverse_split_relocates_using_region_for_end_key() {
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = (0..300u32)
+            .map(|i| {
+                (
+                    format!("k{i:04}").into_bytes(),
+                    format!("v{i}").into_bytes(),
+                )
+            })
+            .collect();
+        let split = Arc::new(AtomicBool::new(false));
+        let first_request = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let split_c = split.clone();
+        let first_c = first_request.clone();
+        let reqs_c = requests.clone();
+        let data_c = data.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            reqs_c.lock().unwrap().push((
+                scan.start_key.clone(),
+                scan.end_key.clone(),
+                scan.reverse,
+            ));
+            if first_c.swap(false, Ordering::SeqCst) {
+                split_c.store(true, Ordering::SeqCst);
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(Default::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+        let pd_client = Arc::new(SplitPdClient {
+            inner: Arc::new(MockPdClient::new(kv)),
+            split,
+        });
+        let txn = Transaction::new(
+            Timestamp::from_version(50),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            ("k0000".to_owned()..="k0299".to_owned()).into(),
+            super::ScanOptions::default().reverse(true).batch_size(256),
+        );
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        let expected: Vec<KvPair> = data
+            .iter()
+            .rev()
+            .map(|(k, v)| KvPair::new(k.clone(), v.clone()))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                (b"k0299\0".to_vec(), b"k0000".to_vec(), true),
+                (b"k0299\0".to_vec(), b"k0150".to_vec(), true),
+                (b"k0150".to_vec(), b"k0000".to_vec(), true),
+            ]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn kv_scanner_response_error_vs_pair_error_lock_resolution(#[case] key_only: bool) {
+        let resp_locked = Arc::new(AtomicBool::new(true));
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+
+        let resp_locked_c = resp_locked.clone();
+        let scan_calls_c = scan_calls.clone();
+        let resolve_calls_c = resolve_calls.clone();
+        let get_calls_c = get_calls.clone();
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if let Some(scan) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                let n = scan_calls_c.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(scan.key_only, key_only);
+                if resp_locked_c.load(Ordering::SeqCst) {
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        error: Some(kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                key: b"k1".to_vec(),
+                                primary_lock: b"pk_resp".to_vec(),
+                                lock_version: 10,
+                                lock_ttl: 3000,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        pairs: Vec::new(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if n == 1 {
+                    // Full page (batch_size = 3):
+                    // - k1: plain pair
+                    // - k2: pair.error lock whose Get returns None -> must be skipped even with key_only=true
+                    // - k3: empty pair.key with pair.error.locked.key="k3" at end of full page!
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        pairs: vec![
+                            kvrpcpb::KvPair {
+                                key: b"k1".to_vec(),
+                                value: if key_only { vec![] } else { b"v1".to_vec() },
+                                ..Default::default()
+                            },
+                            kvrpcpb::KvPair {
+                                key: b"k2".to_vec(),
+                                value: vec![],
+                                error: Some(kvrpcpb::KeyError {
+                                    locked: Some(kvrpcpb::LockInfo {
+                                        key: b"k2".to_vec(),
+                                        primary_lock: b"k2".to_vec(),
+                                        lock_version: 11,
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            kvrpcpb::KvPair {
+                                // Empty pair.key must fall back to pair.error.locked.key
+                                key: Vec::new(),
+                                value: Vec::new(),
+                                error: Some(kvrpcpb::KeyError {
+                                    locked: Some(kvrpcpb::LockInfo {
+                                        key: b"k3".to_vec(),
+                                        primary_lock: b"k3".to_vec(),
+                                        lock_version: 12,
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if scan.start_key == b"k3\0" {
+                    // Page 2 after full page with empty pair.key="k3" resumed at k3\0.
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        pairs: vec![kvrpcpb::KvPair {
+                            key: b"k4".to_vec(),
+                            value: if key_only { vec![] } else { b"v4".to_vec() },
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected scan request: {scan:?}");
+            }
+            if let Some(check) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                assert_eq!(check.primary_key, b"pk_resp");
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    action: kvrpcpb::Action::LockNotExistRollback as i32,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::ResolveLockRequest>() {
+                resolve_calls_c.fetch_add(1, Ordering::SeqCst);
+                resp_locked_c.store(false, Ordering::SeqCst);
+                return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+            }
+            if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                get_calls_c.lock().unwrap().push(get.key.clone());
+                if get.key == b"k2" {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        not_found: true,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if get.key == b"k3" {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"v3_resolved".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected Get key: {:?}", get.key);
+            }
+            panic!("unexpected request type: {:?}", req.type_id());
+        });
+
+        let pd_client = Arc::new(MockPdClient::new(kv));
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (b"k1".to_vec()..b"k9".to_vec()).into(),
+            super::ScanOptions::default()
+                .batch_size(3)
+                .key_only(key_only),
+        );
+
+        // First next() handles ScanResponse.error lock retry, then emits k1 immediately WITHOUT
+        // resolving k2/k3 yet!
+        let p1 = scanner.next().await.unwrap().unwrap();
+        assert_eq!(
+            p1,
+            KvPair::new(
+                b"k1".to_vec(),
+                if key_only { vec![] } else { b"v1".to_vec() }
+            )
+        );
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            get_calls.lock().unwrap().is_empty(),
+            "single-key Get must only run when advancing to locked pair"
+        );
+
+        // Advancing past k1 hits k2 (Get returns None -> skipped even when key_only=true),
+        // then hits k3 (empty pair.key populated from locked.key -> Get returns v3_resolved).
+        let p2 = scanner.next().await.unwrap().unwrap();
+        assert_eq!(p2, KvPair::new(b"k3".to_vec(), b"v3_resolved".to_vec()));
+        assert_eq!(
+            *get_calls.lock().unwrap(),
+            vec![b"k2".to_vec(), b"k3".to_vec()]
+        );
+
+        // Page 2 resumed at k3\0 and returned k4, then EOF.
+        let p3 = scanner.next().await.unwrap().unwrap();
+        assert_eq!(
+            p3,
+            KvPair::new(
+                b"k4".to_vec(),
+                if key_only { vec![] } else { b"v4".to_vec() }
+            )
+        );
+        assert_eq!(scanner.next().await.unwrap(), None);
+        assert_invalid_scanner(scanner.next().await);
+    }
+
+    #[tokio::test]
+    async fn kv_scanner_non_lock_key_errors_and_max_ts_pair_lock() {
+        // 1. Response-level non-lock KeyError returns Error::KeyError without lock resolution.
+        let pd_resp_err = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    error: Some(kvrpcpb::KeyError {
+                        abort: "resp_aborted".to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_resp_err,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        let mut s = txn.owned_scanner((..).into(), super::ScanOptions::default());
+        assert!(matches!(
+            s.next().await,
+            Err(crate::Error::KeyError(e)) if e.abort == "resp_aborted"
+        ));
+        assert_invalid_scanner(s.next().await);
+
+        // 2. Pair-level non-lock KeyError returns Error::KeyError without issuing Get.
+        let pd_pair_err = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: b"k1".to_vec(),
+                        error: Some(kvrpcpb::KeyError {
+                            retryable: "pair_retryable".to_owned(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_pair_err,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        let mut s = txn.owned_scanner((..).into(), super::ScanOptions::default());
+        assert!(matches!(
+            s.next().await,
+            Err(crate::Error::KeyError(e)) if e.retryable == "pair_retryable"
+        ));
+        assert_invalid_scanner(s.next().await);
+
+        // 3. Empty resolved value on pair lock is skipped, and MaxTS single-key Get works cleanly.
+        let get_reqs = Arc::new(Mutex::new(Vec::new()));
+        let get_reqs_c = get_reqs.clone();
+        let pd_max_ts = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.downcast_ref::<kvrpcpb::ScanRequest>().is_some() {
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        pairs: vec![
+                            kvrpcpb::KvPair {
+                                key: b"k_empty".to_vec(),
+                                error: Some(kvrpcpb::KeyError {
+                                    locked: Some(kvrpcpb::LockInfo {
+                                        key: b"k_empty".to_vec(),
+                                        primary_lock: b"k_empty".to_vec(),
+                                        lock_version: 5,
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            kvrpcpb::KvPair {
+                                key: b"k_live".to_vec(),
+                                value: b"ok".to_vec(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    get_reqs_c
+                        .lock()
+                        .unwrap()
+                        .push((get.key.clone(), get.version));
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: Vec::new(),
+                        not_found: false,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request");
+            },
+        )));
+        let max_txn = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            pd_max_ts,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        let mut s = max_txn.owned_scanner((b"k".to_vec()..).into(), super::ScanOptions::default());
+        assert_eq!(
+            s.next().await.unwrap().unwrap(),
+            KvPair::new(b"k_live".to_vec(), b"ok".to_vec())
+        );
+        assert_eq!(
+            *get_reqs.lock().unwrap(),
+            vec![(b"k_empty".to_vec(), u64::MAX)]
+        );
+    }
+
+    #[tokio::test]
+    async fn kv_scanner_page_stepping_visibility_hooks_and_mutex_release() {
+        let mut data = BTreeMap::new();
+        data.insert(vec![15], b"v15".to_vec());
+        data.insert(vec![25], b"v25".to_vec());
+        let data_c = data.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(scan) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    let mut resp = mock_scan_response(&data_c, scan);
+                    if let Some(p) = resp.pairs.iter_mut().find(|p| p.key == vec![25]) {
+                        p.value.clear();
+                        p.error = Some(kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                key: vec![25],
+                                lock_version: 7,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(Box::new(resp) as Box<dyn Any>);
+                }
+                if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: data_c.get(&get.key).cloned().unwrap_or_default(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request");
+            },
+        )));
+
+        // Mimic tidb-store::KVSnapshot holding Transaction/Snapshot behind tokio::sync::Mutex:
+        // create KVScanner under the lock, release the lock immediately, and stream outside it.
+        let snapshot_mutex = Arc::new(tokio::sync::Mutex::new(Transaction::new(
+            Timestamp::from_version(50),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        )));
+
+        let mut scanner = {
+            let guard = snapshot_mutex.lock().await;
+            guard.owned_scanner((..).into(), super::ScanOptions::default())
+        };
+        // Mutex is already released and acquirable before/between scanner RPCs.
+        let _reacquire = snapshot_mutex
+            .try_lock()
+            .expect("snapshot mutex must not be borrowed by KVScanner");
+
+        // Page 1 hits empty region1 ([], [10]): next_page reports Fetched(0, has_more_pages=true) so
+        // callers run check_visibility even on empty page RPCs.
+        assert_eq!(
+            scanner.next_page().await.unwrap(),
+            super::PageStatus::Fetched {
+                raw_pairs: 0,
+                has_more_pages: true,
+            }
+        );
+        assert!(scanner.next_in_page().await.unwrap().is_none());
+
+        // Page 2 hits region2 ([10], [250, 250]) and fetches 2 pairs.
+        assert_eq!(
+            scanner.next_page().await.unwrap(),
+            super::PageStatus::Fetched {
+                raw_pairs: 2,
+                has_more_pages: true,
+            }
+        );
+        assert_eq!(scanner.current_page_remaining(), 2);
+
+        // Calling next_page before draining buffered pairs must fail without dropping pairs or
+        // invalidating the scanner.
+        let unconsumed_err = scanner
+            .next_page()
+            .await
+            .expect_err("next_page must reject unconsumed buffered pairs");
+        assert!(
+            unconsumed_err.to_string().contains("unconsumed pairs"),
+            "unexpected error: {unconsumed_err:?}"
+        );
+        assert!(scanner.is_valid());
+        assert_eq!(scanner.current_page_remaining(), 2);
+
+        assert!(!scanner.next_pair_needs_lock_resolution());
+        assert_eq!(
+            scanner.next_in_page().await.unwrap().unwrap(),
+            KvPair::new(vec![15], b"v15".to_vec())
+        );
+        // Reject again when 1 pair remains, then drain the remaining pair cleanly.
+        assert!(scanner.next_page().await.is_err());
+        assert!(scanner.is_valid());
+        assert_eq!(scanner.current_page_remaining(), 1);
+        assert!(scanner.next_pair_needs_lock_resolution());
+        assert_eq!(
+            scanner.next_in_page().await.unwrap().unwrap(),
+            KvPair::new(vec![25], b"v25".to_vec())
+        );
+        assert_eq!(scanner.current_page_remaining(), 0);
+
+        // Close cancels cleanly and releases state.
+        scanner.close();
+        assert!(!scanner.is_valid());
+        assert!(!scanner.has_more_pages());
+        assert_eq!(scanner.current_page_remaining(), 0);
+        assert_invalid_scanner(scanner.next().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_read_timeout_and_deadline_exceeded_retry() {
+        let seen_deadlines = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen_deadlines.clone();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_c = attempt.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(scan) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    let ctx = scan.context.as_ref().unwrap();
+                    seen_c.lock().unwrap().push(ctx.max_execution_duration_ms);
+                    if attempt_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::ScanResponse {
+                            region_error: Some(errorpb::Error {
+                                server_is_busy: Some(errorpb::ServerIsBusy {
+                                    reason: "deadline is exceeded".to_owned(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        pairs: vec![kvrpcpb::KvPair {
+                            key: b"k1".to_vec(),
+                            value: b"v1".to_vec(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let ms = get
+                        .context
+                        .as_ref()
+                        .map_or(0, |c| c.max_execution_duration_ms);
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: ms.to_string().into_bytes(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request");
+            },
+        )));
+
+        // TransactionOptions::read_timeout still applies to Get, NOT to ScanRequest when
+        // ScanOptions::read_timeout is None (matching client-go scan.go:265).
+        let mut txn = Transaction::new(
+            Timestamp::from_version(50),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .request_source(Some("unit_test".to_owned()))
+                .read_timeout(Some(Duration::from_millis(750))),
+            Keyspace::Disable,
+        );
+        assert_eq!(
+            txn.get(b"k_get".to_vec()).await.unwrap(),
+            Some(b"750".to_vec())
+        );
+
+        let mut default_scanner = txn.owned_scanner(
+            (b"k1".to_vec()..b"k9".to_vec()).into(),
+            super::ScanOptions::default(),
+        );
+        let start = tokio::time::Instant::now();
+        let got = collect_kv_scanner(&mut default_scanner).await.unwrap();
+        assert_eq!(got, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Borrowed Scanner<'a> also must not inherit TransactionOptions::read_timeout.
+        let mut borrowed = txn.scanner(b"k1".to_vec()..b"k9".to_vec()).await.unwrap();
+        assert_eq!(
+            borrowed.next().await.unwrap().unwrap(),
+            KvPair::new(b"k1".to_vec(), b"v1".to_vec())
+        );
+        assert!(borrowed.next().await.unwrap().is_none());
+
+        // Explicit ScanOptions::read_timeout(Some(..)) IS sent on first scan attempt and retried
+        // immediately on ServerIsBusy("deadline is exceeded") with default timeout (0).
+        attempt.store(0, Ordering::SeqCst);
+        let mut timed_scanner = txn.owned_scanner(
+            (b"k1".to_vec()..b"k9".to_vec()).into(),
+            super::ScanOptions::default().read_timeout(Some(Duration::from_millis(400))),
+        );
+        let start_timed = tokio::time::Instant::now();
+        let got_timed = collect_kv_scanner(&mut timed_scanner).await.unwrap();
+        assert_eq!(got_timed, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert!(start_timed.elapsed() < Duration::from_millis(50));
+        assert_eq!(*seen_deadlines.lock().unwrap(), vec![0, 0, 0, 400, 0]);
+    }
+
+    #[tokio::test]
+    async fn kv_scanner_survives_dropped_parent_snapshot_and_client() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        use crate::proto::pdpb;
+        use crate::BatchConfig;
+        use crate::Config;
+        use crate::TransactionClient;
+
+        let encoded_split: Vec<u8> = Key::from(b"m".to_vec()).to_encoded().into();
+        let peer = metapb::Peer {
+            id: 101,
+            store_id: 1,
+            ..Default::default()
+        };
+        let r1 = metapb::Region {
+            id: 1,
+            start_key: Vec::new(),
+            end_key: encoded_split.clone(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 1,
+            }),
+            peers: vec![peer.clone()],
+            ..Default::default()
+        };
+        let r2 = metapb::Region {
+            id: 2,
+            start_key: encoded_split.clone(),
+            end_key: Vec::new(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 1,
+            }),
+            peers: vec![peer.clone()],
+            ..Default::default()
+        };
+
+        #[derive(Clone)]
+        struct FakePd {
+            pd_addr: String,
+            tikv_addr: String,
+            encoded_split: Vec<u8>,
+            r1: metapb::Region,
+            r2: metapb::Region,
+            leader: metapb::Peer,
+        }
+
+        impl NamedService for FakePd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct PdMembersSvc(String);
+        impl UnaryService<pdpb::GetMembersRequest> for PdMembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let member = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.0.clone()],
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        ..Default::default()
+                    }),
+                    members: vec![member.clone()],
+                    leader: Some(member),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct PdRegionSvc {
+            split: Vec<u8>,
+            r1: metapb::Region,
+            r2: metapb::Region,
+            leader: metapb::Peer,
+            prev: bool,
+        }
+
+        impl UnaryService<pdpb::GetRegionRequest> for PdRegionSvc {
+            type Response = pdpb::GetRegionResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<pdpb::GetRegionRequest>) -> Self::Future {
+                let key = &req.get_ref().region_key;
+                let region = if self.prev {
+                    if !key.is_empty() && key <= &self.split {
+                        self.r1.clone()
+                    } else {
+                        self.r2.clone()
+                    }
+                } else if key < &self.split {
+                    self.r1.clone()
+                } else {
+                    self.r2.clone()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        ..Default::default()
+                    }),
+                    region: Some(region),
+                    leader: Some(self.leader.clone()),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct PdStoreSvc(String);
+        impl UnaryService<pdpb::GetStoreRequest> for PdStoreSvc {
+            type Response = pdpb::GetStoreResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<pdpb::GetStoreRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetStoreResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        ..Default::default()
+                    }),
+                    store: Some(metapb::Store {
+                        id: req.get_ref().store_id,
+                        address: self.0.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakePd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let pd = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(PdMembersSvc(pd.pd_addr), req)
+                                .await
+                        }
+                        "/pdpb.PD/GetRegion" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(
+                                    PdRegionSvc {
+                                        split: pd.encoded_split,
+                                        r1: pd.r1,
+                                        r2: pd.r2,
+                                        leader: pd.leader,
+                                        prev: false,
+                                    },
+                                    req,
+                                )
+                                .await
+                        }
+                        "/pdpb.PD/GetPrevRegion" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(
+                                    PdRegionSvc {
+                                        split: pd.encoded_split,
+                                        r1: pd.r1,
+                                        r2: pd.r2,
+                                        leader: pd.leader,
+                                        prev: true,
+                                    },
+                                    req,
+                                )
+                                .await
+                        }
+                        "/pdpb.PD/GetStore" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(PdStoreSvc(pd.tikv_addr), req)
+                                .await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct FakeTikv(Arc<BTreeMap<Vec<u8>, Vec<u8>>>);
+
+        impl NamedService for FakeTikv {
+            const NAME: &'static str = "tikvpb.Tikv";
+        }
+
+        struct KvScanSvc(Arc<BTreeMap<Vec<u8>, Vec<u8>>>);
+        impl UnaryService<kvrpcpb::ScanRequest> for KvScanSvc {
+            type Response = kvrpcpb::ScanResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<kvrpcpb::ScanRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(mock_scan_response(
+                    &self.0,
+                    req.get_ref(),
+                ))))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakeTikv
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let data = self.0.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let resp = match path.as_str() {
+                        "/tikvpb.Tikv/KvScan" => grpc.unary(KvScanSvc(data), req).await,
+                        other => panic!("unexpected TiKV path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let mut data = BTreeMap::new();
+        for (k, v) in [
+            (b"a1".to_vec(), b"va1".to_vec()),
+            (b"b1".to_vec(), b"vb1".to_vec()),
+            (b"m1".to_vec(), b"vm1".to_vec()),
+            (b"n1".to_vec(), b"vn1".to_vec()),
+        ] {
+            data.insert(k, v);
+        }
+        let expected_fwd = vec![
+            KvPair::new(b"a1".to_vec(), b"va1".to_vec()),
+            KvPair::new(b"b1".to_vec(), b"vb1".to_vec()),
+            KvPair::new(b"m1".to_vec(), b"vm1".to_vec()),
+            KvPair::new(b"n1".to_vec(), b"vn1".to_vec()),
+        ];
+        let expected_rev: Vec<KvPair> = expected_fwd.iter().cloned().rev().collect();
+
+        let tikv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tikv_addr = tikv_listener.local_addr().unwrap().to_string();
+        let tikv_incoming = TcpIncoming::from_listener(tikv_listener, true, None).unwrap();
+        let tikv_server = tokio::spawn(
+            Server::builder()
+                .add_service(FakeTikv(Arc::new(data.clone())))
+                .serve_with_incoming(tikv_incoming),
+        );
+
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_incoming = TcpIncoming::from_listener(pd_listener, true, None).unwrap();
+        let pd_server = tokio::spawn(
+            Server::builder()
+                .add_service(FakePd {
+                    pd_addr: pd_addr.clone(),
+                    tikv_addr,
+                    encoded_split,
+                    r1,
+                    r2,
+                    leader: peer,
+                })
+                .serve_with_incoming(pd_incoming),
+        );
+
+        let config = Config::default().with_batch(BatchConfig {
+            max_batch_size: 0,
+            ..Default::default()
+        });
+        let client = TransactionClient::new_with_config(vec![pd_addr], config)
+            .await
+            .unwrap();
+        let ts = Timestamp::from_version(50);
+
+        for (reverse, expected) in [(false, &expected_fwd), (true, &expected_rev)] {
+            let scan_opts = super::ScanOptions::default().reverse(reverse).batch_size(2);
+
+            // 1. Snapshot::into_scanner (consumes and drops Snapshot immediately).
+            let mut s1 = client
+                .snapshot(ts.clone(), TransactionOptions::new_optimistic())
+                .into_scanner(.., scan_opts.clone());
+            assert_eq!(&collect_kv_scanner(&mut s1).await.unwrap(), expected);
+            assert_invalid_scanner(s1.next().await);
+
+            // 2. Snapshot::scanner_with_options followed by explicit drop(snapshot).
+            let snap = client.snapshot(ts.clone(), TransactionOptions::new_optimistic());
+            let mut s2 = snap.scanner_with_options(.., scan_opts.clone());
+            drop(snap);
+            assert_eq!(&collect_kv_scanner(&mut s2).await.unwrap(), expected);
+            assert_invalid_scanner(s2.next().await);
+
+            // 3. TransactionClient::scanner (creates and drops temporary Snapshot internally).
+            let mut s3 = client.scanner(
+                ts.clone(),
+                TransactionOptions::new_optimistic(),
+                ..,
+                scan_opts,
+            );
+            assert_eq!(&collect_kv_scanner(&mut s3).await.unwrap(), expected);
+            assert_invalid_scanner(s3.next().await);
+        }
+
+        // 4. Read-only Transaction::owned_scanner survives dropping parent Transaction.
+        let data_c = data.clone();
+        let mock_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+            },
+        )));
+        for (reverse, expected) in [(false, &expected_fwd), (true, &expected_rev)] {
+            let txn = Transaction::new(
+                Timestamp::from_version(50),
+                mock_pd.clone(),
+                TransactionOptions::new_optimistic().read_only(),
+                Keyspace::Disable,
+            );
+            let mut s4 = txn.owned_scanner(
+                (..).into(),
+                super::ScanOptions::default().reverse(reverse).batch_size(2),
+            );
+            drop(txn);
+            assert_eq!(&collect_kv_scanner(&mut s4).await.unwrap(), expected);
+            assert_invalid_scanner(s4.next().await);
+        }
+
+        pd_server.abort();
+        tikv_server.abort();
     }
 }

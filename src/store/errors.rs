@@ -114,7 +114,13 @@ has_str_error!(kvrpcpb::UnsafeDestroyRangeResponse);
 
 impl HasKeyErrors for kvrpcpb::ScanResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(self.pairs.iter_mut().map(|pair| pair.error.take()))
+        extract_errors(
+            self.error
+                .take()
+                .into_iter()
+                .map(Some)
+                .chain(self.pairs.iter_mut().map(|pair| pair.error.take())),
+        )
     }
 }
 

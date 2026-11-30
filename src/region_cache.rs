@@ -96,6 +96,40 @@ impl<C: RetryClientTrait> RegionCache<C> {
         self.read_through_region_by_key(key.clone()).await
     }
 
+    /// Retrieve cache entry covering `key` as an exclusive/inclusive end key `(start_key, end_key]`.
+    ///
+    /// On a cache miss, queries PD via `get_region` and falls back to `get_prev_region` when `key`
+    /// matches a region boundary (`reg.start_key == key && !key.is_empty()`), matching client-go
+    /// `RegionCache.LocateEndKey`.
+    pub async fn get_region_by_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
+        let region_cache_guard = self.region_cache.read().await;
+        let candidate = if key.is_empty() {
+            region_cache_guard
+                .key_to_ver_id
+                .iter()
+                .next_back()
+                .map(|(_, ver_id)| ver_id.clone())
+        } else {
+            region_cache_guard
+                .key_to_ver_id
+                .range::<Key, _>(..key)
+                .next_back()
+                .map(|(_, ver_id)| ver_id.clone())
+        };
+
+        if let Some(candidate_ver_id) = candidate {
+            let region = region_cache_guard
+                .ver_id_to_region
+                .get(&candidate_ver_id)
+                .unwrap();
+            if region.contains_by_end(key) {
+                return Ok(region.clone());
+            }
+        }
+        drop(region_cache_guard);
+        self.read_through_region_by_end_key(key.clone()).await
+    }
+
     /// Look up a cached region by its exact [`RegionVerId`] without querying PD.
     ///
     /// Mirrors client-go `RegionCache.GetCachedRegionWithRLock`
@@ -161,6 +195,76 @@ impl<C: RetryClientTrait> RegionCache<C> {
             region_id = region.id(),
             leader_store_id:? = region.leader.as_ref().map(|l| l.store_id);
             "region cache: loaded region by key from PD"
+        );
+        self.add_region(region.clone()).await;
+        Ok(region)
+    }
+
+    /// Force read through by end key from PD and update the cache.
+    pub async fn read_through_region_by_end_key(&self, key: Key) -> Result<RegionWithLeader> {
+        // go-exception: client-go `LocateEndKey(nil)` makes a single `GetRegion(nil)` PD call and
+        // returns the first region (a latent quirk TiDB never hits because it supplies a non-empty
+        // upper bound). `client-rust` exposes unbounded end keys in reverse scans (`Key::EMPTY`),
+        // so walk forward with a bounded loop to locate the actual tail region (`end_key.is_empty()`).
+        const MAX_EMPTY_END_KEY_WALK_STEPS: usize = 1024;
+        if key.is_empty() {
+            let mut cursor: Vec<u8> = {
+                let guard = self.region_cache.read().await;
+                guard
+                    .key_to_ver_id
+                    .iter()
+                    .next_back()
+                    .and_then(|(_, ver_id)| guard.ver_id_to_region.get(ver_id))
+                    .map(|region| region.region.end_key.clone())
+                    .unwrap_or_default()
+            };
+            for _ in 0..MAX_EMPTY_END_KEY_WALK_STEPS {
+                let region = timed_load(
+                    RegionCacheOp::GetRegionWhenMiss,
+                    self.inner_client.clone().get_region(cursor.clone()),
+                )
+                .await?;
+                self.add_region(region.clone()).await;
+                let next_end = region.region.end_key.clone();
+                if next_end.is_empty() {
+                    debug!(
+                        region_id = region.id(),
+                        leader_store_id:? = region.leader.as_ref().map(|l| l.store_id);
+                        "region cache: loaded tail region by empty end key from PD"
+                    );
+                    return Ok(region);
+                }
+                if !cursor.is_empty() && next_end <= cursor {
+                    return Err(Error::RegionForKeyNotFound { key: cursor });
+                }
+                cursor = next_end;
+            }
+            return Err(Error::StringError(format!(
+                "exceeded {MAX_EMPTY_END_KEY_WALK_STEPS} steps walking regions for empty end key"
+            )));
+        }
+
+        let region = timed_load(
+            RegionCacheOp::GetRegionWhenMiss,
+            self.inner_client.clone().get_region(key.clone().into()),
+        )
+        .await?;
+        let key_bytes: &[u8] = (&key).into();
+        let region = if !region.region.start_key.is_empty()
+            && region.region.start_key.as_slice() == key_bytes
+        {
+            timed_load(
+                RegionCacheOp::GetRegionWhenMiss,
+                self.inner_client.clone().get_prev_region(key.into()),
+            )
+            .await?
+        } else {
+            region
+        };
+        debug!(
+            region_id = region.id(),
+            leader_store_id:? = region.leader.as_ref().map(|l| l.store_id);
+            "region cache: loaded region by end key from PD"
         );
         self.add_region(region.clone()).await;
         Ok(region)
@@ -368,6 +472,7 @@ mod test {
     struct MockRetryClient {
         pub regions: Mutex<HashMap<RegionId, RegionWithLeader>>,
         pub get_region_count: AtomicU64,
+        pub get_prev_region_count: AtomicU64,
     }
 
     #[async_trait]
@@ -385,6 +490,30 @@ mod test {
                 .map(|(_, r)| r.clone())
                 .next()
                 .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
+        }
+
+        async fn get_prev_region(
+            self: Arc<Self>,
+            key: Vec<u8>,
+        ) -> Result<crate::region::RegionWithLeader> {
+            self.get_prev_region_count.fetch_add(1, SeqCst);
+            let k: Key = key.clone().into();
+            let guard = self.regions.lock().await;
+            let current = guard
+                .values()
+                .find(|r| r.contains(&k))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::StringError("MockRetryClient: region not found".to_owned())
+                })?;
+            if current.region.start_key.is_empty() {
+                return Err(Error::RegionForKeyNotFound { key });
+            }
+            guard
+                .values()
+                .find(|r| r.region.end_key == current.region.start_key)
+                .cloned()
+                .ok_or_else(|| Error::RegionForKeyNotFound { key })
         }
 
         async fn get_region_by_id(
@@ -633,6 +762,126 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_get_region_by_end_key() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let r1 = region(1, vec![], vec![10]);
+        let r2 = region(2, vec![10], vec![20]);
+        let r3 = region(3, vec![20], vec![]);
+        {
+            let mut guard = retry_client.regions.lock().await;
+            guard.insert(1, r1.clone());
+            guard.insert(2, r2.clone());
+            guard.insert(3, r3.clone());
+        }
+        let cache = RegionCache::new(retry_client.clone());
+
+        // Cache miss on empty end_key walks forward from start until reaching the tail region.
+        assert_eq!(cache.get_region_by_end_key(&Key::EMPTY).await?, r3);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 3);
+        assert_eq!(retry_client.get_prev_region_count.load(SeqCst), 0);
+
+        // Repeat lookup hits the cache with zero PD calls, including region boundaries.
+        assert_eq!(cache.get_region_by_end_key(&Key::EMPTY).await?, r3);
+        assert_eq!(cache.get_region_by_end_key(&vec![20].into()).await?, r2);
+        assert_eq!(cache.get_region_by_end_key(&vec![15].into()).await?, r2);
+        assert_eq!(cache.get_region_by_end_key(&vec![10].into()).await?, r1);
+        assert_eq!(cache.get_region_by_end_key(&vec![5].into()).await?, r1);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 3);
+        assert_eq!(retry_client.get_prev_region_count.load(SeqCst), 0);
+
+        // Invalidate r1 so looking up [10] misses cache: get_region([10]) returns r2
+        // whose start_key == [10], so get_prev_region([10]) is called to load r1.
+        cache.invalidate_region_cache(r1.ver_id()).await;
+        assert_eq!(cache.get_region_by_end_key(&vec![10].into()).await?, r1);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 4);
+        assert_eq!(retry_client.get_prev_region_count.load(SeqCst), 1);
+
+        // Invalidate r2 and look up interior key [15]: get_region([15]) returns r2
+        // with start_key != [15], so get_prev_region is not called.
+        cache.invalidate_region_cache(r2.ver_id()).await;
+        assert_eq!(cache.get_region_by_end_key(&vec![15].into()).await?, r2);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 5);
+        assert_eq!(retry_client.get_prev_region_count.load(SeqCst), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_region_by_end_key_bounds_empty_walk() {
+        #[derive(Default)]
+        struct EndlessChainRetryClient {
+            get_region_calls: AtomicU64,
+        }
+
+        #[async_trait]
+        impl RetryClientTrait for EndlessChainRetryClient {
+            async fn get_region(
+                self: Arc<Self>,
+                key: Vec<u8>,
+            ) -> Result<crate::region::RegionWithLeader> {
+                let step = self.get_region_calls.fetch_add(1, SeqCst);
+                let next_end = (step + 1).to_be_bytes().to_vec();
+                Ok(region(step + 1, key, next_end))
+            }
+
+            async fn get_prev_region(
+                self: Arc<Self>,
+                _key: Vec<u8>,
+            ) -> Result<crate::region::RegionWithLeader> {
+                unreachable!()
+            }
+
+            async fn get_region_by_id(
+                self: Arc<Self>,
+                _region_id: RegionId,
+            ) -> Result<crate::region::RegionWithLeader> {
+                unreachable!()
+            }
+
+            async fn get_store(
+                self: Arc<Self>,
+                _id: crate::region::StoreId,
+            ) -> Result<metapb::Store> {
+                unreachable!()
+            }
+
+            async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+                unreachable!()
+            }
+
+            async fn get_timestamp(self: Arc<Self>) -> Result<crate::proto::pdpb::Timestamp> {
+                unreachable!()
+            }
+
+            async fn get_timestamp_silent(
+                self: Arc<Self>,
+            ) -> Result<crate::proto::pdpb::Timestamp> {
+                unreachable!()
+            }
+
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+                unreachable!()
+            }
+
+            async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+                unreachable!()
+            }
+        }
+
+        let retry_client = Arc::new(EndlessChainRetryClient::default());
+        let cache = RegionCache::new(retry_client.clone());
+        let err = cache
+            .get_region_by_end_key(&Key::EMPTY)
+            .await
+            .expect_err("walk past MAX_EMPTY_END_KEY_WALK_STEPS must error");
+        assert!(
+            err.to_string().contains("exceeded 1024 steps"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(retry_client.get_region_calls.load(SeqCst), 1024);
+    }
+
+    #[tokio::test]
     async fn test_get_cached_region_by_ver_id() {
         let retry_client = Arc::new(MockRetryClient::default());
         let cache = RegionCache::new(retry_client.clone());
@@ -747,5 +996,63 @@ mod test {
 
         store.labels[1].value = "other".to_string();
         assert!(is_valid_tikv_store(&store));
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    #[tokio::test]
+    async fn test_get_region_by_end_key_records_cache_miss_metrics() -> Result<()> {
+        crate::metrics::register();
+        let before_ok = {
+            prometheus::gather()
+                .into_iter()
+                .find(|f| f.get_name() == "tidb_tikvclient_region_cache_operations_total")
+                .and_then(|f| {
+                    f.get_metric()
+                        .iter()
+                        .find(|m| {
+                            m.get_label().iter().any(|l| {
+                                l.get_name() == "type" && l.get_value() == "get_region_when_miss"
+                            }) && m
+                                .get_label()
+                                .iter()
+                                .any(|l| l.get_name() == "result" && l.get_value() == "ok")
+                        })
+                        .map(|m| m.get_counter().get_value() as u64)
+                })
+                .unwrap_or(0)
+        };
+
+        let retry_client = Arc::new(MockRetryClient::default());
+        {
+            let mut guard = retry_client.regions.lock().await;
+            guard.insert(1, region(1, vec![], vec![10]));
+            guard.insert(2, region(2, vec![10], vec![]));
+        }
+        let cache = RegionCache::new(retry_client);
+        assert_eq!(cache.get_region_by_end_key(&vec![10].into()).await?.id(), 1);
+
+        let after_ok = prometheus::gather()
+            .into_iter()
+            .find(|f| f.get_name() == "tidb_tikvclient_region_cache_operations_total")
+            .unwrap()
+            .get_metric()
+            .iter()
+            .find(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == "type" && l.get_value() == "get_region_when_miss")
+                    && m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == "result" && l.get_value() == "ok")
+            })
+            .unwrap()
+            .get_counter()
+            .get_value() as u64;
+        // Miss triggered both get_region([10]) and get_prev_region([10]).
+        assert!(
+            after_ok >= before_ok + 2,
+            "before={before_ok}, after={after_ok}"
+        );
+        Ok(())
     }
 }

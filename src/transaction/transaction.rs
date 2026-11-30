@@ -42,6 +42,9 @@ use crate::Result;
 use crate::Value;
 
 mod scanner;
+pub use scanner::KVScanner;
+pub use scanner::PageStatus;
+pub use scanner::ScanOptions;
 pub use scanner::Scanner;
 
 /// An undo-able set of actions on the dataset.
@@ -177,54 +180,22 @@ impl<PdC: PdClient> Transaction<PdC> {
         let keyspace = self.keyspace;
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
-        let priority = self.options.priority;
-        let request_source = self.options.request_source.clone();
+        let read_ctx = OwnedReadContext::from_options(&self.options);
 
-        if timestamp.version() == u64::MAX {
-            return self
-                .buffer
-                .get_or_else(key, |key| {
-                    get_at_max_ts(
-                        rpc,
-                        keyspace,
-                        key,
-                        retry_options,
-                        hints,
-                        read_timeout,
-                        priority,
-                        request_source,
-                    )
-                })
-                .await;
-        }
         // client-go `KVSnapshot.get` (txnsnapshot/snapshot.go:786): ForRead through the
         // snapshot's `ClientHelper`.
         self.buffer
-            .get_or_else(key, |key| async move {
-                let mut request = new_get_request(key, timestamp.clone());
-                apply_read_context(priority, request_source.as_deref(), &mut request.context);
-                let plan = PlanBuilder::new(rpc, keyspace, request)
-                    .read_lock_hints(hints.clone())
-                    // `tikv_client_read_timeout` (snapshot.go:845).
-                    .read_timeout(read_timeout, false)
-                    // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
-                    .resolve_lock_for_read(
-                        timestamp,
-                        retry_options.lock_backoff,
-                        keyspace,
-                        hints,
-                        true,
-                    )
-                    // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
-                    // snapshot.go:698, used at :750), for the read and its lock
-                    // resolution alike, not a fixed budget (tidb-rs
-                    // `client-go-parity.md` P0-1).
-                    .lock_region_backoff(retry_options.region_backoff.clone())
-                    .retry_multi_region(retry_options.region_backoff)
-                    .merge(CollectSingle)
-                    .post_process_default()
-                    .plan();
-                plan.execute().await
+            .get_or_else(key, |key| {
+                execute_point_get(
+                    rpc,
+                    keyspace,
+                    timestamp,
+                    key,
+                    retry_options,
+                    hints,
+                    read_timeout,
+                    read_ctx,
+                )
             })
             .await
     }
@@ -352,15 +323,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         let retry_options = self.options.retry_options.for_read();
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
-        let priority = self.options.priority;
-        let request_source = self.options.request_source.clone();
+        let read_ctx = OwnedReadContext::from_options(&self.options);
 
         // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
         // through the snapshot's `ClientHelper`.
         self.buffer
             .batch_get_or_else(keys, move |keys| async move {
                 let mut request = new_batch_get_request(keys, timestamp.clone());
-                apply_read_context(priority, request_source.as_deref(), &mut request.context);
+                apply_read_context(&read_ctx, &mut request.context);
                 let plan = PlanBuilder::new(rpc, keyspace, request)
                     .read_lock_hints(hints.clone())
                     // `tikv_client_read_timeout`, per region (snapshot.go:631).
@@ -539,6 +509,10 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// A [`CopSender`](crate::CopSender) reading at the transaction's timestamp.
     pub fn cop_sender(&self) -> Result<super::CopSender<PdC>> {
         super::CopSender::new(self.rpc.clone(), self.keyspace, self.timestamp.clone())
+    }
+
+    pub(crate) fn owned_scanner(&self, range: BoundRange, options: ScanOptions) -> KVScanner<PdC> {
+        KVScanner::from_transaction(self, range, options)
     }
 
     /// Sets the value associated with the given key.
@@ -900,8 +874,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let rpc = self.rpc.clone();
         let retry_options = self.options.retry_options.for_read();
         let keyspace = self.keyspace;
-        let priority = self.options.priority;
-        let request_source = self.options.request_source.clone();
+        let read_ctx = OwnedReadContext::from_options(&self.options);
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 
         self.buffer
@@ -918,7 +891,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                         key_only,
                         reverse,
                     );
-                    apply_read_context(priority, request_source.as_deref(), &mut request.context);
+                    apply_read_context(&read_ctx, &mut request.context);
                     let plan = PlanBuilder::new(rpc, keyspace, request)
                         .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
                         .lock_region_backoff(retry_options.region_backoff.clone())
@@ -1194,27 +1167,116 @@ impl<PdC: PdClient> Transaction<PdC> {
 ///
 /// `hints` are the snapshot's lock hints (`KVSnapshot.resolvedLocks` / `committedLocks`): they
 /// are sent with every request and kept for the snapshot's later reads.
-pub(super) fn apply_read_context(
-    priority: Option<kvrpcpb::CommandPri>,
-    request_source: Option<&str>,
-    context: &mut Option<kvrpcpb::Context>,
-) {
-    let has_source = request_source.is_some_and(|s| !s.is_empty());
-    if priority.is_none() && !has_source {
-        return;
-    }
-    let ctx = context.get_or_insert_with(Default::default);
-    if let Some(pri) = priority {
-        ctx.priority = pri as i32;
-    }
-    if let Some(src) = request_source {
-        if !src.is_empty() {
-            ctx.request_source = src.to_owned();
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct OwnedReadContext {
+    pub priority: Option<kvrpcpb::CommandPri>,
+    pub request_source: Option<String>,
+    pub not_fill_cache: bool,
+    pub task_id: u64,
+    pub resource_group_tag: Vec<u8>,
+    pub resource_group_name: String,
+}
+
+impl OwnedReadContext {
+    pub(super) fn from_options(options: &TransactionOptions) -> Self {
+        Self {
+            priority: options.priority,
+            request_source: options.request_source.clone(),
+            not_fill_cache: options.not_fill_cache,
+            task_id: options.task_id,
+            resource_group_tag: options.resource_group_tag.clone(),
+            resource_group_name: options.resource_group_name.clone(),
         }
     }
 }
 
+pub(super) fn apply_read_context(
+    read_ctx: &OwnedReadContext,
+    context: &mut Option<kvrpcpb::Context>,
+) {
+    let has_source = read_ctx
+        .request_source
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let has_rg_tag = !read_ctx.resource_group_tag.is_empty();
+    let has_rg_name = !read_ctx.resource_group_name.is_empty();
+    if read_ctx.priority.is_none()
+        && !has_source
+        && !read_ctx.not_fill_cache
+        && read_ctx.task_id == 0
+        && !has_rg_tag
+        && !has_rg_name
+    {
+        return;
+    }
+    let ctx = context.get_or_insert_with(Default::default);
+    if let Some(pri) = read_ctx.priority {
+        ctx.priority = pri as i32;
+    }
+    if let Some(src) = read_ctx.request_source.as_deref() {
+        if !src.is_empty() {
+            ctx.request_source = src.to_owned();
+        }
+    }
+    if read_ctx.not_fill_cache {
+        ctx.not_fill_cache = true;
+    }
+    if read_ctx.task_id != 0 {
+        ctx.task_id = read_ctx.task_id;
+    }
+    if has_rg_tag {
+        ctx.resource_group_tag = read_ctx.resource_group_tag.clone();
+    }
+    if has_rg_name {
+        ctx.resource_control_context
+            .get_or_insert_with(Default::default)
+            .resource_group_name = read_ctx.resource_group_name.clone();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_point_get<PdC: PdClient>(
+    rpc: Arc<PdC>,
+    keyspace: Keyspace,
+    timestamp: Timestamp,
+    key: Key,
+    retry_options: RetryOptions,
+    hints: ReadLockHints,
+    read_timeout: Option<Duration>,
+    read_ctx: OwnedReadContext,
+) -> Result<Option<Value>> {
+    if timestamp.version() == u64::MAX {
+        return get_at_max_ts(
+            rpc,
+            keyspace,
+            key,
+            retry_options,
+            hints,
+            read_timeout,
+            read_ctx,
+        )
+        .await;
+    }
+    let mut request = new_get_request(key, timestamp.clone());
+    apply_read_context(&read_ctx, &mut request.context);
+    let plan = PlanBuilder::new(rpc, keyspace, request)
+        .read_lock_hints(hints.clone())
+        // `tikv_client_read_timeout` (snapshot.go:845).
+        .read_timeout(read_timeout, false)
+        // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
+        .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
+        // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
+        // snapshot.go:698, used at :750), for the read and its lock
+        // resolution alike, not a fixed budget (tidb-rs
+        // `client-go-parity.md` P0-1).
+        .lock_region_backoff(retry_options.region_backoff.clone())
+        .retry_multi_region(retry_options.region_backoff)
+        .merge(CollectSingle)
+        .post_process_default()
+        .plan();
+    plan.execute().await
+}
+
 async fn get_at_max_ts<PdC: PdClient>(
     rpc: Arc<PdC>,
     keyspace: Keyspace,
@@ -1222,23 +1284,19 @@ async fn get_at_max_ts<PdC: PdClient>(
     retry_options: RetryOptions,
     hints: ReadLockHints,
     read_timeout: Option<Duration>,
-    priority: Option<kvrpcpb::CommandPri>,
-    request_source: Option<String>,
+    mut read_ctx: OwnedReadContext,
 ) -> Result<Option<Value>> {
     let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
     let mut first_lock: Option<u64> = None;
     // client-go uses `tikv_client_read_timeout` for the first attempt of the whole get only
     // (`useConfigurableKVTimeout`, snapshot.go:845), not again after a lock.
     let mut read_timeout = read_timeout;
+    if read_ctx.priority.is_none() {
+        read_ctx.priority = Some(kvrpcpb::CommandPri::High);
+    }
     loop {
         let mut request = new_get_request(key.clone(), Timestamp::from_version(u64::MAX));
-        let ctx = request.context.get_or_insert_with(Default::default);
-        ctx.priority = priority.unwrap_or(kvrpcpb::CommandPri::High) as i32;
-        if let Some(src) = request_source.as_deref() {
-            if !src.is_empty() {
-                ctx.request_source = src.to_owned();
-            }
-        }
+        apply_read_context(&read_ctx, &mut request.context);
         // A lock fails the plan at once (no lock backoff): it is handled below.
         let plan = PlanBuilder::new(rpc.clone(), keyspace, request)
             .read_lock_hints(hints.clone())
@@ -1362,6 +1420,14 @@ pub struct TransactionOptions {
     pub(super) priority: Option<kvrpcpb::CommandPri>,
     /// Optional TiKV `Context.request_source` for transactional reads (`get`/`batch_get`/`scan`/`scanner`).
     pub(super) request_source: Option<String>,
+    /// Whether TiKV should skip filling the block cache for reads (`Context.not_fill_cache`).
+    pub(super) not_fill_cache: bool,
+    /// Task identifier for TiKV scheduling (`Context.task_id`).
+    pub(super) task_id: u64,
+    /// Resource group tag attached to requests (`Context.resource_group_tag`).
+    pub(super) resource_group_tag: Vec<u8>,
+    /// Resource group name forwarded in `Context.resource_control_context.resource_group_name`.
+    pub(super) resource_group_name: String,
     /// What to do if the transaction is dropped without an attempt to commit or rollback
     check_level: CheckLevel,
     #[doc(hidden)]
@@ -1392,6 +1458,10 @@ impl TransactionOptions {
             read_timeout: None,
             priority: None,
             request_source: None,
+            not_fill_cache: false,
+            task_id: 0,
+            resource_group_tag: Vec::new(),
+            resource_group_name: String::new(),
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1408,6 +1478,10 @@ impl TransactionOptions {
             read_timeout: None,
             priority: None,
             request_source: None,
+            not_fill_cache: false,
+            task_id: 0,
+            resource_group_tag: Vec::new(),
+            resource_group_name: String::new(),
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1479,6 +1553,38 @@ impl TransactionOptions {
     #[must_use]
     pub fn request_source(mut self, source: Option<String>) -> TransactionOptions {
         self.request_source = source.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Set TiKV `Context.not_fill_cache` for this transaction's reads (`get`, `batch_get`, `scan`,
+    /// `scanner`).
+    #[must_use]
+    pub fn not_fill_cache(mut self, not_fill_cache: bool) -> TransactionOptions {
+        self.not_fill_cache = not_fill_cache;
+        self
+    }
+
+    /// Set TiKV `Context.task_id` for this transaction's reads (`get`, `batch_get`, `scan`,
+    /// `scanner`).
+    #[must_use]
+    pub fn task_id(mut self, task_id: u64) -> TransactionOptions {
+        self.task_id = task_id;
+        self
+    }
+
+    /// Set TiKV `Context.resource_group_tag` for this transaction's reads (`get`, `batch_get`,
+    /// `scan`, `scanner`).
+    #[must_use]
+    pub fn resource_group_tag(mut self, tag: impl Into<Vec<u8>>) -> TransactionOptions {
+        self.resource_group_tag = tag.into();
+        self
+    }
+
+    /// Set TiKV `Context.resource_control_context.resource_group_name` for this transaction's
+    /// reads (`get`, `batch_get`, `scan`, `scanner`).
+    #[must_use]
+    pub fn resource_group_name(mut self, name: impl Into<String>) -> TransactionOptions {
+        self.resource_group_name = name.into();
         self
     }
 
@@ -3450,6 +3556,169 @@ mod tests {
                 ("get", kvrpcpb::CommandPri::Normal as i32, String::new()),
                 ("scan", kvrpcpb::CommandPri::Normal as i32, String::new()),
                 ("get", kvrpcpb::CommandPri::High as i32, String::new()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_context_fields_propagate_to_get_batch_get_scan_and_kv_scanner() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct SeenContext {
+            kind: &'static str,
+            priority: i32,
+            request_source: String,
+            not_fill_cache: bool,
+            task_id: u64,
+            resource_group_tag: Vec<u8>,
+            resource_group_name: String,
+            max_execution_duration_ms: u64,
+            key_only: bool,
+            reverse: bool,
+            sample_step: u32,
+        }
+
+        let seen: Arc<std::sync::Mutex<Vec<SeenContext>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let record = |kind: &'static str,
+                              ctx: &kvrpcpb::Context,
+                              key_only: bool,
+                              reverse: bool,
+                              sample_step: u32| {
+                    SeenContext {
+                        kind,
+                        priority: ctx.priority,
+                        request_source: ctx.request_source.clone(),
+                        not_fill_cache: ctx.not_fill_cache,
+                        task_id: ctx.task_id,
+                        resource_group_tag: ctx.resource_group_tag.clone(),
+                        resource_group_name: ctx
+                            .resource_control_context
+                            .as_ref()
+                            .map(|r| r.resource_group_name.clone())
+                            .unwrap_or_default(),
+                        max_execution_duration_ms: ctx.max_execution_duration_ms,
+                        key_only,
+                        reverse,
+                        sample_step,
+                    }
+                };
+
+                if let Some(g) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let ctx = g.context.as_ref().expect("get context");
+                    seen_hook
+                        .lock()
+                        .unwrap()
+                        .push(record("get", ctx, false, false, 0));
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"v".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    let ctx = bg.context.as_ref().expect("batch_get context");
+                    seen_hook
+                        .lock()
+                        .unwrap()
+                        .push(record("batch_get", ctx, false, false, 0));
+                    return Ok(Box::<kvrpcpb::BatchGetResponse>::default() as Box<dyn Any>);
+                }
+                if let Some(sc) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    let ctx = sc.context.as_ref().expect("scan context");
+                    seen_hook.lock().unwrap().push(record(
+                        "scan",
+                        ctx,
+                        sc.key_only,
+                        sc.reverse,
+                        sc.sample_step,
+                    ));
+                    return Ok(Box::<kvrpcpb::ScanResponse>::default() as Box<dyn Any>);
+                }
+                unreachable!("unexpected request type")
+            },
+        )));
+
+        let opts = TransactionOptions::new_optimistic()
+            .read_only()
+            .drop_check(super::CheckLevel::None)
+            .priority(Some(kvrpcpb::CommandPri::High))
+            .request_source(Some("external_oltp".to_owned()))
+            .not_fill_cache(true)
+            .task_id(9001)
+            .resource_group_tag(b"rg-tag".to_vec())
+            .resource_group_name("rg_default")
+            .read_timeout(Some(Duration::from_millis(750)));
+
+        let mut txn = Transaction::new(
+            Timestamp::from_version(42),
+            Arc::clone(&client),
+            opts.clone(),
+            Keyspace::Disable,
+        );
+        let _ = txn.get(b"k1".to_vec()).await.unwrap();
+        let _: Vec<_> = txn
+            .batch_get(vec![b"k2".to_vec(), b"k3".to_vec()])
+            .await
+            .unwrap()
+            .collect();
+        let _: Vec<_> = txn
+            .scan(b"a".to_vec()..b"b".to_vec(), 10)
+            .await
+            .unwrap()
+            .collect();
+
+        // Owned KVScanner inherits non-timeout Context fields from TransactionOptions, while
+        // scan read_timeout stays 0 unless explicitly set on ScanOptions (client-go scan.go:265).
+        let scan_opts = super::ScanOptions::default()
+            .reverse(true)
+            .key_only(true)
+            .sample_step(3)
+            .batch_size(32);
+        let mut kv_scanner =
+            txn.owned_scanner((b"a".to_vec()..b"b".to_vec()).into(), scan_opts.clone());
+        assert!(kv_scanner.next().await.unwrap().is_none());
+
+        let mut kv_scanner_timed = txn.owned_scanner(
+            (b"a".to_vec()..b"b".to_vec()).into(),
+            scan_opts.read_timeout(Some(Duration::from_millis(250))),
+        );
+        assert!(kv_scanner_timed.next().await.unwrap().is_none());
+
+        // MaxTS point get also carries all Context fields and read_timeout.
+        let mut max_ts_txn = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            client,
+            opts,
+            Keyspace::Disable,
+        );
+        let _ = max_ts_txn.get(b"k_max".to_vec()).await.unwrap();
+
+        let captured = std::mem::take(&mut *seen.lock().unwrap());
+        let expected_base =
+            |kind, key_only, reverse, sample_step, max_execution_duration_ms| SeenContext {
+                kind,
+                priority: kvrpcpb::CommandPri::High as i32,
+                request_source: "external_oltp".to_owned(),
+                not_fill_cache: true,
+                task_id: 9001,
+                resource_group_tag: b"rg-tag".to_vec(),
+                resource_group_name: "rg_default".to_owned(),
+                max_execution_duration_ms,
+                key_only,
+                reverse,
+                sample_step,
+            };
+        assert_eq!(
+            captured,
+            vec![
+                expected_base("get", false, false, 0, 750),
+                expected_base("batch_get", false, false, 0, 750),
+                expected_base("scan", false, false, 0, 0),
+                expected_base("scan", true, true, 3, 0),
+                expected_base("scan", true, true, 3, 250),
+                expected_base("get", false, false, 0, 750),
             ]
         );
     }

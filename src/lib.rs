@@ -176,7 +176,13 @@ pub use crate::transaction::Client as TransactionClient;
 #[doc(inline)]
 pub use crate::transaction::CopSender;
 #[doc(inline)]
+pub use crate::transaction::KVScanner;
+#[doc(inline)]
+pub use crate::transaction::PageStatus;
+#[doc(inline)]
 pub use crate::transaction::ProtoLockInfo;
+#[doc(inline)]
+pub use crate::transaction::ScanOptions;
 #[doc(inline)]
 pub use crate::transaction::Scanner;
 #[doc(inline)]

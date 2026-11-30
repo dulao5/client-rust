@@ -82,6 +82,14 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             timeout.map(|t| crate::request::plan::ReadTimeout::new(t, per_region));
         self
     }
+
+    pub(crate) fn read_timeout_state(
+        mut self,
+        timeout: Option<crate::request::plan::ReadTimeout>,
+    ) -> Self {
+        self.plan.read_timeout = timeout;
+        self
+    }
 }
 
 impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted> {

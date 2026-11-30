@@ -720,6 +720,29 @@ mod tests {
                 .ok_or_else(|| Error::RegionForKeyNotFound { key: k.into() })
         }
 
+        async fn get_prev_region(
+            self: Arc<Self>,
+            key: Vec<u8>,
+        ) -> Result<crate::region::RegionWithLeader> {
+            let k: Key = key.into();
+            let guard = self.regions_by_key.lock().unwrap();
+            let current = guard
+                .iter()
+                .find(|r| r.contains(&k))
+                .cloned()
+                .ok_or_else(|| Error::RegionForKeyNotFound {
+                    key: k.clone().into(),
+                })?;
+            guard
+                .iter()
+                .find(|r| {
+                    !current.region.start_key.is_empty()
+                        && r.region.end_key == current.region.start_key
+                })
+                .cloned()
+                .ok_or_else(|| Error::RegionForKeyNotFound { key: k.into() })
+        }
+
         async fn get_region_by_id(
             self: Arc<Self>,
             region_id: crate::region::RegionId,
@@ -787,6 +810,13 @@ mod tests {
 
         async fn region_for_key(&self, key: &Key) -> Result<crate::region::RegionWithLeader> {
             self.cache.get_region_by_key(key).await
+        }
+
+        async fn region_for_end_key(
+            &self,
+            end_key: &Key,
+        ) -> Result<crate::region::RegionWithLeader> {
+            self.cache.get_region_by_end_key(end_key).await
         }
 
         async fn region_for_id(

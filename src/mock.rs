@@ -96,6 +96,10 @@ pub struct MockPdClient {
     #[new(default)]
     region_for_key_hook:
         Option<Arc<dyn Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static>>,
+    /// Optional override for `region_for_end_key`.
+    #[new(default)]
+    region_for_end_key_hook:
+        Option<Arc<dyn Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static>>,
     /// Optional override for `region_for_id`.
     #[new(default)]
     region_for_id_hook:
@@ -167,6 +171,15 @@ impl MockPdClient {
         F: Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static,
     {
         self.region_for_key_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Override `region_for_end_key` with a custom hook.
+    pub fn with_region_for_end_key_hook<F>(mut self, hook: F) -> MockPdClient
+    where
+        F: Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static,
+    {
+        self.region_for_end_key_hook = Some(Arc::new(hook));
         self
     }
 
@@ -321,6 +334,21 @@ impl PdClient for MockPdClient {
         Ok(region)
     }
 
+    async fn region_for_end_key(&self, end_key: &Key) -> Result<RegionWithLeader> {
+        if let Some(hook) = &self.region_for_end_key_hook {
+            return hook(end_key);
+        }
+        let region = if Self::region1().contains_by_end(end_key) {
+            Self::region1()
+        } else if Self::region2().contains_by_end(end_key) {
+            Self::region2()
+        } else {
+            Self::region3()
+        };
+
+        Ok(region)
+    }
+
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
         if let Some(hook) = &self.region_for_id_hook {
             return hook(id);
@@ -443,6 +471,7 @@ impl DeadLeaderFixture {
         use crate::store::Liveness;
 
         let leader_for_key = self.leader.clone();
+        let leader_for_end_key = self.leader.clone();
         let leader_for_id = self.leader.clone();
         let update_leader = self.leader.clone();
         let leader_updates = self.leader_updates.clone();
@@ -450,6 +479,9 @@ impl DeadLeaderFixture {
         let probes = self.probes.clone();
         MockPdClient::new(client)
             .with_region_for_key_hook(move |_| Ok(Self::region(*leader_for_key.lock().unwrap())))
+            .with_region_for_end_key_hook(move |_| {
+                Ok(Self::region(*leader_for_end_key.lock().unwrap()))
+            })
             .with_region_for_id_hook(move |id| match id {
                 1 => Ok(Self::region(*leader_for_id.lock().unwrap())),
                 _ => Err(Error::RegionNotFoundInResponse { region_id: id }),
