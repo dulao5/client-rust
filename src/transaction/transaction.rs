@@ -874,7 +874,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         let rpc = self.rpc.clone();
         let retry_options = self.options.retry_options.for_read();
         let keyspace = self.keyspace;
-        let read_timeout = self.options.read_timeout;
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 
@@ -894,7 +893,6 @@ impl<PdC: PdClient> Transaction<PdC> {
                     );
                     apply_read_context(&read_ctx, &mut request.context);
                     let plan = PlanBuilder::new(rpc, keyspace, request)
-                        .read_timeout(read_timeout, true)
                         .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
                         .lock_region_backoff(retry_options.region_backoff.clone())
                         .retry_multi_region(retry_options.region_backoff)
@@ -3671,14 +3669,22 @@ mod tests {
             .unwrap()
             .collect();
 
-        // Owned KVScanner combining TransactionOptions with ScanOptions overrides.
+        // Owned KVScanner inherits non-timeout Context fields from TransactionOptions, while
+        // scan read_timeout stays 0 unless explicitly set on ScanOptions (client-go scan.go:265).
         let scan_opts = super::ScanOptions::default()
             .reverse(true)
             .key_only(true)
             .sample_step(3)
             .batch_size(32);
-        let mut kv_scanner = txn.owned_scanner((b"a".to_vec()..b"b".to_vec()).into(), scan_opts);
+        let mut kv_scanner =
+            txn.owned_scanner((b"a".to_vec()..b"b".to_vec()).into(), scan_opts.clone());
         assert!(kv_scanner.next().await.unwrap().is_none());
+
+        let mut kv_scanner_timed = txn.owned_scanner(
+            (b"a".to_vec()..b"b".to_vec()).into(),
+            scan_opts.read_timeout(Some(Duration::from_millis(250))),
+        );
+        assert!(kv_scanner_timed.next().await.unwrap().is_none());
 
         // MaxTS point get also carries all Context fields and read_timeout.
         let mut max_ts_txn = Transaction::new(
@@ -3690,27 +3696,29 @@ mod tests {
         let _ = max_ts_txn.get(b"k_max".to_vec()).await.unwrap();
 
         let captured = std::mem::take(&mut *seen.lock().unwrap());
-        let expected_base = |kind, key_only, reverse, sample_step| SeenContext {
-            kind,
-            priority: kvrpcpb::CommandPri::High as i32,
-            request_source: "external_oltp".to_owned(),
-            not_fill_cache: true,
-            task_id: 9001,
-            resource_group_tag: b"rg-tag".to_vec(),
-            resource_group_name: "rg_default".to_owned(),
-            max_execution_duration_ms: 750,
-            key_only,
-            reverse,
-            sample_step,
-        };
+        let expected_base =
+            |kind, key_only, reverse, sample_step, max_execution_duration_ms| SeenContext {
+                kind,
+                priority: kvrpcpb::CommandPri::High as i32,
+                request_source: "external_oltp".to_owned(),
+                not_fill_cache: true,
+                task_id: 9001,
+                resource_group_tag: b"rg-tag".to_vec(),
+                resource_group_name: "rg_default".to_owned(),
+                max_execution_duration_ms,
+                key_only,
+                reverse,
+                sample_step,
+            };
         assert_eq!(
             captured,
             vec![
-                expected_base("get", false, false, 0),
-                expected_base("batch_get", false, false, 0),
-                expected_base("scan", false, false, 0),
-                expected_base("scan", true, true, 3),
-                expected_base("get", false, false, 0),
+                expected_base("get", false, false, 0, 750),
+                expected_base("batch_get", false, false, 0, 750),
+                expected_base("scan", false, false, 0, 0),
+                expected_base("scan", true, true, 3, 0),
+                expected_base("scan", true, true, 3, 250),
+                expected_base("get", false, false, 0, 750),
             ]
         );
     }

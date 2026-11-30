@@ -63,7 +63,10 @@ pub struct ScanOptions {
     pub sample_step: u32,
     /// Skip filling TiKV block cache (`Context.not_fill_cache`).
     pub not_fill_cache: bool,
-    /// Optional per-page / point-get read deadline (`Context.max_execution_duration_ms` and first-attempt timeout).
+    /// Optional per-page scan read deadline (`Context.max_execution_duration_ms` and first-attempt
+    /// timeout). Unlike `get` / `batch_get`, scans default to `None` and do not inherit
+    /// `TransactionOptions::read_timeout` (matching client-go `scan.go:265`); set this explicitly
+    /// to enforce a per-page scan timeout.
     pub read_timeout: Option<Duration>,
     /// Task identifier forwarded in `Context.task_id`.
     pub task_id: u64,
@@ -136,7 +139,10 @@ impl ScanOptions {
         self
     }
 
-    /// Set the first-attempt read timeout (`Context.max_execution_duration_ms`).
+    /// Set the first-attempt per-page scan timeout (`Context.max_execution_duration_ms`).
+    ///
+    /// Unlike `get` / `batch_get`, scans do not inherit `TransactionOptions::read_timeout`
+    /// (matching client-go `scan.go:265`) and default to `None` unless opted in here.
     #[must_use]
     pub fn read_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.read_timeout = timeout.filter(|d| !d.is_zero());
@@ -222,6 +228,7 @@ pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     lock_hints: ReadLockHints,
     read_context: OwnedReadContext,
     read_timeout: Option<Duration>,
+    point_get_read_timeout: Option<Duration>,
     batch_size: u32,
     key_only: bool,
     sample_step: u32,
@@ -253,10 +260,11 @@ impl<PdC: PdClient> KVScanner<PdC> {
             .is_some_and(|end| !end.is_empty() && &lower_bound >= end);
 
         let batch_size = scan_options.effective_batch_size();
-        let read_timeout = scan_options
-            .read_timeout
-            .filter(|d| !d.is_zero())
-            .or(txn_options.read_timeout);
+        // Match client-go scan.go:265: scan pages do not inherit TransactionOptions::read_timeout;
+        // only explicit ScanOptions::read_timeout applies to ScanRequest, while single-key lock
+        // resolution via point get (`resolveCurrentLock`) still uses TransactionOptions::read_timeout.
+        let read_timeout = scan_options.read_timeout.filter(|d| !d.is_zero());
+        let point_get_read_timeout = txn_options.read_timeout;
         let priority = scan_options.priority.or(txn_options.priority);
         let request_source = scan_options
             .request_source
@@ -297,6 +305,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             lock_hints,
             read_context,
             read_timeout,
+            point_get_read_timeout,
             batch_size,
             key_only: scan_options.key_only,
             sample_step: scan_options.sample_step,
@@ -312,6 +321,30 @@ impl<PdC: PdClient> KVScanner<PdC> {
     }
 
     pub(crate) fn from_transaction(
+        txn: &Transaction<PdC>,
+        range: BoundRange,
+        options: ScanOptions,
+    ) -> Self {
+        let status = match txn.get_status() {
+            // Owned read-only scanners survive dropping the parent Snapshot/Transaction.
+            TransactionStatus::ReadOnly => {
+                Arc::new(AtomicU8::new(TransactionStatus::ReadOnly as u8))
+            }
+            other => Arc::new(AtomicU8::new(other as u8)),
+        };
+        Self::new(
+            txn.rpc.clone(),
+            txn.keyspace,
+            txn.timestamp.clone(),
+            &txn.options,
+            txn.lock_hints.clone(),
+            status,
+            range,
+            options,
+        )
+    }
+
+    fn from_borrowed_transaction(
         txn: &Transaction<PdC>,
         range: BoundRange,
         options: ScanOptions,
@@ -436,6 +469,10 @@ impl<PdC: PdClient> KVScanner<PdC> {
 
     /// Execute at most one page `ScanRequest` RPC and replace the internal page buffer.
     ///
+    /// Precondition: all buffered pairs from the current page must be drained
+    /// (`current_page_remaining() == 0`) before calling `next_page`. Calling `next_page` while
+    /// pairs remain returns an error without discarding buffered pairs or invalidating the scanner.
+    ///
     /// Returns [`PageStatus::Exhausted`] without sending an RPC when already at EOF. Empty pages
     /// returned by TiKV return [`PageStatus::Fetched`] so callers can run per-RPC checks (such as
     /// GC safepoint visibility) on every response.
@@ -443,11 +480,15 @@ impl<PdC: PdClient> KVScanner<PdC> {
         if !self.valid {
             return Err(invalid_scanner_error());
         }
+        if !self.cache.is_empty() {
+            return Err(Error::StringError(
+                "next_page called with unconsumed pairs in current page".to_owned(),
+            ));
+        }
         if let Err(err) = self.check_allow_operation() {
             self.valid = false;
             return Err(err);
         }
-        self.cache.clear();
         if self.eof {
             return Ok(PageStatus::Exhausted);
         }
@@ -477,7 +518,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             encoded_key,
             retry_options,
             self.lock_hints.clone(),
-            self.read_timeout,
+            self.point_get_read_timeout,
             self.read_context.clone(),
         )
         .await
@@ -888,7 +929,8 @@ impl<'a, PdC: PdClient> Scanner<'a, PdC> {
                 _ => std::ops::Bound::Unbounded,
             },
         );
-        let inner = KVScanner::from_transaction(txn, bound_range.clone(), ScanOptions::default());
+        let inner =
+            KVScanner::from_borrowed_transaction(txn, bound_range.clone(), ScanOptions::default());
         let remote = RemoteCursor {
             inner,
             current: None,
@@ -2723,16 +2765,35 @@ mod tests {
             }
         );
         assert_eq!(scanner.current_page_remaining(), 2);
+
+        // Calling next_page before draining buffered pairs must fail without dropping pairs or
+        // invalidating the scanner.
+        let unconsumed_err = scanner
+            .next_page()
+            .await
+            .expect_err("next_page must reject unconsumed buffered pairs");
+        assert!(
+            unconsumed_err.to_string().contains("unconsumed pairs"),
+            "unexpected error: {unconsumed_err:?}"
+        );
+        assert!(scanner.is_valid());
+        assert_eq!(scanner.current_page_remaining(), 2);
+
         assert!(!scanner.next_pair_needs_lock_resolution());
         assert_eq!(
             scanner.next_in_page().await.unwrap().unwrap(),
             KvPair::new(vec![15], b"v15".to_vec())
         );
+        // Reject again when 1 pair remains, then drain the remaining pair cleanly.
+        assert!(scanner.next_page().await.is_err());
+        assert!(scanner.is_valid());
+        assert_eq!(scanner.current_page_remaining(), 1);
         assert!(scanner.next_pair_needs_lock_resolution());
         assert_eq!(
             scanner.next_in_page().await.unwrap().unwrap(),
             KvPair::new(vec![25], b"v25".to_vec())
         );
+        assert_eq!(scanner.current_page_remaining(), 0);
 
         // Close cancels cleanly and releases state.
         scanner.close();
@@ -2750,47 +2811,464 @@ mod tests {
         let attempt_c = attempt.clone();
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |req: &dyn Any| {
-                let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
-                let ctx = scan.context.as_ref().unwrap();
-                seen_c.lock().unwrap().push(ctx.max_execution_duration_ms);
-                if attempt_c.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Ok(Box::new(kvrpcpb::ScanResponse {
-                        region_error: Some(errorpb::Error {
-                            server_is_busy: Some(errorpb::ServerIsBusy {
-                                reason: "deadline is exceeded".to_owned(),
+                if let Some(scan) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    let ctx = scan.context.as_ref().unwrap();
+                    seen_c.lock().unwrap().push(ctx.max_execution_duration_ms);
+                    if attempt_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::ScanResponse {
+                            region_error: Some(errorpb::Error {
+                                server_is_busy: Some(errorpb::ServerIsBusy {
+                                    reason: "deadline is exceeded".to_owned(),
+                                    ..Default::default()
+                                }),
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        pairs: vec![kvrpcpb::KvPair {
+                            key: b"k1".to_vec(),
+                            value: b"v1".to_vec(),
+                            ..Default::default()
+                        }],
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
-                Ok(Box::new(kvrpcpb::ScanResponse {
-                    pairs: vec![kvrpcpb::KvPair {
-                        key: b"k1".to_vec(),
-                        value: b"v1".to_vec(),
+                if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let ms = get
+                        .context
+                        .as_ref()
+                        .map_or(0, |c| c.max_execution_duration_ms);
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: ms.to_string().into_bytes(),
                         ..Default::default()
-                    }],
-                    ..Default::default()
-                }) as Box<dyn Any>)
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request");
             },
         )));
 
-        let txn = Transaction::new(
+        // TransactionOptions::read_timeout still applies to Get, NOT to ScanRequest when
+        // ScanOptions::read_timeout is None (matching client-go scan.go:265).
+        let mut txn = Transaction::new(
             Timestamp::from_version(50),
-            pd_client,
-            TransactionOptions::new_optimistic().read_only(),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .request_source(Some("unit_test".to_owned()))
+                .read_timeout(Some(Duration::from_millis(750))),
             Keyspace::Disable,
         );
-        let mut scanner = txn.owned_scanner(
+        assert_eq!(
+            txn.get(b"k_get".to_vec()).await.unwrap(),
+            Some(b"750".to_vec())
+        );
+
+        let mut default_scanner = txn.owned_scanner(
+            (b"k1".to_vec()..b"k9".to_vec()).into(),
+            super::ScanOptions::default(),
+        );
+        let start = tokio::time::Instant::now();
+        let got = collect_kv_scanner(&mut default_scanner).await.unwrap();
+        assert_eq!(got, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Borrowed Scanner<'a> also must not inherit TransactionOptions::read_timeout.
+        let mut borrowed = txn.scanner(b"k1".to_vec()..b"k9".to_vec()).await.unwrap();
+        assert_eq!(
+            borrowed.next().await.unwrap().unwrap(),
+            KvPair::new(b"k1".to_vec(), b"v1".to_vec())
+        );
+        assert!(borrowed.next().await.unwrap().is_none());
+
+        // Explicit ScanOptions::read_timeout(Some(..)) IS sent on first scan attempt and retried
+        // immediately on ServerIsBusy("deadline is exceeded") with default timeout (0).
+        attempt.store(0, Ordering::SeqCst);
+        let mut timed_scanner = txn.owned_scanner(
             (b"k1".to_vec()..b"k9".to_vec()).into(),
             super::ScanOptions::default().read_timeout(Some(Duration::from_millis(400))),
         );
-        let start = tokio::time::Instant::now();
-        let got = collect_kv_scanner(&mut scanner).await.unwrap();
-        assert_eq!(got, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
-        // Retry on deadline_exceeded with read_timeout happens immediately without ServerBusy sleep.
-        assert!(start.elapsed() < Duration::from_millis(50));
-        assert_eq!(*seen_deadlines.lock().unwrap(), vec![400, 0]);
+        let start_timed = tokio::time::Instant::now();
+        let got_timed = collect_kv_scanner(&mut timed_scanner).await.unwrap();
+        assert_eq!(got_timed, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert!(start_timed.elapsed() < Duration::from_millis(50));
+        assert_eq!(*seen_deadlines.lock().unwrap(), vec![0, 0, 0, 400, 0]);
+    }
+
+    #[tokio::test]
+    async fn kv_scanner_survives_dropped_parent_snapshot_and_client() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        use crate::proto::pdpb;
+        use crate::BatchConfig;
+        use crate::Config;
+        use crate::TransactionClient;
+
+        let encoded_split: Vec<u8> = Key::from(b"m".to_vec()).to_encoded().into();
+        let peer = metapb::Peer {
+            id: 101,
+            store_id: 1,
+            ..Default::default()
+        };
+        let r1 = metapb::Region {
+            id: 1,
+            start_key: Vec::new(),
+            end_key: encoded_split.clone(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 1,
+            }),
+            peers: vec![peer.clone()],
+            ..Default::default()
+        };
+        let r2 = metapb::Region {
+            id: 2,
+            start_key: encoded_split.clone(),
+            end_key: Vec::new(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 1,
+            }),
+            peers: vec![peer.clone()],
+            ..Default::default()
+        };
+
+        #[derive(Clone)]
+        struct FakePd {
+            pd_addr: String,
+            tikv_addr: String,
+            encoded_split: Vec<u8>,
+            r1: metapb::Region,
+            r2: metapb::Region,
+            leader: metapb::Peer,
+        }
+
+        impl NamedService for FakePd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct PdMembersSvc(String);
+        impl UnaryService<pdpb::GetMembersRequest> for PdMembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let member = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.0.clone()],
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        ..Default::default()
+                    }),
+                    members: vec![member.clone()],
+                    leader: Some(member),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct PdRegionSvc {
+            split: Vec<u8>,
+            r1: metapb::Region,
+            r2: metapb::Region,
+            leader: metapb::Peer,
+            prev: bool,
+        }
+
+        impl UnaryService<pdpb::GetRegionRequest> for PdRegionSvc {
+            type Response = pdpb::GetRegionResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<pdpb::GetRegionRequest>) -> Self::Future {
+                let key = &req.get_ref().region_key;
+                let region = if self.prev {
+                    if !key.is_empty() && key <= &self.split {
+                        self.r1.clone()
+                    } else {
+                        self.r2.clone()
+                    }
+                } else if key < &self.split {
+                    self.r1.clone()
+                } else {
+                    self.r2.clone()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        ..Default::default()
+                    }),
+                    region: Some(region),
+                    leader: Some(self.leader.clone()),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct PdStoreSvc(String);
+        impl UnaryService<pdpb::GetStoreRequest> for PdStoreSvc {
+            type Response = pdpb::GetStoreResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<pdpb::GetStoreRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetStoreResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        ..Default::default()
+                    }),
+                    store: Some(metapb::Store {
+                        id: req.get_ref().store_id,
+                        address: self.0.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakePd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let pd = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(PdMembersSvc(pd.pd_addr), req)
+                                .await
+                        }
+                        "/pdpb.PD/GetRegion" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(
+                                    PdRegionSvc {
+                                        split: pd.encoded_split,
+                                        r1: pd.r1,
+                                        r2: pd.r2,
+                                        leader: pd.leader,
+                                        prev: false,
+                                    },
+                                    req,
+                                )
+                                .await
+                        }
+                        "/pdpb.PD/GetPrevRegion" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(
+                                    PdRegionSvc {
+                                        split: pd.encoded_split,
+                                        r1: pd.r1,
+                                        r2: pd.r2,
+                                        leader: pd.leader,
+                                        prev: true,
+                                    },
+                                    req,
+                                )
+                                .await
+                        }
+                        "/pdpb.PD/GetStore" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(PdStoreSvc(pd.tikv_addr), req)
+                                .await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct FakeTikv(Arc<BTreeMap<Vec<u8>, Vec<u8>>>);
+
+        impl NamedService for FakeTikv {
+            const NAME: &'static str = "tikvpb.Tikv";
+        }
+
+        struct KvScanSvc(Arc<BTreeMap<Vec<u8>, Vec<u8>>>);
+        impl UnaryService<kvrpcpb::ScanRequest> for KvScanSvc {
+            type Response = kvrpcpb::ScanResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<kvrpcpb::ScanRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(mock_scan_response(
+                    &self.0,
+                    req.get_ref(),
+                ))))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakeTikv
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let data = self.0.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let resp = match path.as_str() {
+                        "/tikvpb.Tikv/KvScan" => grpc.unary(KvScanSvc(data), req).await,
+                        other => panic!("unexpected TiKV path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let mut data = BTreeMap::new();
+        for (k, v) in [
+            (b"a1".to_vec(), b"va1".to_vec()),
+            (b"b1".to_vec(), b"vb1".to_vec()),
+            (b"m1".to_vec(), b"vm1".to_vec()),
+            (b"n1".to_vec(), b"vn1".to_vec()),
+        ] {
+            data.insert(k, v);
+        }
+        let expected_fwd = vec![
+            KvPair::new(b"a1".to_vec(), b"va1".to_vec()),
+            KvPair::new(b"b1".to_vec(), b"vb1".to_vec()),
+            KvPair::new(b"m1".to_vec(), b"vm1".to_vec()),
+            KvPair::new(b"n1".to_vec(), b"vn1".to_vec()),
+        ];
+        let expected_rev: Vec<KvPair> = expected_fwd.iter().cloned().rev().collect();
+
+        let tikv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tikv_addr = tikv_listener.local_addr().unwrap().to_string();
+        let tikv_incoming = TcpIncoming::from_listener(tikv_listener, true, None).unwrap();
+        let tikv_server = tokio::spawn(
+            Server::builder()
+                .add_service(FakeTikv(Arc::new(data.clone())))
+                .serve_with_incoming(tikv_incoming),
+        );
+
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_incoming = TcpIncoming::from_listener(pd_listener, true, None).unwrap();
+        let pd_server = tokio::spawn(
+            Server::builder()
+                .add_service(FakePd {
+                    pd_addr: pd_addr.clone(),
+                    tikv_addr,
+                    encoded_split,
+                    r1,
+                    r2,
+                    leader: peer,
+                })
+                .serve_with_incoming(pd_incoming),
+        );
+
+        let config = Config::default().with_batch(BatchConfig {
+            max_batch_size: 0,
+            ..Default::default()
+        });
+        let client = TransactionClient::new_with_config(vec![pd_addr], config)
+            .await
+            .unwrap();
+        let ts = Timestamp::from_version(50);
+
+        for (reverse, expected) in [(false, &expected_fwd), (true, &expected_rev)] {
+            let scan_opts = super::ScanOptions::default().reverse(reverse).batch_size(2);
+
+            // 1. Snapshot::into_scanner (consumes and drops Snapshot immediately).
+            let mut s1 = client
+                .snapshot(ts.clone(), TransactionOptions::new_optimistic())
+                .into_scanner(.., scan_opts.clone());
+            assert_eq!(&collect_kv_scanner(&mut s1).await.unwrap(), expected);
+            assert_invalid_scanner(s1.next().await);
+
+            // 2. Snapshot::scanner_with_options followed by explicit drop(snapshot).
+            let snap = client.snapshot(ts.clone(), TransactionOptions::new_optimistic());
+            let mut s2 = snap.scanner_with_options(.., scan_opts.clone());
+            drop(snap);
+            assert_eq!(&collect_kv_scanner(&mut s2).await.unwrap(), expected);
+            assert_invalid_scanner(s2.next().await);
+
+            // 3. TransactionClient::scanner (creates and drops temporary Snapshot internally).
+            let mut s3 = client.scanner(
+                ts.clone(),
+                TransactionOptions::new_optimistic(),
+                ..,
+                scan_opts,
+            );
+            assert_eq!(&collect_kv_scanner(&mut s3).await.unwrap(), expected);
+            assert_invalid_scanner(s3.next().await);
+        }
+
+        // 4. Read-only Transaction::owned_scanner survives dropping parent Transaction.
+        let data_c = data.clone();
+        let mock_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+                Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+            },
+        )));
+        for (reverse, expected) in [(false, &expected_fwd), (true, &expected_rev)] {
+            let txn = Transaction::new(
+                Timestamp::from_version(50),
+                mock_pd.clone(),
+                TransactionOptions::new_optimistic().read_only(),
+                Keyspace::Disable,
+            );
+            let mut s4 = txn.owned_scanner(
+                (..).into(),
+                super::ScanOptions::default().reverse(reverse).batch_size(2),
+            );
+            drop(txn);
+            assert_eq!(&collect_kv_scanner(&mut s4).await.unwrap(), expected);
+            assert_invalid_scanner(s4.next().await);
+        }
+
+        pd_server.abort();
+        tikv_server.abort();
     }
 }

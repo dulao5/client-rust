@@ -202,6 +202,11 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
     /// Force read through by end key from PD and update the cache.
     pub async fn read_through_region_by_end_key(&self, key: Key) -> Result<RegionWithLeader> {
+        // go-exception: client-go `LocateEndKey(nil)` makes a single `GetRegion(nil)` PD call and
+        // returns the first region (a latent quirk TiDB never hits because it supplies a non-empty
+        // upper bound). `client-rust` exposes unbounded end keys in reverse scans (`Key::EMPTY`),
+        // so walk forward with a bounded loop to locate the actual tail region (`end_key.is_empty()`).
+        const MAX_EMPTY_END_KEY_WALK_STEPS: usize = 1024;
         if key.is_empty() {
             let mut cursor: Vec<u8> = {
                 let guard = self.region_cache.read().await;
@@ -213,7 +218,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                     .map(|region| region.region.end_key.clone())
                     .unwrap_or_default()
             };
-            loop {
+            for _ in 0..MAX_EMPTY_END_KEY_WALK_STEPS {
                 let region = timed_load(
                     RegionCacheOp::GetRegionWhenMiss,
                     self.inner_client.clone().get_region(cursor.clone()),
@@ -234,6 +239,9 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 }
                 cursor = next_end;
             }
+            return Err(Error::StringError(format!(
+                "exceeded {MAX_EMPTY_END_KEY_WALK_STEPS} steps walking regions for empty end key"
+            )));
         }
 
         let region = timed_load(
@@ -796,6 +804,81 @@ mod test {
         assert_eq!(retry_client.get_prev_region_count.load(SeqCst), 1);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_region_by_end_key_bounds_empty_walk() {
+        #[derive(Default)]
+        struct EndlessChainRetryClient {
+            get_region_calls: AtomicU64,
+        }
+
+        #[async_trait]
+        impl RetryClientTrait for EndlessChainRetryClient {
+            async fn get_region(
+                self: Arc<Self>,
+                key: Vec<u8>,
+            ) -> Result<crate::region::RegionWithLeader> {
+                let step = self.get_region_calls.fetch_add(1, SeqCst);
+                let next_end = (step + 1).to_be_bytes().to_vec();
+                Ok(region(step + 1, key, next_end))
+            }
+
+            async fn get_prev_region(
+                self: Arc<Self>,
+                _key: Vec<u8>,
+            ) -> Result<crate::region::RegionWithLeader> {
+                unreachable!()
+            }
+
+            async fn get_region_by_id(
+                self: Arc<Self>,
+                _region_id: RegionId,
+            ) -> Result<crate::region::RegionWithLeader> {
+                unreachable!()
+            }
+
+            async fn get_store(
+                self: Arc<Self>,
+                _id: crate::region::StoreId,
+            ) -> Result<metapb::Store> {
+                unreachable!()
+            }
+
+            async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+                unreachable!()
+            }
+
+            async fn get_timestamp(self: Arc<Self>) -> Result<crate::proto::pdpb::Timestamp> {
+                unreachable!()
+            }
+
+            async fn get_timestamp_silent(
+                self: Arc<Self>,
+            ) -> Result<crate::proto::pdpb::Timestamp> {
+                unreachable!()
+            }
+
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+                unreachable!()
+            }
+
+            async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+                unreachable!()
+            }
+        }
+
+        let retry_client = Arc::new(EndlessChainRetryClient::default());
+        let cache = RegionCache::new(retry_client.clone());
+        let err = cache
+            .get_region_by_end_key(&Key::EMPTY)
+            .await
+            .expect_err("walk past MAX_EMPTY_END_KEY_WALK_STEPS must error");
+        assert!(
+            err.to_string().contains("exceeded 1024 steps"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(retry_client.get_region_calls.load(SeqCst), 1024);
     }
 
     #[tokio::test]
