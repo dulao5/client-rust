@@ -157,7 +157,8 @@ no_wall_time!(
     ScanResponse,
     GcResponse,
     DeleteRangeResponse,
-    UnsafeDestroyRangeResponse
+    UnsafeDestroyRangeResponse,
+    MvccGetByKeyResponse
 );
 
 /// The store a request is addressed to (`Context.peer.store_id`; client-go labels its RPC
@@ -418,4 +419,11 @@ impl_request!(
     unsafe_destroy_range,
     "unsafe_destroy_range",
     UnsafeDestroyRange
+);
+impl_request!(
+    MvccGetByKeyRequest,
+    MvccGetByKeyResponse,
+    mvcc_get_by_key,
+    "kv_mvcc_get_by_key",
+    MvccGetByKey
 );

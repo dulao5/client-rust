@@ -588,7 +588,7 @@ pub(crate) async fn resolve_locks_for_read(
     .await
 }
 
-async fn resolve_locks_impl(
+pub(crate) async fn resolve_locks_impl(
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
     pd_client: Arc<impl PdClient>,

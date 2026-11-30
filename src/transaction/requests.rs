@@ -1009,6 +1009,27 @@ impl Merge<kvrpcpb::UnsafeDestroyRangeResponse> for Collect {
     }
 }
 
+pub fn new_mvcc_get_by_key_request(key: Vec<u8>) -> kvrpcpb::MvccGetByKeyRequest {
+    let mut req = kvrpcpb::MvccGetByKeyRequest::default();
+    req.key = key;
+    req
+}
+
+impl KvRequest for kvrpcpb::MvccGetByKeyRequest {
+    type Response = kvrpcpb::MvccGetByKeyResponse;
+}
+
+shardable_key!(kvrpcpb::MvccGetByKeyRequest);
+collect_single!(kvrpcpb::MvccGetByKeyResponse);
+
+impl SingleKey for kvrpcpb::MvccGetByKeyRequest {
+    fn key(&self) -> &Vec<u8> {
+        &self.key
+    }
+}
+
+impl HasLocks for kvrpcpb::MvccGetByKeyResponse {}
+
 #[cfg(test)]
 mod tests {
     use crate::common::Error;

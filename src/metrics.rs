@@ -99,9 +99,10 @@ pub enum CmdType {
     CheckTxnStatus,
     CheckSecondaryLocks,
     TxnHeartBeat,
+    MvccGetByKey,
 }
 
-const CMD_COUNT: usize = CmdType::TxnHeartBeat as usize + 1;
+const CMD_COUNT: usize = CmdType::MvccGetByKey as usize + 1;
 
 impl CmdType {
     /// The label value (client-go `CmdType.String`; `RawBatchScan` and `RawCoprocessor` have
@@ -138,6 +139,7 @@ impl CmdType {
             CmdType::CheckTxnStatus => "CheckTxnStatus",
             CmdType::CheckSecondaryLocks => "CheckSecondaryLocks",
             CmdType::TxnHeartBeat => "TxnHeartBeat",
+            CmdType::MvccGetByKey => "MvccGetByKey",
         }
     }
 }
@@ -887,6 +889,7 @@ mod tests {
         register();
         rpc(CmdType::Get, 1, Duration::from_micros(300), 100_000);
         rpc(CmdType::Cop, 5000, Duration::from_millis(2), 0);
+        rpc(CmdType::MvccGetByKey, 2, Duration::from_micros(250), 0);
         pd_cmd(PdCmd::Tso, Duration::from_micros(200), true);
         pd_cmd(PdCmd::GetPrevRegion, Duration::from_micros(150), true);
         tso_wait(Duration::ZERO, Duration::from_micros(100));
@@ -926,6 +929,7 @@ mod tests {
         };
         assert!(labels.contains(&want("Get", "1")), "{labels:?}");
         assert!(labels.contains(&want("Cop", "5000")), "{labels:?}");
+        assert!(labels.contains(&want("MvccGetByKey", "2")), "{labels:?}");
 
         let pd_cmd_family = find("pd_client_cmd_handle_cmds_duration_seconds").unwrap();
         let has_get_prev = pd_cmd_family.get_metric().iter().any(|m| {

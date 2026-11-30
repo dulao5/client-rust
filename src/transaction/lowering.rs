@@ -189,3 +189,7 @@ pub fn new_unsafe_destroy_range_request(range: BoundRange) -> kvrpcpb::UnsafeDes
     let (start_key, end_key) = range.into_keys();
     requests::new_unsafe_destroy_range_request(start_key.into(), end_key.unwrap_or_default().into())
 }
+
+pub fn new_mvcc_get_by_key_request(key: Key) -> kvrpcpb::MvccGetByKeyRequest {
+    requests::new_mvcc_get_by_key_request(key.into())
+}

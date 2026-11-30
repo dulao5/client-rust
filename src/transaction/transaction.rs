@@ -511,6 +511,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         super::CopSender::new(self.rpc.clone(), self.keyspace, self.timestamp.clone())
     }
 
+    /// Create an owned streaming scanner over `range` with `options`.
+    ///
+    /// Owned scanners snapshot the transaction's status at creation and are intended for read-only
+    /// snapshots: an owned scanner created from an active writable transaction will not
+    /// automatically reject reads after the parent commits or rolls back.
     pub(crate) fn owned_scanner(&self, range: BoundRange, options: ScanOptions) -> KVScanner<PdC> {
         KVScanner::from_transaction(self, range, options)
     }
