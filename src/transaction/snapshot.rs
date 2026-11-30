@@ -70,6 +70,10 @@ impl Snapshot {
     ///
     /// Consumes this [`Snapshot`] and shares its lock hints without holding any borrow lifetime.
     /// Construction performs no network RPCs; the first page is fetched when stepping the scanner.
+    ///
+    /// Owned scanners snapshot the underlying transaction's status at creation and are intended for
+    /// read-only snapshots (an owned scanner created from an active writable transaction would not
+    /// automatically reject reads after the parent commits or rolls back).
     pub fn into_scanner(self, range: impl Into<BoundRange>, options: ScanOptions) -> KVScanner {
         debug!("creating owned scanner from snapshot");
         self.transaction.owned_scanner(range.into(), options)
@@ -81,6 +85,10 @@ impl Snapshot {
     /// The returned [`KVScanner`] shares this snapshot's timestamp, options, and lock hints via
     /// `Arc` so callers keeping [`Snapshot`] behind an async mutex can release the lock before
     /// driving network RPCs.
+    ///
+    /// Owned scanners snapshot the underlying transaction's status at creation and are intended for
+    /// read-only snapshots (an owned scanner created from an active writable transaction would not
+    /// automatically reject reads after the parent commits or rolls back).
     pub fn scanner_with_options(
         &self,
         range: impl Into<BoundRange>,

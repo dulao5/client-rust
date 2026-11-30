@@ -328,6 +328,40 @@ mod tests {
         }
     }
 
+    struct MvccGetByKeySvc {
+        seen: Seen,
+    }
+
+    impl UnaryService<kvrpcpb::MvccGetByKeyRequest> for MvccGetByKeySvc {
+        type Response = kvrpcpb::MvccGetByKeyResponse;
+        type Future =
+            std::future::Ready<std::result::Result<tonic::Response<Self::Response>, tonic::Status>>;
+
+        fn call(&mut self, req: tonic::Request<kvrpcpb::MvccGetByKeyRequest>) -> Self::Future {
+            let ms = req
+                .get_ref()
+                .context
+                .as_ref()
+                .map_or(0, |c| c.max_execution_duration_ms);
+            self.seen
+                .lock()
+                .unwrap()
+                .push(("MvccGetByKey".to_owned(), ms, None));
+            std::future::ready(Ok(tonic::Response::new(kvrpcpb::MvccGetByKeyResponse {
+                info: Some(kvrpcpb::MvccInfo {
+                    writes: vec![kvrpcpb::MvccWrite {
+                        start_ts: 11,
+                        commit_ts: 22,
+                        short_value: req.get_ref().key.clone(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })))
+        }
+    }
+
     impl<B> Service<http::Request<B>> for BigGetTikv
     where
         B: Body + Send + 'static,
@@ -363,6 +397,11 @@ mod tests {
                     "/tikvpb.Tikv/KvBatchGet" => {
                         tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
                             .unary(KvBatchGet { seen: seen.clone() }, req)
+                            .await
+                    }
+                    "/tikvpb.Tikv/MvccGetByKey" => {
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(MvccGetByKeySvc { seen: seen.clone() }, req)
                             .await
                     }
                     other => panic!("unexpected method {other}"),
@@ -486,6 +525,67 @@ mod tests {
             .map(|(_, _, t)| header_ms(t.as_deref().expect("grpc-timeout")))
             .collect();
         assert_eq!(timeouts, [30_000, 60_000, 150]);
+    }
+
+    #[tokio::test]
+    async fn mvcc_get_by_key_dispatches_and_records_metrics() {
+        let seen = Seen::default();
+        let addr = start_tikv(1, seen.clone()).await;
+        let connect = TikvConnect::new(
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(2),
+            usize::MAX,
+        )
+        .with_batch_config(unary_only());
+        let client = connect.connect(&addr).await.unwrap();
+
+        let mut req = kvrpcpb::MvccGetByKeyRequest {
+            key: b"mvcc-k".to_vec(),
+            ..Default::default()
+        };
+        let mut region = crate::region::RegionWithLeader::default();
+        region.region.id = 99;
+        region.region.region_epoch = Some(Default::default());
+        region.leader = Some(metapb::Peer {
+            id: 7,
+            store_id: 4242,
+            ..Default::default()
+        });
+        req.set_leader(&region).unwrap();
+
+        let resp = client.dispatch(&req).await.unwrap();
+        let resp = *resp.downcast::<kvrpcpb::MvccGetByKeyResponse>().unwrap();
+        let writes = resp.info.unwrap().writes;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].commit_ts, 22);
+        assert_eq!(writes[0].short_value, b"mvcc-k");
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "MvccGetByKey");
+        assert_eq!(seen[0].1, 30_000);
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let families = prometheus::gather();
+            let req_hist = families
+                .iter()
+                .find(|f| f.get_name() == "tidb_tikvclient_request_seconds")
+                .expect("tidb_tikvclient_request_seconds registered");
+            let observed = req_hist.get_metric().iter().any(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == "type" && l.get_value() == "MvccGetByKey")
+                    && m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == "store" && l.get_value() == "4242")
+                    && m.get_histogram().get_sample_count() >= 1
+            });
+            assert!(
+                observed,
+                "expected MvccGetByKey sample on store 4242 in tidb_tikvclient_request_seconds"
+            );
+        }
     }
 
     /// A server with only the gRPC health service, answering `status`.

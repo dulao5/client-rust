@@ -19,6 +19,7 @@ use crate::timestamp::TimestampExt;
 use crate::transaction::lock::ResolveLocksOptions;
 use crate::transaction::lowering::new_scan_lock_request;
 use crate::transaction::lowering::new_unsafe_destroy_range_request;
+use crate::transaction::requests::new_mvcc_get_by_key_request;
 use crate::transaction::resolve_locks;
 use crate::transaction::KVScanner;
 use crate::transaction::ResolveLocksContext;
@@ -287,6 +288,55 @@ impl Client {
         self.pd.clone().get_timestamp_silent().await
     }
 
+    /// Return the cached low-resolution [`Timestamp`], refreshing from PD only when the cache is
+    /// empty or expired (older than `LowResolutionTs::MAX_AGE` = 2s).
+    ///
+    /// If the cache already holds a non-expired timestamp, this returns it directly without
+    /// issuing a PD RPC.
+    pub async fn low_resolution_ts_or_refresh(&self) -> Result<Timestamp> {
+        low_resolution_ts_or_refresh_with_pd(self.pd.clone()).await
+    }
+
+    /// Fetch MVCC debug metadata for `key` (`MvccGetByKey`).
+    ///
+    /// Encodes `key` for the client's configured keyspace (`KeyMode::Txn`), locates the single
+    /// region containing `key`, retries region and gRPC errors within `retry_backoff`, and
+    /// returns the raw [`MvccGetByKeyResponse`](crate::proto::kvrpcpb::MvccGetByKeyResponse)
+    /// with any non-empty `error` string and `info: None` preserved intact.
+    pub async fn mvcc_get_by_key(
+        &self,
+        key: Vec<u8>,
+        retry_backoff: Backoff,
+    ) -> Result<crate::proto::kvrpcpb::MvccGetByKeyResponse> {
+        mvcc_get_by_key_with_pd(self.pd.clone(), self.keyspace, key, retry_backoff).await
+    }
+
+    /// Resolve a single [`ProtoLockInfo`] and return milliseconds remaining until the lock expires.
+    ///
+    /// Returns `0` when the lock was resolved/cleaned or has no live TTL remaining, or `> 0` when
+    /// the lock is still live and the caller should back off and retry.
+    ///
+    /// When `for_read` is `false`, resolution runs synchronously (`ForRead = false`, `Lite = true`)
+    /// without read-only bypasses such as ignoring live locks with pushed `min_commit_ts`. When
+    /// `for_read` is `true`, existing read-path behavior applies.
+    pub async fn resolve_lock_info(
+        &self,
+        lock: ProtoLockInfo,
+        caller_start_ts: u64,
+        for_read: bool,
+        backoff: Backoff,
+    ) -> Result<u64> {
+        resolve_lock_info_with_pd(
+            self.pd.clone(),
+            self.keyspace,
+            lock,
+            caller_start_ts,
+            for_read,
+            backoff,
+        )
+        .await
+    }
+
     /// Request garbage collection (GC) of the TiKV cluster.
     ///
     /// GC deletes MVCC records whose timestamp is lower than the given `safepoint`. We must guarantee
@@ -438,6 +488,71 @@ async fn resolve_locks_with_pd(
     }
 }
 
+pub(crate) async fn low_resolution_ts_or_refresh_with_pd(
+    pd: Arc<impl PdClient>,
+) -> Result<Timestamp> {
+    crate::transaction::low_resolution_timestamp(pd).await
+}
+
+pub(crate) async fn mvcc_get_by_key_with_pd(
+    pd: Arc<impl PdClient>,
+    keyspace: Keyspace,
+    key: Vec<u8>,
+    retry_backoff: Backoff,
+) -> Result<crate::proto::kvrpcpb::MvccGetByKeyResponse> {
+    let encoded_key: Vec<u8> = crate::Key::from(key)
+        .encode_keyspace(keyspace, KeyMode::Txn)
+        .into();
+    let req = new_mvcc_get_by_key_request(encoded_key);
+    let plan = crate::request::PlanBuilder::new(pd, keyspace, req)
+        .retry_multi_region(retry_backoff)
+        .merge(crate::request::CollectSingle)
+        .plan();
+    match plan.execute().await {
+        Ok(resp) => Ok(resp),
+        Err(crate::Error::MultipleKeyErrors(mut errs))
+            if errs.len() == 1 && matches!(errs[0], crate::Error::KvError { .. }) =>
+        {
+            let Some(crate::Error::KvError { message }) = errs.pop() else {
+                unreachable!();
+            };
+            Ok(crate::proto::kvrpcpb::MvccGetByKeyResponse {
+                error: message,
+                ..Default::default()
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn resolve_lock_info_with_pd(
+    pd: Arc<impl PdClient>,
+    keyspace: Keyspace,
+    lock: ProtoLockInfo,
+    caller_start_ts: u64,
+    for_read: bool,
+    mut backoff: Backoff,
+) -> Result<u64> {
+    if backoff.is_unstarted_time_budget() {
+        backoff = backoff.start();
+    }
+    if backoff.txn_start_ts().is_none() && caller_start_ts != 0 {
+        backoff.set_txn_start_ts(caller_start_ts);
+    }
+    let encoded_locks = vec![lock].encode_keyspace(keyspace, KeyMode::Txn);
+    let read = crate::transaction::resolve_locks_impl(
+        encoded_locks,
+        Timestamp::from_version(caller_start_ts),
+        pd,
+        keyspace,
+        for_read,
+        true,
+        backoff,
+    )
+    .await?;
+    Ok(read.ms_before_expired.max(0) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;
@@ -491,5 +606,323 @@ mod tests {
                 && r.kv("type") == Some("regionMiss")
                 && r.kv("totalSleep") == Some("2")
         }));
+    }
+
+    #[tokio::test]
+    async fn mvcc_get_by_key_returns_writes_and_retries_region_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use crate::proto::errorpb;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let seen_reqs = Arc::new(Mutex::new(Vec::new()));
+        let seen_reqs_hook = seen_reqs.clone();
+        let updated_leader = Arc::new(Mutex::new(None));
+        let updated_leader_hook = updated_leader.clone();
+
+        let pd = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                let req = req
+                    .downcast_ref::<kvrpcpb::MvccGetByKeyRequest>()
+                    .expect("expected MvccGetByKeyRequest")
+                    .clone();
+                seen_reqs_hook.lock().unwrap().push(req);
+                let attempt = calls_hook.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
+                        region_error: Some(errorpb::Error {
+                            not_leader: Some(errorpb::NotLeader {
+                                region_id: 1,
+                                leader: Some(crate::proto::metapb::Peer {
+                                    id: 9,
+                                    store_id: 41,
+                                    ..Default::default()
+                                }),
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
+                    info: Some(kvrpcpb::MvccInfo {
+                        writes: vec![kvrpcpb::MvccWrite {
+                            r#type: kvrpcpb::Op::Put as i32,
+                            start_ts: 100,
+                            commit_ts: 120,
+                            short_value: b"val".to_vec(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            }))
+            .with_update_leader_hook(move |ver_id, peer| {
+                *updated_leader_hook.lock().unwrap() = Some((ver_id, peer));
+                Ok(())
+            }),
+        );
+
+        let resp = mvcc_get_by_key_with_pd(
+            pd,
+            Keyspace::Enable { keyspace_id: 7 },
+            vec![1, b'k'],
+            Backoff::time_budget(100),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(updated_leader.lock().unwrap().is_some());
+        assert!(resp.error.is_empty());
+        let writes = resp.info.unwrap().writes;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].start_ts, 100);
+        assert_eq!(writes[0].commit_ts, 120);
+        assert_eq!(writes[0].short_value, b"val");
+
+        let sent = seen_reqs.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].key, vec![b'x', 0, 0, 7, 1, b'k']);
+        assert_eq!(
+            sent[0].context.as_ref().unwrap().api_version,
+            kvrpcpb::ApiVersion::V2 as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn mvcc_get_by_key_preserves_string_error_and_none_info() {
+        let pd_err = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::MvccGetByKeyRequest>());
+                Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
+                    error: "mvcc lookup failed".to_owned(),
+                    info: None,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let resp = mvcc_get_by_key_with_pd(
+            pd_err,
+            Keyspace::Disable,
+            b"k1".to_vec(),
+            Backoff::no_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.error, "mvcc lookup failed");
+        assert!(resp.info.is_none());
+
+        let pd_empty = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::MvccGetByKeyRequest>());
+                Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
+                    error: String::new(),
+                    info: None,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let resp = mvcc_get_by_key_with_pd(
+            pd_empty,
+            Keyspace::Disable,
+            b"k2".to_vec(),
+            Backoff::no_backoff(),
+        )
+        .await
+        .unwrap();
+        assert!(resp.error.is_empty());
+        assert!(resp.info.is_none());
+    }
+
+    #[tokio::test]
+    async fn mvcc_get_by_key_fails_when_region_retry_backoff_exhausted() {
+        use crate::proto::errorpb;
+
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::MvccGetByKeyRequest>());
+                Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
+                    region_error: Some(errorpb::Error {
+                        region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let err =
+            mvcc_get_by_key_with_pd(pd, Keyspace::Disable, b"k1".to_vec(), Backoff::no_backoff())
+                .await
+                .unwrap_err();
+        assert!(matches!(err, crate::Error::RegionError(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn resolve_lock_info_for_read_false_resolves_synchronously_and_reports_live_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Committed transaction (> caller_start_ts): `for_read = false` must resolve the
+        // secondary lock synchronously on TiKV before returning 0 (even when caller_start_ts == 0
+        // or < commit_ts).
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_calls_hook = resolve_calls.clone();
+        let pd_committed = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(check) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                    assert_eq!(check.caller_start_ts, 0);
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 200,
+                        action: kvrpcpb::Action::NoAction as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(resolve) = req.downcast_ref::<kvrpcpb::ResolveLockRequest>() {
+                    resolve_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(resolve.start_version, 100);
+                    assert_eq!(resolve.commit_version, 200);
+                    assert_eq!(resolve.keys, vec![b"secondary".to_vec()]);
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+                }
+                panic!("unexpected request");
+            },
+        )));
+        let lock = ProtoLockInfo {
+            key: b"secondary".to_vec(),
+            primary_lock: b"primary".to_vec(),
+            lock_version: 100,
+            lock_ttl: 0,
+            lock_type: kvrpcpb::Op::Put as i32,
+            ..Default::default()
+        };
+        let ms = resolve_lock_info_with_pd(
+            pd_committed,
+            Keyspace::Disable,
+            lock,
+            0,
+            false,
+            Backoff::time_budget(1000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ms, 0);
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Live lock with `MinCommitTsPushed`: `for_read = false` must NOT bypass waiting via
+        // read-only `min_commit_ts` ignore, and must return `ms_before_expired > 0`.
+        // Meanwhile, `for_read = true` on the same live lock ignores it and returns 0.
+        let now_ts = Timestamp {
+            physical: 1000,
+            logical: 0,
+            ..Default::default()
+        };
+        let lock_ts = Timestamp {
+            physical: 990,
+            logical: 0,
+            ..Default::default()
+        }
+        .version();
+        let live_lock = ProtoLockInfo {
+            key: b"k".to_vec(),
+            primary_lock: b"pk".to_vec(),
+            lock_version: lock_ts,
+            lock_ttl: 500,
+            min_commit_ts: now_ts.version() + (1 << 18),
+            use_async_commit: true,
+            lock_type: kvrpcpb::Op::Put as i32,
+            ..Default::default()
+        };
+        let live_lock_resp = live_lock.clone();
+        let now_ts_hook = now_ts.clone();
+        let pd_live = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        lock_ttl: 500,
+                        lock_info: Some(live_lock_resp.clone()),
+                        action: kvrpcpb::Action::MinCommitTsPushed as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request");
+            }))
+            .with_timestamp_hook(move || now_ts_hook.clone()),
+        );
+
+        let ms_non_read = resolve_lock_info_with_pd(
+            pd_live.clone(),
+            Keyspace::Disable,
+            live_lock.clone(),
+            500,
+            false,
+            Backoff::time_budget(1000),
+        )
+        .await
+        .unwrap();
+        // 990 + 500 - 1000 = 490 ms remaining.
+        assert_eq!(ms_non_read, 490);
+
+        let ms_for_read = resolve_lock_info_with_pd(
+            pd_live,
+            Keyspace::Disable,
+            live_lock,
+            500,
+            true,
+            Backoff::time_budget(1000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ms_for_read, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn low_resolution_ts_or_refresh_only_refreshes_when_empty_or_expired() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let pd_calls = Arc::new(AtomicU64::new(0));
+        let pd_calls_hook = pd_calls.clone();
+        let pd = Arc::new(MockPdClient::default().with_timestamp_hook(move || {
+            let n = pd_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            Timestamp::from_version(n * 100)
+        }));
+
+        // Cold cache: fetches 1 TSO from PD.
+        let ts1 = low_resolution_ts_or_refresh_with_pd(pd.clone())
+            .await
+            .unwrap();
+        assert_eq!(ts1.version(), 100);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 1);
+
+        // Within <= 2s (even advancing to 1.9s): returns cached value with 0 PD RPCs.
+        tokio::time::advance(std::time::Duration::from_millis(1000)).await;
+        let ts2 = low_resolution_ts_or_refresh_with_pd(pd.clone())
+            .await
+            .unwrap();
+        assert_eq!(ts2.version(), 100);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(std::time::Duration::from_millis(900)).await;
+        let ts3 = low_resolution_ts_or_refresh_with_pd(pd.clone())
+            .await
+            .unwrap();
+        assert_eq!(ts3.version(), 100);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 1);
+
+        // After > 2s (total 2.1s): refreshes with 1 PD RPC.
+        tokio::time::advance(std::time::Duration::from_millis(200)).await;
+        let ts4 = low_resolution_ts_or_refresh_with_pd(pd.clone())
+            .await
+            .unwrap();
+        assert_eq!(ts4.version(), 200);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent call within <= 2s uses the refreshed cached value with 0 PD RPCs.
+        tokio::time::advance(std::time::Duration::from_millis(1500)).await;
+        let ts5 = low_resolution_ts_or_refresh_with_pd(pd).await.unwrap();
+        assert_eq!(ts5.version(), 200);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 2);
     }
 }

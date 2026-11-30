@@ -219,6 +219,10 @@ struct BufferedScanPair {
 /// not borrow any snapshot or transaction, so callers holding a [`Snapshot`](crate::Snapshot)
 /// behind a mutex can construct the scanner (0 RPCs at construction), drop the lock, and stream
 /// pairs or pages asynchronously.
+///
+/// Owned scanners snapshot the transaction's status at creation and are intended for read-only
+/// snapshots: an owned scanner created from an active writable [`Transaction`](crate::Transaction)
+/// will not automatically reject reads after the parent commits or rolls back.
 pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     status: Arc<AtomicU8>,
     pd_client: Arc<PdC>,
