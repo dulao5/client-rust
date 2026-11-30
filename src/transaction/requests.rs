@@ -1030,6 +1030,21 @@ impl SingleKey for kvrpcpb::MvccGetByKeyRequest {
 
 impl HasLocks for kvrpcpb::MvccGetByKeyResponse {}
 
+pub fn new_store_safe_ts_request(
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+) -> kvrpcpb::StoreSafeTsRequest {
+    kvrpcpb::StoreSafeTsRequest {
+        key_range: Some(kvrpcpb::KeyRange { start_key, end_key }),
+    }
+}
+
+impl KvRequest for kvrpcpb::StoreSafeTsRequest {
+    type Response = kvrpcpb::StoreSafeTsResponse;
+}
+
+impl HasLocks for kvrpcpb::StoreSafeTsResponse {}
+
 #[cfg(test)]
 mod tests {
     use crate::common::Error;

@@ -7,9 +7,12 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use derive_new::new;
+use futures::future::BoxFuture;
+use futures::FutureExt;
 
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
@@ -74,6 +77,9 @@ pub struct MockKvConnect;
 
 pub struct MockCluster;
 
+type AsyncTimestampHook =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Timestamp>> + Send + Sync + 'static>;
+
 #[allow(clippy::type_complexity)]
 #[derive(new)]
 pub struct MockPdClient {
@@ -81,12 +87,21 @@ pub struct MockPdClient {
     /// Shared lock-resolution state, as the real client has one per cluster client.
     #[new(default)]
     lock_resolver: crate::transaction::LockResolverState,
-    /// As the real client: refreshed by `get_timestamp`.
+    /// Cluster ID returned by `PdClient::cluster_id`.
     #[new(default)]
-    low_resolution_ts: crate::pd::LowResolutionTs,
-    /// Optional override for `get_timestamp` (default: `Timestamp::default()`).
+    cluster_id: u64,
+    /// Shared timestamp source used by both `get_timestamp` and `low_resolution_ts`.
     #[new(default)]
-    timestamp_hook: Option<Arc<dyn Fn() -> Timestamp + Send + Sync + 'static>>,
+    timestamp_slot: Arc<std::sync::Mutex<Option<AsyncTimestampHook>>>,
+    /// As the real client: refreshed by `get_timestamp` and wired with `timestamp_slot`.
+    #[new(default)]
+    low_resolution_ts: OnceLock<crate::pd::LowResolutionTs>,
+    /// Optional per-store metadata + mock KV clients for `all_stores_with_meta` / `SafeTsCache`.
+    #[new(default)]
+    stores_slot: Arc<std::sync::Mutex<Option<Vec<(metapb::Store, MockKvClient)>>>>,
+    /// Per-store SafeTS cache wired with `stores_slot`.
+    #[new(default)]
+    safe_ts_cache: OnceLock<crate::pd::SafeTsCache>,
     /// Optional override for `map_region_to_store`.
     #[new(default)]
     map_region_to_store_hook:
@@ -147,13 +162,83 @@ impl MockPdClient {
         MockPdClient::new(MockKvClient::default())
     }
 
+    /// Override `PdClient::cluster_id`.
+    pub fn with_cluster_id(mut self, cluster_id: u64) -> MockPdClient {
+        self.cluster_id = cluster_id;
+        self
+    }
+
     /// Override `get_timestamp` (a TSO clock the test controls).
-    pub fn with_timestamp_hook<F>(mut self, hook: F) -> MockPdClient
+    pub fn with_timestamp_hook<F>(self, hook: F) -> MockPdClient
     where
         F: Fn() -> Timestamp + Send + Sync + 'static,
     {
-        self.timestamp_hook = Some(Arc::new(hook));
+        *self
+            .timestamp_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(move || futures::future::ready(Ok(hook())).boxed()));
         self
+    }
+
+    /// Override `get_timestamp` and `low_resolution_ts` fetcher with an async hook.
+    pub fn with_async_timestamp_hook<F>(self, hook: F) -> MockPdClient
+    where
+        F: Fn() -> BoxFuture<'static, Result<Timestamp>> + Send + Sync + 'static,
+    {
+        *self
+            .timestamp_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+        self
+    }
+
+    /// Override `all_stores_with_meta` / `all_stores` with explicit per-store metadata and clients.
+    pub fn with_stores(self, stores: Vec<(metapb::Store, MockKvClient)>) -> MockPdClient {
+        *self.stores_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(stores);
+        self
+    }
+
+    fn get_or_init_low_resolution_ts(&self) -> &crate::pd::LowResolutionTs {
+        self.low_resolution_ts.get_or_init(|| {
+            let weak_slot = Arc::downgrade(&self.timestamp_slot);
+            crate::pd::LowResolutionTs::with_fetcher(Arc::new(move || {
+                let weak_slot = weak_slot.clone();
+                async move {
+                    let Some(slot) = weak_slot.upgrade() else {
+                        return Err(Error::InternalError {
+                            message: "MockPdClient dropped".to_owned(),
+                        });
+                    };
+                    let hook = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match hook {
+                        Some(f) => f().await,
+                        None => Ok(Timestamp::default()),
+                    }
+                }
+                .boxed()
+            }))
+        })
+    }
+
+    fn get_or_init_safe_ts_cache(&self) -> &crate::pd::SafeTsCache {
+        self.safe_ts_cache.get_or_init(|| {
+            let weak_stores = Arc::downgrade(&self.stores_slot);
+            let fallback_client = self.client.clone();
+            crate::pd::SafeTsCache::with_fetcher(Arc::new(move || {
+                let weak_stores = weak_stores.clone();
+                let fallback_client = fallback_client.clone();
+                async move {
+                    let Some(slot) = weak_stores.upgrade() else {
+                        return Err(Error::InternalError {
+                            message: "MockPdClient dropped".to_owned(),
+                        });
+                    };
+                    Ok(snapshot_stores(&slot, &fallback_client))
+                }
+                .boxed()
+            }))
+        })
     }
 
     pub fn with_map_region_to_store_hook<F>(mut self, hook: F) -> MockPdClient
@@ -290,7 +375,15 @@ impl PdClient for MockPdClient {
     }
 
     fn low_resolution_ts(&self) -> Option<&crate::pd::LowResolutionTs> {
-        Some(&self.low_resolution_ts)
+        Some(self.get_or_init_low_resolution_ts())
+    }
+
+    fn safe_ts_cache(&self) -> Option<&crate::pd::SafeTsCache> {
+        Some(self.get_or_init_safe_ts_cache())
+    }
+
+    fn cluster_id(&self) -> u64 {
+        self.cluster_id
     }
 
     fn store_liveness(&self) -> Option<&StoreLiveness> {
@@ -362,15 +455,25 @@ impl PdClient for MockPdClient {
     }
 
     async fn all_stores(&self) -> Result<Vec<Store>> {
-        Ok(vec![Store::new(Arc::new(self.client.clone()))])
+        let stores = self.all_stores_with_meta().await?;
+        Ok(stores.into_iter().map(|(_, s)| s).collect())
+    }
+
+    async fn all_stores_with_meta(&self) -> Result<Vec<(metapb::Store, Store)>> {
+        Ok(snapshot_stores(&self.stores_slot, &self.client))
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
-        let ts = self
-            .timestamp_hook
-            .as_ref()
-            .map_or_else(Timestamp::default, |hook| hook());
-        self.low_resolution_ts.set_last_ts(&ts);
+        let hook = self
+            .timestamp_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let ts = match hook {
+            Some(f) => f().await?,
+            None => Timestamp::default(),
+        };
+        self.get_or_init_low_resolution_ts().set_last_ts(&ts);
         Ok(ts)
     }
 
@@ -399,6 +502,26 @@ impl PdClient for MockPdClient {
 
     async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         unimplemented!()
+    }
+}
+
+fn snapshot_stores(
+    slot: &std::sync::Mutex<Option<Vec<(metapb::Store, MockKvClient)>>>,
+    fallback_client: &MockKvClient,
+) -> Vec<(metapb::Store, Store)> {
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(stores) => stores
+            .iter()
+            .map(|(meta, client)| (meta.clone(), Store::new(Arc::new(client.clone()))))
+            .collect(),
+        None => vec![(
+            metapb::Store {
+                id: 1,
+                ..Default::default()
+            },
+            Store::new(Arc::new(fallback_client.clone())),
+        )],
     }
 }
 

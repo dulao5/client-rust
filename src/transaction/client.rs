@@ -1,14 +1,17 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::debug;
 use log::info;
 
 use crate::backoff::{DEFAULT_REGION_BACKOFF, DEFAULT_STORE_BACKOFF};
 use crate::config::Config;
+use crate::pd::LowResolutionTs;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
+use crate::pd::SafeTsCache;
 use crate::proto::pdpb::Timestamp;
 use crate::request::plan::CleanupLocksResult;
 use crate::request::EncodeKeyspace;
@@ -29,6 +32,7 @@ use crate::transaction::Transaction;
 use crate::transaction::TransactionOptions;
 use crate::Backoff;
 use crate::BoundRange;
+use crate::Error;
 use crate::Result;
 
 /// Protobuf-generated lock information returned by TiKV.
@@ -288,6 +292,11 @@ impl Client {
         self.pd.clone().get_timestamp_silent().await
     }
 
+    /// Return the PD cluster ID captured during handshake (0 extra RPCs).
+    pub fn cluster_id(&self) -> u64 {
+        self.pd.cluster_id()
+    }
+
     /// Return the cached low-resolution [`Timestamp`], refreshing from PD only when the cache is
     /// empty or expired (older than `LowResolutionTs::MAX_AGE` = 2s).
     ///
@@ -297,12 +306,123 @@ impl Client {
         low_resolution_ts_or_refresh_with_pd(self.pd.clone()).await
     }
 
+    /// Return the latest fetched low-resolution [`Timestamp`] regardless of age, or `None` if no
+    /// timestamp has been fetched yet.
+    pub fn last_low_resolution_ts(&self) -> Option<Timestamp> {
+        self.pd
+            .low_resolution_ts()
+            .and_then(LowResolutionTs::last_ts)
+    }
+
+    /// Set the periodic background refresh interval for the low-resolution TSO cache.
+    ///
+    /// Rejects zero durations (`"updateInterval must be > 0"`) and clamps positive durations to
+    /// `[10ms, 60_000ms]`. Does not start background refreshing by itself; call
+    /// [`Self::set_low_resolution_ts_refresh_enabled`] to opt in.
+    pub fn set_low_resolution_ts_update_interval(&self, interval: Duration) -> Result<()> {
+        match self.pd.low_resolution_ts() {
+            Some(lr) => lr.set_update_interval(interval),
+            None => Err(Error::Unimplemented),
+        }
+    }
+
+    /// Return the configured periodic refresh interval for the low-resolution TSO cache.
+    pub fn low_resolution_ts_update_interval(&self) -> Duration {
+        self.pd
+            .low_resolution_ts()
+            .map_or(LowResolutionTs::DEFAULT_UPDATE_INTERVAL, |lr| {
+                lr.update_interval()
+            })
+    }
+
+    /// Enable or disable opt-in periodic background PD TSO refreshing (disabled by default: 0
+    /// background PD RPCs).
+    pub fn set_low_resolution_ts_refresh_enabled(&self, enabled: bool) {
+        if let Some(lr) = self.pd.low_resolution_ts() {
+            lr.set_refresh_enabled(enabled);
+        }
+    }
+
+    /// Return whether periodic background PD TSO refreshing is currently enabled.
+    pub fn is_low_resolution_ts_refresh_enabled(&self) -> bool {
+        self.pd
+            .low_resolution_ts()
+            .is_some_and(LowResolutionTs::is_refresh_enabled)
+    }
+
+    /// Validate that `read_ts` does not exceed the latest TSO allocated by PD
+    /// (client-go `pdOracle.ValidateReadTS`).
+    ///
+    /// Returns [`Error::ReadTsOutOfRange`] when `i64::MAX <= read_ts < u64::MAX`,
+    /// [`Error::LatestStaleRead`] when `read_ts == u64::MAX` and `is_stale_read` is `true`,
+    /// `Ok(())` with 0 PD RPCs when `read_ts <= last_ts`, or coalesces concurrent callers into
+    /// a singleflight PD `GetTimestamp` RPC and returns [`Error::FutureTsRead`] when
+    /// `read_ts > fresh_ts`.
+    pub async fn validate_read_ts(&self, read_ts: u64, is_stale_read: bool) -> Result<()> {
+        validate_read_ts_with_pd(self.pd.as_ref(), read_ts, is_stale_read).await
+    }
+
+    /// Estimate a stale read timestamp `prev_seconds` seconds in the past using the cached TSO
+    /// and local monotonic clock delta (client-go `pdOracle.GetStaleTimestamp`).
+    pub async fn stale_ts(&self, prev_seconds: u64) -> Result<u64> {
+        stale_ts_with_pd(self.pd.as_ref(), prev_seconds).await
+    }
+
+    /// Return the cached minimum `safe_ts` across active stores matching `txn_scope`
+    /// (`""` or `"global"` for cluster-wide), or `0` when uninitialized or missing stores.
+    pub fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.pd
+            .safe_ts_cache()
+            .map_or(0, |cache| cache.get_min_safe_ts(txn_scope))
+    }
+
+    /// Refresh per-store `safe_ts` once from every active store (`StoreSafeTS`) and recompute
+    /// per-scope minimum `safe_ts`.
+    pub async fn update_safe_ts(&self) -> Result<()> {
+        match self.pd.safe_ts_cache() {
+            Some(cache) => cache.update_safe_ts().await,
+            None => Err(Error::Unimplemented),
+        }
+    }
+
+    /// Set the periodic background `safe_ts` refresh interval (must be > 0).
+    pub fn set_safe_ts_update_interval(&self, interval: Duration) -> Result<()> {
+        match self.pd.safe_ts_cache() {
+            Some(cache) => cache.set_update_interval(interval),
+            None => Err(Error::Unimplemented),
+        }
+    }
+
+    /// Return the configured periodic `safe_ts` refresh interval.
+    pub fn safe_ts_update_interval(&self) -> Duration {
+        self.pd
+            .safe_ts_cache()
+            .map_or(SafeTsCache::DEFAULT_UPDATE_INTERVAL, |cache| {
+                cache.update_interval()
+            })
+    }
+
+    /// Enable or disable opt-in periodic background `safe_ts` refreshing (disabled by default:
+    /// 0 background RPCs unless enabled).
+    pub fn set_safe_ts_refresh_enabled(&self, enabled: bool) {
+        if let Some(cache) = self.pd.safe_ts_cache() {
+            cache.set_refresh_enabled(enabled);
+        }
+    }
+
+    /// Return whether periodic background `safe_ts` refreshing is currently enabled.
+    pub fn is_safe_ts_refresh_enabled(&self) -> bool {
+        self.pd
+            .safe_ts_cache()
+            .is_some_and(SafeTsCache::is_refresh_enabled)
+    }
+
     /// Fetch MVCC debug metadata for `key` (`MvccGetByKey`).
     ///
     /// Encodes `key` for the client's configured keyspace (`KeyMode::Txn`), locates the single
     /// region containing `key`, retries region and gRPC errors within `retry_backoff`, and
     /// returns the raw [`MvccGetByKeyResponse`](crate::proto::kvrpcpb::MvccGetByKeyResponse)
-    /// with any non-empty `error` string and `info: None` preserved intact.
+    /// intact (preserving both `error` and `info` even when both are populated).
     pub async fn mvcc_get_by_key(
         &self,
         key: Vec<u8>,
@@ -494,6 +614,24 @@ pub(crate) async fn low_resolution_ts_or_refresh_with_pd(
     crate::transaction::low_resolution_timestamp(pd).await
 }
 
+pub(crate) async fn validate_read_ts_with_pd(
+    pd: &impl PdClient,
+    read_ts: u64,
+    is_stale_read: bool,
+) -> Result<()> {
+    match pd.low_resolution_ts() {
+        Some(lr) => lr.validate_read_ts(read_ts, is_stale_read).await,
+        None => Err(Error::Unimplemented),
+    }
+}
+
+pub(crate) async fn stale_ts_with_pd(pd: &impl PdClient, prev_seconds: u64) -> Result<u64> {
+    match pd.low_resolution_ts() {
+        Some(lr) => lr.stale_ts(prev_seconds).await,
+        None => Err(Error::Unimplemented),
+    }
+}
+
 pub(crate) async fn mvcc_get_by_key_with_pd(
     pd: Arc<impl PdClient>,
     keyspace: Keyspace,
@@ -508,21 +646,7 @@ pub(crate) async fn mvcc_get_by_key_with_pd(
         .retry_multi_region(retry_backoff)
         .merge(crate::request::CollectSingle)
         .plan();
-    match plan.execute().await {
-        Ok(resp) => Ok(resp),
-        Err(crate::Error::MultipleKeyErrors(mut errs))
-            if errs.len() == 1 && matches!(errs[0], crate::Error::KvError { .. }) =>
-        {
-            let Some(crate::Error::KvError { message }) = errs.pop() else {
-                unreachable!();
-            };
-            Ok(crate::proto::kvrpcpb::MvccGetByKeyResponse {
-                error: message,
-                ..Default::default()
-            })
-        }
-        Err(err) => Err(err),
-    }
+    plan.execute().await
 }
 
 pub(crate) async fn resolve_lock_info_with_pd(
@@ -736,6 +860,36 @@ mod tests {
         .unwrap();
         assert!(resp.error.is_empty());
         assert!(resp.info.is_none());
+
+        let pd_both = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::MvccGetByKeyRequest>());
+                Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
+                    error: "partial warning".to_owned(),
+                    info: Some(kvrpcpb::MvccInfo {
+                        writes: vec![kvrpcpb::MvccWrite {
+                            start_ts: 11,
+                            commit_ts: 22,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let resp = mvcc_get_by_key_with_pd(
+            pd_both,
+            Keyspace::Disable,
+            b"k3".to_vec(),
+            Backoff::no_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.error, "partial warning");
+        let writes = resp.info.expect("info preserved alongside error").writes;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].commit_ts, 22);
     }
 
     #[tokio::test]
@@ -924,5 +1078,486 @@ mod tests {
         let ts5 = low_resolution_ts_or_refresh_with_pd(pd).await.unwrap();
         assert_eq!(ts5.version(), 200);
         assert_eq!(pd_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mock_pd_client_supports_cluster_id_validation_stale_ts_and_safe_ts() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use futures::FutureExt;
+
+        use crate::proto::metapb;
+
+        let tso_calls = Arc::new(AtomicUsize::new(0));
+        let tso_calls_c = tso_calls.clone();
+        let physical_ms = 1_700_000_000_000i64;
+        let store1 = (
+            metapb::Store {
+                id: 1,
+                address: "kv-1".to_owned(),
+                labels: vec![metapb::StoreLabel {
+                    key: crate::pd::DC_LABEL_KEY.to_owned(),
+                    value: "dc1".to_owned(),
+                }],
+                ..Default::default()
+            },
+            MockKvClient::with_dispatch_hook(|req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::StoreSafeTsRequest>());
+                Ok(Box::new(kvrpcpb::StoreSafeTsResponse { safe_ts: 900 }) as Box<dyn Any>)
+            }),
+        );
+        let store2 = (
+            metapb::Store {
+                id: 2,
+                address: "kv-2".to_owned(),
+                labels: vec![metapb::StoreLabel {
+                    key: crate::pd::DC_LABEL_KEY.to_owned(),
+                    value: "dc2".to_owned(),
+                }],
+                ..Default::default()
+            },
+            MockKvClient::with_dispatch_hook(|req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::StoreSafeTsRequest>());
+                Ok(Box::new(kvrpcpb::StoreSafeTsResponse { safe_ts: 700 }) as Box<dyn Any>)
+            }),
+        );
+        let seq = Arc::new(AtomicU64::new(0));
+        let seq_c = seq.clone();
+
+        let pd = Arc::new(
+            MockPdClient::default()
+                .with_cluster_id(4242)
+                .with_stores(vec![store1, store2])
+                .with_async_timestamp_hook(move || {
+                    let calls = tso_calls_c.clone();
+                    let seq = seq_c.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let logical = seq.fetch_add(1, Ordering::SeqCst) as i64 + 1;
+                        Ok(Timestamp {
+                            physical: physical_ms,
+                            logical,
+                            ..Default::default()
+                        })
+                    }
+                    .boxed()
+                }),
+        );
+
+        assert_eq!(pd.cluster_id(), 4242);
+        let lr = pd.low_resolution_ts().unwrap();
+        assert!(!lr.is_refresh_enabled());
+
+        // Inactive over >= 60s -> 0 PD RPCs.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 0);
+
+        // Concurrent validation of a future TS shares 1 PD RPC, then stale_ts uses cached TS.
+        let future_ts = ((physical_ms as u64) << 18) + 1;
+        let futures_vec = (0..6)
+            .map(|_| validate_read_ts_with_pd(pd.as_ref(), future_ts, true))
+            .collect::<Vec<_>>();
+        for res in futures::future::join_all(futures_vec).await {
+            res.unwrap();
+        }
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 1);
+
+        let stale = stale_ts_with_pd(pd.as_ref(), 5).await.unwrap();
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stale, ((physical_ms - 5_000) as u64) << 18);
+
+        // SafeTS updates from configured mock stores with zone scope filtering.
+        let safe_cache = pd.safe_ts_cache().unwrap();
+        assert_eq!(safe_cache.get_min_safe_ts(crate::pd::GLOBAL_TXN_SCOPE), 0);
+        safe_cache.update_safe_ts().await.unwrap();
+        assert_eq!(safe_cache.get_min_safe_ts(crate::pd::GLOBAL_TXN_SCOPE), 700);
+        assert_eq!(safe_cache.get_min_safe_ts("dc1"), 900);
+        assert_eq!(safe_cache.get_min_safe_ts("dc2"), 700);
+    }
+
+    #[tokio::test]
+    async fn transaction_client_cluster_id_and_safe_ts_end_to_end_over_mock_grpc() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use futures::stream::BoxStream;
+        use futures::StreamExt;
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::StreamingService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        use crate::proto::metapb;
+        use crate::proto::pdpb;
+        use crate::BatchConfig;
+
+        const CLUSTER_ID: u64 = 987_654_321;
+        let pd_physical_ms = 1_700_000_000_000i64;
+
+        #[derive(Clone)]
+        struct FakePd {
+            pd_addr: String,
+            stores: Vec<metapb::Store>,
+            members_calls: Arc<AtomicUsize>,
+            tso_calls: Arc<AtomicUsize>,
+            logical: Arc<AtomicU64>,
+            physical_ms: i64,
+        }
+
+        impl NamedService for FakePd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc(String, Arc<AtomicUsize>);
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let member = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.0.clone()],
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: CLUSTER_ID,
+                        ..Default::default()
+                    }),
+                    members: vec![member.clone()],
+                    leader: Some(member),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct AllStoresSvc(Vec<metapb::Store>);
+        impl UnaryService<pdpb::GetAllStoresRequest> for AllStoresSvc {
+            type Response = pdpb::GetAllStoresResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _: tonic::Request<pdpb::GetAllStoresRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetAllStoresResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: CLUSTER_ID,
+                        ..Default::default()
+                    }),
+                    stores: self.0.clone(),
+                })))
+            }
+        }
+
+        struct TsoSvc {
+            tso_calls: Arc<AtomicUsize>,
+            logical: Arc<AtomicU64>,
+            physical_ms: i64,
+        }
+
+        impl StreamingService<pdpb::TsoRequest> for TsoSvc {
+            type Response = pdpb::TsoResponse;
+            type ResponseStream =
+                BoxStream<'static, std::result::Result<pdpb::TsoResponse, tonic::Status>>;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::ResponseStream>, tonic::Status>,
+            >;
+
+            fn call(
+                &mut self,
+                req: tonic::Request<tonic::Streaming<pdpb::TsoRequest>>,
+            ) -> Self::Future {
+                let tso_calls = self.tso_calls.clone();
+                let logical = self.logical.clone();
+                let physical_ms = self.physical_ms;
+                let stream = req.into_inner().map(move |item| {
+                    let req = item?;
+                    tso_calls.fetch_add(1, Ordering::SeqCst);
+                    let tail = logical.fetch_add(req.count as u64, Ordering::SeqCst) as i64
+                        + req.count as i64;
+                    Ok(pdpb::TsoResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: CLUSTER_ID,
+                            ..Default::default()
+                        }),
+                        count: req.count,
+                        timestamp: Some(Timestamp {
+                            physical: physical_ms,
+                            logical: tail,
+                            ..Default::default()
+                        }),
+                    })
+                });
+                futures::future::ready(Ok(tonic::Response::new(Box::pin(stream))))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakePd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let pd = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(MembersSvc(pd.pd_addr, pd.members_calls), req)
+                                .await
+                        }
+                        "/pdpb.PD/GetAllStores" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(AllStoresSvc(pd.stores), req)
+                                .await
+                        }
+                        "/pdpb.PD/Tso" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .streaming(
+                                    TsoSvc {
+                                        tso_calls: pd.tso_calls,
+                                        logical: pd.logical,
+                                        physical_ms: pd.physical_ms,
+                                    },
+                                    req,
+                                )
+                                .await
+                        }
+                        other => panic!("unexpected PD RPC: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct FakeTikvSafeTs(u64);
+        impl NamedService for FakeTikvSafeTs {
+            const NAME: &'static str = "tikvpb.Tikv";
+        }
+
+        struct StoreSafeTsSvc(u64);
+        impl UnaryService<kvrpcpb::StoreSafeTsRequest> for StoreSafeTsSvc {
+            type Response = kvrpcpb::StoreSafeTsResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _: tonic::Request<kvrpcpb::StoreSafeTsRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(kvrpcpb::StoreSafeTsResponse {
+                    safe_ts: self.0,
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakeTikvSafeTs
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let safe_ts = self.0;
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let resp = match path.as_str() {
+                        "/tikvpb.Tikv/GetStoreSafeTS" => {
+                            grpc.unary(StoreSafeTsSvc(safe_ts), req).await
+                        }
+                        other => panic!("unexpected TiKV RPC: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        async fn spawn_tikv(safe_ts: u64) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(FakeTikvSafeTs(safe_ts))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            (addr, handle)
+        }
+
+        let ts1 = 500_000u64 << 18;
+        let ts2 = 300_000u64 << 18;
+        let (tikv1_addr, tikv1_srv) = spawn_tikv(ts1).await;
+        let (tikv2_addr, tikv2_srv) = spawn_tikv(ts2).await;
+
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_incoming = TcpIncoming::from_listener(pd_listener, true, None).unwrap();
+
+        let members_calls = Arc::new(AtomicUsize::new(0));
+        let tso_calls = Arc::new(AtomicUsize::new(0));
+        let pd_srv = tokio::spawn({
+            let pd_addr = pd_addr.clone();
+            let members_calls = members_calls.clone();
+            let tso_calls = tso_calls.clone();
+            async move {
+                let _ = Server::builder()
+                    .add_service(FakePd {
+                        pd_addr,
+                        stores: vec![
+                            metapb::Store {
+                                id: 11,
+                                address: tikv1_addr,
+                                labels: vec![metapb::StoreLabel {
+                                    key: crate::pd::DC_LABEL_KEY.to_owned(),
+                                    value: "z1".to_owned(),
+                                }],
+                                ..Default::default()
+                            },
+                            metapb::Store {
+                                id: 12,
+                                address: tikv2_addr,
+                                labels: vec![metapb::StoreLabel {
+                                    key: crate::pd::DC_LABEL_KEY.to_owned(),
+                                    value: "z2".to_owned(),
+                                }],
+                                ..Default::default()
+                            },
+                        ],
+                        members_calls,
+                        tso_calls,
+                        logical: Arc::new(AtomicU64::new(0)),
+                        physical_ms: pd_physical_ms,
+                    })
+                    .serve_with_incoming(pd_incoming)
+                    .await;
+            }
+        });
+
+        let config = Config::default().with_batch(BatchConfig {
+            max_batch_size: 0,
+            ..Default::default()
+        });
+        let client = Client::new_with_config(vec![pd_addr], config)
+            .await
+            .unwrap();
+
+        let connect_members = members_calls.load(Ordering::SeqCst);
+        assert!(connect_members >= 1);
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 0);
+
+        // `cluster_id()` returns the PD handshake ID with 0 extra PD RPCs.
+        assert_eq!(client.cluster_id(), CLUSTER_ID);
+        assert_eq!(client.cluster_id(), CLUSTER_ID);
+        assert_eq!(members_calls.load(Ordering::SeqCst), connect_members);
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 0);
+
+        // Background refresh switches default to disabled; SafeTS defaults to 0.
+        assert!(!client.is_low_resolution_ts_refresh_enabled());
+        assert!(!client.is_safe_ts_refresh_enabled());
+        assert!(client.last_low_resolution_ts().is_none());
+        assert_eq!(client.get_min_safe_ts("global"), 0);
+        assert_eq!(client.get_min_safe_ts(""), 0);
+
+        // Interval settings validate and propagate cleanly.
+        assert!(client
+            .set_low_resolution_ts_update_interval(Duration::ZERO)
+            .is_err());
+        client
+            .set_low_resolution_ts_update_interval(Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(
+            client.low_resolution_ts_update_interval(),
+            Duration::from_millis(50)
+        );
+        client
+            .set_safe_ts_update_interval(Duration::from_millis(75))
+            .unwrap();
+        assert_eq!(client.safe_ts_update_interval(), Duration::from_millis(75));
+
+        // Explicit SafeTS refresh pulls StoreSafeTS across all active stores and scopes.
+        client.update_safe_ts().await.unwrap();
+        assert_eq!(client.get_min_safe_ts("global"), ts2);
+        assert_eq!(client.get_min_safe_ts(""), ts2);
+        assert_eq!(client.get_min_safe_ts("z1"), ts1);
+        assert_eq!(client.get_min_safe_ts("z2"), ts2);
+
+        // Toggle refresh switches cleanly without leaking tasks.
+        client.set_low_resolution_ts_refresh_enabled(true);
+        assert!(client.is_low_resolution_ts_refresh_enabled());
+        client.set_low_resolution_ts_refresh_enabled(false);
+        assert!(!client.is_low_resolution_ts_refresh_enabled());
+
+        client.set_safe_ts_refresh_enabled(true);
+        assert!(client.is_safe_ts_refresh_enabled());
+        client.set_safe_ts_refresh_enabled(false);
+        assert!(!client.is_safe_ts_refresh_enabled());
+
+        // `validate_read_ts` and `stale_ts` work end-to-end through `TransactionClient`.
+        let err = client.validate_read_ts(u64::MAX, true).await.unwrap_err();
+        assert!(matches!(err, Error::LatestStaleRead), "got {err:?}");
+        client.validate_read_ts(u64::MAX, false).await.unwrap();
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 0);
+
+        // Validate read_ts=1 fetches 1 TSO (physical = pd_physical_ms, logical = 1).
+        client.validate_read_ts(1, true).await.unwrap();
+        assert_eq!(tso_calls.load(Ordering::SeqCst), 1);
+        let cached = client.last_low_resolution_ts().unwrap();
+        assert_eq!(cached.physical, pd_physical_ms);
+
+        // Future read_ts exceeds fresh PD TSO -> FutureTsRead.
+        let future_ts = ((pd_physical_ms as u64) << 18) + 100;
+        let err = client.validate_read_ts(future_ts, true).await.unwrap_err();
+        assert!(
+            matches!(err, Error::FutureTsRead { read_ts, .. } if read_ts == future_ts),
+            "got {err:?}"
+        );
+
+        // `stale_ts` computes from cached TSO with 0 extra TSO RPCs.
+        let before_tso = tso_calls.load(Ordering::SeqCst);
+        let stale = client.stale_ts(10).await.unwrap();
+        assert_eq!(tso_calls.load(Ordering::SeqCst), before_tso);
+        assert!(stale <= cached.version());
+
+        pd_srv.abort();
+        tikv1_srv.abort();
+        tikv2_srv.abort();
     }
 }

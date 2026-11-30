@@ -154,6 +154,8 @@ pub use crate::kv::KvPair;
 #[doc(inline)]
 pub use crate::kv::Value;
 #[doc(inline)]
+pub use crate::proto::kvrpcpb::IsolationLevel;
+#[doc(inline)]
 pub use crate::raw::lowering as raw_lowering;
 #[doc(inline)]
 pub use crate::raw::Client as RawClient;

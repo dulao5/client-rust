@@ -362,6 +362,28 @@ mod tests {
         }
     }
 
+    struct GetStoreSafeTsSvc {
+        seen: Seen,
+    }
+
+    impl UnaryService<kvrpcpb::StoreSafeTsRequest> for GetStoreSafeTsSvc {
+        type Response = kvrpcpb::StoreSafeTsResponse;
+        type Future =
+            std::future::Ready<std::result::Result<tonic::Response<Self::Response>, tonic::Status>>;
+
+        fn call(&mut self, req: tonic::Request<kvrpcpb::StoreSafeTsRequest>) -> Self::Future {
+            let kr = req.get_ref().key_range.as_ref();
+            assert!(kr.is_some_and(|r| r.start_key.is_empty() && r.end_key.is_empty()));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(("GetStoreSafeTS".to_owned(), 0, None));
+            std::future::ready(Ok(tonic::Response::new(kvrpcpb::StoreSafeTsResponse {
+                safe_ts: 123_456,
+            })))
+        }
+    }
+
     impl<B> Service<http::Request<B>> for BigGetTikv
     where
         B: Body + Send + 'static,
@@ -402,6 +424,11 @@ mod tests {
                     "/tikvpb.Tikv/MvccGetByKey" => {
                         tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
                             .unary(MvccGetByKeySvc { seen: seen.clone() }, req)
+                            .await
+                    }
+                    "/tikvpb.Tikv/GetStoreSafeTS" => {
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(GetStoreSafeTsSvc { seen: seen.clone() }, req)
                             .await
                     }
                     other => panic!("unexpected method {other}"),
@@ -584,6 +611,51 @@ mod tests {
             assert!(
                 observed,
                 "expected MvccGetByKey sample on store 4242 in tidb_tikvclient_request_seconds"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_store_safe_ts_dispatches_and_records_metrics() {
+        let seen = Seen::default();
+        let addr = start_tikv(1, seen.clone()).await;
+        let connect = TikvConnect::new(
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(2),
+            usize::MAX,
+        )
+        .with_batch_config(unary_only());
+        let client = connect.connect(&addr).await.unwrap();
+
+        let req = crate::transaction::new_store_safe_ts_request(Vec::new(), Vec::new());
+        let resp = client.dispatch(&req).await.unwrap();
+        let resp = *resp.downcast::<kvrpcpb::StoreSafeTsResponse>().unwrap();
+        assert_eq!(resp.safe_ts, 123_456);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "GetStoreSafeTS");
+        assert_eq!(
+            header_ms(seen[0].2.as_deref().expect("grpc-timeout")),
+            30_000
+        );
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let families = prometheus::gather();
+            let req_hist = families
+                .iter()
+                .find(|f| f.get_name() == "tidb_tikvclient_request_seconds")
+                .expect("tidb_tikvclient_request_seconds registered");
+            let observed = req_hist.get_metric().iter().any(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == "type" && l.get_value() == "StoreSafeTS")
+                    && m.get_histogram().get_sample_count() >= 1
+            });
+            assert!(
+                observed,
+                "expected StoreSafeTS sample in tidb_tikvclient_request_seconds"
             );
         }
     }

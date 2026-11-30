@@ -16,6 +16,7 @@ use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
 use crate::pd::LowResolutionTs;
 use crate::pd::RetryClient;
+use crate::pd::SafeTsCache;
 use crate::proto::keyspacepb;
 use crate::proto::kvrpcpb;
 use crate::proto::metapb;
@@ -117,6 +118,29 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn all_stores(&self) -> Result<Vec<Store>>;
 
+    /// Return active stores together with their PD metadata (`metapb::Store`).
+    async fn all_stores_with_meta(&self) -> Result<Vec<(metapb::Store, Store)>> {
+        let stores = self.all_stores().await?;
+        Ok(stores
+            .into_iter()
+            .enumerate()
+            .map(|(idx, store)| {
+                (
+                    metapb::Store {
+                        id: idx as u64 + 1,
+                        ..Default::default()
+                    },
+                    store,
+                )
+            })
+            .collect())
+    }
+
+    /// Return the PD cluster ID captured during handshake (0 extra RPCs).
+    fn cluster_id(&self) -> u64 {
+        0
+    }
+
     /// The network address of `store_id` (cached in `RegionCache`; reads through to PD on miss).
     /// Returns an empty string for test doubles that do not track store addresses.
     async fn store_address(&self, _store_id: StoreId) -> Result<String> {
@@ -136,6 +160,11 @@ pub trait PdClient: Send + Sync + 'static {
     /// implementors that keep one refresh it in [`PdClient::get_timestamp`]. `None`: callers
     /// fetch a TSO instead.
     fn low_resolution_ts(&self) -> Option<&LowResolutionTs> {
+        None
+    }
+
+    /// Per-store SafeTS cache (`StoreSafeTS` + `min_safe_ts`) for this cluster client.
+    fn safe_ts_cache(&self) -> Option<&SafeTsCache> {
         None
     }
 
@@ -287,8 +316,10 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     store_liveness: OnceLock<StoreLiveness>,
     /// See [`PdClient::lock_resolver_state`].
     lock_resolver: LockResolverState,
-    /// See [`PdClient::low_resolution_ts`].
-    low_resolution_ts: LowResolutionTs,
+    /// See [`PdClient::low_resolution_ts`]; built on first use.
+    low_resolution_ts: OnceLock<LowResolutionTs>,
+    /// See [`PdClient::safe_ts_cache`]; built on first use.
+    safe_ts_cache: OnceLock<SafeTsCache>,
 }
 
 #[async_trait]
@@ -352,7 +383,15 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     }
 
     fn low_resolution_ts(&self) -> Option<&LowResolutionTs> {
-        Some(&self.low_resolution_ts)
+        Some(self.get_or_init_low_resolution_ts())
+    }
+
+    fn safe_ts_cache(&self) -> Option<&SafeTsCache> {
+        Some(self.get_or_init_safe_ts_cache())
+    }
+
+    fn cluster_id(&self) -> u64 {
+        self.pd.cluster_id()
     }
 
     fn store_liveness(&self) -> Option<&StoreLiveness> {
@@ -398,11 +437,16 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     }
 
     async fn all_stores(&self) -> Result<Vec<Store>> {
+        let stores = self.all_stores_with_meta().await?;
+        Ok(stores.into_iter().map(|(_, store)| store).collect())
+    }
+
+    async fn all_stores_with_meta(&self) -> Result<Vec<(metapb::Store, Store)>> {
         let pb_stores = self.region_cache.read_through_all_stores().await?;
         let mut stores = Vec::with_capacity(pb_stores.len());
         for store in pb_stores {
             let client = self.kv_client_for(&store).await?;
-            stores.push(Store::new(Arc::new(client)));
+            stores.push((store, Store::new(Arc::new(client))));
         }
         Ok(stores)
     }
@@ -410,14 +454,14 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let ts = self.pd.clone().get_timestamp().await?;
         // client-go `GetTimestamp` → `setLastTS` (oracle/oracles/pd.go:220).
-        self.low_resolution_ts.set_last_ts(&ts);
+        self.get_or_init_low_resolution_ts().set_last_ts(&ts);
         Ok(ts)
     }
 
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
         let ts = self.pd.clone().get_timestamp_silent().await?;
         // client-go `tsFuture.Wait` → `setLastTS` (oracle/oracles/pd.go:244).
-        self.low_resolution_ts.set_last_ts(&ts);
+        self.get_or_init_low_resolution_ts().set_last_ts(&ts);
         Ok(ts)
     }
 
@@ -502,12 +546,18 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             liveness_runtime: OnceLock::new(),
             store_liveness: OnceLock::new(),
             lock_resolver: LockResolverState::default(),
-            low_resolution_ts: LowResolutionTs::default(),
+            low_resolution_ts: OnceLock::new(),
+            safe_ts_cache: OnceLock::new(),
         })
     }
 
-    /// Configure the Tokio runtime handle used for [`StoreLiveness`] background health-check
-    /// loops.
+    /// Return the PD cluster ID captured during handshake (0 extra RPCs).
+    pub fn cluster_id(&self) -> u64 {
+        self.pd.cluster_id()
+    }
+
+    /// Configure the Tokio runtime handle used for [`StoreLiveness`], [`LowResolutionTs`],
+    /// and [`SafeTsCache`] background loops.
     ///
     /// Returns `true` if the handle was installed, or `false` if a handle was already set or
     /// `store_liveness` has already been initialized.
@@ -515,7 +565,16 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         if self.store_liveness.get().is_some() {
             return false;
         }
-        self.liveness_runtime.set(handle).is_ok()
+        if self.liveness_runtime.set(handle.clone()).is_err() {
+            return false;
+        }
+        if let Some(lr) = self.low_resolution_ts.get() {
+            lr.set_runtime(handle.clone());
+        }
+        if let Some(cache) = self.safe_ts_cache.get() {
+            cache.set_runtime(handle);
+        }
+        true
     }
 
     /// Stop any running [`StoreLiveness`] background health-check loops.
@@ -542,24 +601,103 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         address: &str,
         store_type: StoreType,
     ) -> Result<KvC::KvClient> {
-        if let Some(cached) = self.kv_client_cache.read().await.get(address) {
-            return Ok(cached.clone());
-        }
-        info!(endpoint = address; "connect to tikv endpoint");
-        match self.kv_connect.connect_store(address, store_type).await {
-            Ok(client) => {
-                self.kv_client_cache
-                    .write()
-                    .await
-                    .insert(address.to_owned(), client.clone());
-                Ok(client)
-            }
-            Err(e) => Err(e),
-        }
+        kv_client_of_type_with(
+            self.kv_connect.as_ref(),
+            &self.kv_client_cache,
+            address,
+            store_type,
+        )
+        .await
     }
 
     async fn invalidate_kv_client_cache(&self, address: &str) {
         self.kv_client_cache.write().await.remove(address);
+    }
+}
+
+impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
+    fn get_or_init_low_resolution_ts(&self) -> &LowResolutionTs {
+        self.low_resolution_ts.get_or_init(|| {
+            let weak_pd = Arc::downgrade(&self.pd);
+            let lr = LowResolutionTs::with_fetcher(Arc::new(move || {
+                let weak_pd = weak_pd.clone();
+                async move {
+                    let pd = weak_pd.upgrade().ok_or_else(|| Error::InternalError {
+                        message: "PD client dropped".to_owned(),
+                    })?;
+                    pd.get_timestamp_silent().await
+                }
+                .boxed()
+            }));
+            if let Some(handle) = self.liveness_runtime.get().cloned() {
+                lr.set_runtime(handle);
+            }
+            lr
+        })
+    }
+
+    fn get_or_init_safe_ts_cache(&self) -> &SafeTsCache {
+        self.safe_ts_cache.get_or_init(|| {
+            let weak_region_cache = Arc::downgrade(&self.region_cache);
+            let weak_kv_connect = Arc::downgrade(&self.kv_connect);
+            let weak_kv_client_cache = Arc::downgrade(&self.kv_client_cache);
+            let cache = SafeTsCache::with_fetcher(Arc::new(move || {
+                let weak_region_cache = weak_region_cache.clone();
+                let weak_kv_connect = weak_kv_connect.clone();
+                let weak_kv_client_cache = weak_kv_client_cache.clone();
+                async move {
+                    let (Some(region_cache), Some(kv_connect), Some(kv_client_cache)) = (
+                        weak_region_cache.upgrade(),
+                        weak_kv_connect.upgrade(),
+                        weak_kv_client_cache.upgrade(),
+                    ) else {
+                        return Err(Error::InternalError {
+                            message: "PD client dropped".to_owned(),
+                        });
+                    };
+                    let pb_stores = region_cache.read_through_all_stores().await?;
+                    let mut stores = Vec::with_capacity(pb_stores.len());
+                    for store in pb_stores {
+                        let client = kv_client_of_type_with(
+                            kv_connect.as_ref(),
+                            &kv_client_cache,
+                            &store.address,
+                            StoreType::of_store(&store),
+                        )
+                        .await?;
+                        stores.push((store, Store::new(Arc::new(client))));
+                    }
+                    Ok(stores)
+                }
+                .boxed()
+            }));
+            if let Some(handle) = self.liveness_runtime.get().cloned() {
+                cache.set_runtime(handle);
+            }
+            cache
+        })
+    }
+}
+
+async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
+    kv_connect: &KvC,
+    kv_client_cache: &RwLock<HashMap<String, KvC::KvClient>>,
+    address: &str,
+    store_type: StoreType,
+) -> Result<KvC::KvClient> {
+    if let Some(cached) = kv_client_cache.read().await.get(address) {
+        return Ok(cached.clone());
+    }
+    info!(endpoint = address; "connect to tikv endpoint");
+    match kv_connect.connect_store(address, store_type).await {
+        Ok(client) => {
+            kv_client_cache
+                .write()
+                .await
+                .insert(address.to_owned(), client.clone());
+            Ok(client)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -588,6 +726,7 @@ pub mod test {
     #[tokio::test]
     async fn test_kv_client_caching() {
         let client = block_on(pd_rpc_client());
+        assert_eq!(client.cluster_id(), 0);
 
         let kv1 = client.kv_client("foo").await.unwrap();
         let kv2 = client.kv_client("bar").await.unwrap();
