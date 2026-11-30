@@ -60,8 +60,16 @@ pub trait RetryClientTrait {
 pub struct RetryClient<Cl = Cluster> {
     // Tuple is the cluster and the time of the cluster's last reconnect.
     cluster: RwLock<(Cl, Instant)>,
+    cluster_id: u64,
     connection: Connection,
     timeout: Duration,
+}
+
+impl<Cl> RetryClient<Cl> {
+    /// Return the PD cluster ID captured during initial cluster connection.
+    pub fn cluster_id(&self) -> u64 {
+        self.cluster_id
+    }
 }
 
 #[cfg(test)]
@@ -74,9 +82,15 @@ impl<Cl> RetryClient<Cl> {
         let connection = Connection::new(security_mgr);
         RetryClient {
             cluster: RwLock::new((cluster, Instant::now())),
+            cluster_id: 0,
             connection,
             timeout,
         }
+    }
+
+    pub fn with_cluster_id(mut self, cluster_id: u64) -> Self {
+        self.cluster_id = cluster_id;
+        self
     }
 }
 
@@ -157,12 +171,12 @@ impl RetryClient<Cluster> {
         timeout: Duration,
     ) -> Result<RetryClient> {
         let connection = Connection::new(security_mgr);
-        let cluster = RwLock::new((
-            connection.connect_cluster(endpoints, timeout).await?,
-            Instant::now(),
-        ));
+        let connected = connection.connect_cluster(endpoints, timeout).await?;
+        let cluster_id = connected.id();
+        let cluster = RwLock::new((connected, Instant::now()));
         Ok(RetryClient {
             cluster,
+            cluster_id,
             connection,
             timeout,
         })
@@ -594,6 +608,17 @@ mod test {
             .unwrap(),
         );
         let members_after_connect = get_members_calls.load(Ordering::SeqCst);
+        assert_eq!(client.cluster_id(), 42);
+        assert_eq!(
+            RetryClient::new_with_cluster(
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+                (),
+            )
+            .with_cluster_id(777)
+            .cluster_id(),
+            777
+        );
 
         let start = Instant::now();
         let err = client.get_region_by_id(470).await.unwrap_err();

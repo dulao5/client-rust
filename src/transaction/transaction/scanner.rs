@@ -76,6 +76,9 @@ pub struct ScanOptions {
     pub resource_group_name: String,
     /// Optional override for `Context.priority` (falls back to `TransactionOptions::priority` when `None`).
     pub priority: Option<kvrpcpb::CommandPri>,
+    /// Optional override for `Context.isolation_level` (falls back to
+    /// `TransactionOptions::isolation_level` when `None`).
+    pub isolation_level: Option<kvrpcpb::IsolationLevel>,
     /// Optional override for `Context.request_source` (falls back to `TransactionOptions::request_source` when `None`).
     pub request_source: Option<String>,
 }
@@ -93,6 +96,7 @@ impl Default for ScanOptions {
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
             priority: None,
+            isolation_level: None,
             request_source: None,
         }
     }
@@ -174,6 +178,13 @@ impl ScanOptions {
     #[must_use]
     pub fn priority(mut self, priority: Option<kvrpcpb::CommandPri>) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Override `Context.isolation_level` for this scan.
+    #[must_use]
+    pub fn isolation_level(mut self, isolation_level: Option<kvrpcpb::IsolationLevel>) -> Self {
+        self.isolation_level = isolation_level;
         self
     }
 
@@ -270,6 +281,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         let read_timeout = scan_options.read_timeout.filter(|d| !d.is_zero());
         let point_get_read_timeout = txn_options.read_timeout;
         let priority = scan_options.priority.or(txn_options.priority);
+        let isolation_level = scan_options.isolation_level.or(txn_options.isolation_level);
         let request_source = scan_options
             .request_source
             .filter(|s| !s.is_empty())
@@ -293,6 +305,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
 
         let read_context = OwnedReadContext {
             priority,
+            isolation_level,
             request_source,
             not_fill_cache,
             task_id,

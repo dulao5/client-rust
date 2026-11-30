@@ -44,6 +44,11 @@ macro_rules! pd_request {
 
 // These methods make a single attempt to make a request.
 impl Cluster {
+    /// Return the PD cluster ID captured during the initial handshake.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub async fn get_region(
         &mut self,
         key: Vec<u8>,

@@ -23,6 +23,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use prometheus::exponential_buckets;
+use prometheus::Gauge;
+use prometheus::GaugeVec;
 use prometheus::Histogram;
 use prometheus::HistogramOpts;
 use prometheus::HistogramVec;
@@ -100,9 +102,10 @@ pub enum CmdType {
     CheckSecondaryLocks,
     TxnHeartBeat,
     MvccGetByKey,
+    StoreSafeTs,
 }
 
-const CMD_COUNT: usize = CmdType::MvccGetByKey as usize + 1;
+const CMD_COUNT: usize = CmdType::StoreSafeTs as usize + 1;
 
 impl CmdType {
     /// The label value (client-go `CmdType.String`; `RawBatchScan` and `RawCoprocessor` have
@@ -140,6 +143,7 @@ impl CmdType {
             CmdType::CheckSecondaryLocks => "CheckSecondaryLocks",
             CmdType::TxnHeartBeat => "TxnHeartBeat",
             CmdType::MvccGetByKey => "MvccGetByKey",
+            CmdType::StoreSafeTs => "StoreSafeTS",
         }
     }
 }
@@ -693,6 +697,98 @@ static REPLICA_SELECTOR_FAILURE: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Oracle / SafeTS.
+
+static VALIDATE_READ_TS_FROM_PD: LazyLock<IntCounter> = LazyLock::new(|| {
+    let c = IntCounter::with_opts(
+        Opts::new(
+            "validate_read_ts_from_pd_count",
+            "Counter of validating read ts by getting a timestamp from PD",
+        )
+        .namespace("tidb")
+        .subsystem("tikvclient"),
+    )
+    .expect("valid metric");
+    let _ = prometheus::register(Box::new(c.clone()));
+    c
+});
+
+static LOW_RESOLUTION_TSO_UPDATE_INTERVAL: LazyLock<Gauge> = LazyLock::new(|| {
+    let g = Gauge::with_opts(
+        Opts::new(
+            "low_resolution_tso_update_interval_seconds",
+            "The working update interval for the low resolution TSO.",
+        )
+        .namespace("tidb")
+        .subsystem("tikvclient"),
+    )
+    .expect("valid metric");
+    let _ = prometheus::register(Box::new(g.clone()));
+    g
+});
+
+static SAFE_TS_UPDATE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "tidb",
+        "tikvclient",
+        "safets_update_counter",
+        "Counter of tikv safe_ts being updated.",
+        &["result", "store"],
+    )
+});
+
+static MIN_SAFE_TS_GAP: LazyLock<GaugeVec> = LazyLock::new(|| {
+    let g = GaugeVec::new(
+        Opts::new(
+            "min_safets_gap_seconds",
+            "The minimal (non-zero) SafeTS gap for each store.",
+        )
+        .namespace("tidb")
+        .subsystem("tikvclient"),
+        &["store"],
+    )
+    .expect("valid metric");
+    let _ = prometheus::register(Box::new(g.clone()));
+    g
+});
+
+/// Singleflight `validate_read_ts` issued a PD timestamp RPC (client-go `TiKVValidateReadTSFromPDCount`).
+pub(crate) fn validate_read_ts_from_pd() {
+    if ENABLED {
+        VALIDATE_READ_TS_FROM_PD.inc();
+    }
+}
+
+/// Configured low-resolution TSO update interval changed (client-go `TiKVLowResolutionTSOUpdateIntervalSecondsGauge`).
+pub(crate) fn low_resolution_tso_update_interval(interval: Duration) {
+    if ENABLED {
+        LOW_RESOLUTION_TSO_UPDATE_INTERVAL.set(interval.as_secs_f64());
+    }
+}
+
+/// Store `safe_ts` update outcome for `store_id` (`"success"`, `"skip"`, or `"fail"`).
+pub(crate) fn safe_ts_update(result: &str, store_id: u64) {
+    if ENABLED {
+        let store = store_id.to_string();
+        SAFE_TS_UPDATE.with_label_values(&[result, &store]).inc();
+    }
+}
+
+/// Gap between wall clock now and `store_id`'s latest `safe_ts` (client-go `TiKVMinSafeTSGapSeconds`).
+pub(crate) fn min_safe_ts_gap_seconds(store_id: u64, safe_ts: u64) {
+    if !ENABLED {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    let safe_ms = (safe_ts >> 18) as f64;
+    let gap_secs = (now_ms - safe_ms) / 1000.0;
+    let store = store_id.to_string();
+    MIN_SAFE_TS_GAP.with_label_values(&[&store]).set(gap_secs);
+}
+
+// ---------------------------------------------------------------------------------------------
 // PD client.
 
 /// pd/client `cmdDuration` / `cmdFailedDuration` types.
@@ -837,6 +933,10 @@ pub fn register() {
     for t in ["exhausted", "invalid", "stale_store"] {
         REPLICA_SELECTOR_FAILURE.with_label_values(&[t]);
     }
+    LazyLock::force(&VALIDATE_READ_TS_FROM_PD);
+    LazyLock::force(&LOW_RESOLUTION_TSO_UPDATE_INTERVAL);
+    LazyLock::force(&SAFE_TS_UPDATE);
+    LazyLock::force(&MIN_SAFE_TS_GAP);
     LazyLock::force(&PD_CMD_CHILDREN);
     // pd/client creates the failure children of these commands at start-up too.
     for cmd in [
@@ -890,6 +990,11 @@ mod tests {
         rpc(CmdType::Get, 1, Duration::from_micros(300), 100_000);
         rpc(CmdType::Cop, 5000, Duration::from_millis(2), 0);
         rpc(CmdType::MvccGetByKey, 2, Duration::from_micros(250), 0);
+        rpc(CmdType::StoreSafeTs, 3, Duration::from_micros(150), 0);
+        validate_read_ts_from_pd();
+        low_resolution_tso_update_interval(Duration::from_secs(2));
+        safe_ts_update("success", 3);
+        min_safe_ts_gap_seconds(3, 1 << 18);
         pd_cmd(PdCmd::Tso, Duration::from_micros(200), true);
         pd_cmd(PdCmd::GetPrevRegion, Duration::from_micros(150), true);
         tso_wait(Duration::ZERO, Duration::from_micros(100));
@@ -903,6 +1008,10 @@ mod tests {
             "tidb_tikvclient_load_region_cache_seconds",
             "tidb_tikvclient_lock_resolver_actions_total",
             "tidb_tikvclient_replica_selector_failure_counter",
+            "tidb_tikvclient_validate_read_ts_from_pd_count",
+            "tidb_tikvclient_low_resolution_tso_update_interval_seconds",
+            "tidb_tikvclient_safets_update_counter",
+            "tidb_tikvclient_min_safets_gap_seconds",
             "pd_client_cmd_handle_cmds_duration_seconds",
             "pd_client_request_handle_requests_duration_seconds",
         ] {
@@ -930,6 +1039,7 @@ mod tests {
         assert!(labels.contains(&want("Get", "1")), "{labels:?}");
         assert!(labels.contains(&want("Cop", "5000")), "{labels:?}");
         assert!(labels.contains(&want("MvccGetByKey", "2")), "{labels:?}");
+        assert!(labels.contains(&want("StoreSafeTS", "3")), "{labels:?}");
 
         let pd_cmd_family = find("pd_client_cmd_handle_cmds_duration_seconds").unwrap();
         let has_get_prev = pd_cmd_family.get_metric().iter().any(|m| {

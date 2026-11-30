@@ -112,7 +112,19 @@ has_str_error!(kvrpcpb::RawCoprocessorResponse);
 has_str_error!(kvrpcpb::ImportResponse);
 has_str_error!(kvrpcpb::DeleteRangeResponse);
 has_str_error!(kvrpcpb::UnsafeDestroyRangeResponse);
-has_str_error!(kvrpcpb::MvccGetByKeyResponse);
+
+// `MvccGetByKey` returns the raw response directly so callers inspect both `error` and `info`.
+impl HasKeyErrors for kvrpcpb::MvccGetByKeyResponse {
+    fn key_errors(&mut self) -> Option<Vec<Error>> {
+        None
+    }
+}
+
+impl HasKeyErrors for kvrpcpb::StoreSafeTsResponse {
+    fn key_errors(&mut self) -> Option<Vec<Error>> {
+        None
+    }
+}
 
 impl HasKeyErrors for kvrpcpb::ScanResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {

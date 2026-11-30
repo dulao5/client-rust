@@ -1175,6 +1175,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct OwnedReadContext {
     pub priority: Option<kvrpcpb::CommandPri>,
+    pub isolation_level: Option<kvrpcpb::IsolationLevel>,
     pub request_source: Option<String>,
     pub not_fill_cache: bool,
     pub task_id: u64,
@@ -1186,6 +1187,7 @@ impl OwnedReadContext {
     pub(super) fn from_options(options: &TransactionOptions) -> Self {
         Self {
             priority: options.priority,
+            isolation_level: options.isolation_level,
             request_source: options.request_source.clone(),
             not_fill_cache: options.not_fill_cache,
             task_id: options.task_id,
@@ -1206,6 +1208,7 @@ pub(super) fn apply_read_context(
     let has_rg_tag = !read_ctx.resource_group_tag.is_empty();
     let has_rg_name = !read_ctx.resource_group_name.is_empty();
     if read_ctx.priority.is_none()
+        && read_ctx.isolation_level.is_none()
         && !has_source
         && !read_ctx.not_fill_cache
         && read_ctx.task_id == 0
@@ -1217,6 +1220,9 @@ pub(super) fn apply_read_context(
     let ctx = context.get_or_insert_with(Default::default);
     if let Some(pri) = read_ctx.priority {
         ctx.priority = pri as i32;
+    }
+    if let Some(level) = read_ctx.isolation_level {
+        ctx.isolation_level = level as i32;
     }
     if let Some(src) = read_ctx.request_source.as_deref() {
         if !src.is_empty() {
@@ -1423,6 +1429,8 @@ pub struct TransactionOptions {
     read_timeout: Option<Duration>,
     /// Optional TiKV `Context.priority` for transactional reads (`get`/`batch_get`/`scan`/`scanner`).
     pub(super) priority: Option<kvrpcpb::CommandPri>,
+    /// Optional TiKV `Context.isolation_level` for transactional reads (`get`/`batch_get`/`scan`/`scanner`).
+    pub(super) isolation_level: Option<kvrpcpb::IsolationLevel>,
     /// Optional TiKV `Context.request_source` for transactional reads (`get`/`batch_get`/`scan`/`scanner`).
     pub(super) request_source: Option<String>,
     /// Whether TiKV should skip filling the block cache for reads (`Context.not_fill_cache`).
@@ -1462,6 +1470,7 @@ impl TransactionOptions {
             retry_options: RetryOptions::default_optimistic(),
             read_timeout: None,
             priority: None,
+            isolation_level: None,
             request_source: None,
             not_fill_cache: false,
             task_id: 0,
@@ -1482,6 +1491,7 @@ impl TransactionOptions {
             retry_options: RetryOptions::default_pessimistic(),
             read_timeout: None,
             priority: None,
+            isolation_level: None,
             request_source: None,
             not_fill_cache: false,
             task_id: 0,
@@ -1550,6 +1560,17 @@ impl TransactionOptions {
     #[must_use]
     pub fn priority(mut self, priority: Option<kvrpcpb::CommandPri>) -> TransactionOptions {
         self.priority = priority;
+        self
+    }
+
+    /// Set TiKV `Context.isolation_level` for this transaction's reads (`get`, `batch_get`, `scan`,
+    /// `scanner`). `None` leaves the default (`IsolationLevel::Si`).
+    #[must_use]
+    pub fn isolation_level(
+        mut self,
+        isolation_level: Option<kvrpcpb::IsolationLevel>,
+    ) -> TransactionOptions {
+        self.isolation_level = isolation_level;
         self
     }
 
@@ -3571,6 +3592,7 @@ mod tests {
         struct SeenContext {
             kind: &'static str,
             priority: i32,
+            isolation_level: i32,
             request_source: String,
             not_fill_cache: bool,
             task_id: u64,
@@ -3595,6 +3617,7 @@ mod tests {
                     SeenContext {
                         kind,
                         priority: ctx.priority,
+                        isolation_level: ctx.isolation_level,
                         request_source: ctx.request_source.clone(),
                         not_fill_cache: ctx.not_fill_cache,
                         task_id: ctx.task_id,
@@ -3649,6 +3672,7 @@ mod tests {
             .read_only()
             .drop_check(super::CheckLevel::None)
             .priority(Some(kvrpcpb::CommandPri::High))
+            .isolation_level(Some(kvrpcpb::IsolationLevel::RcCheckTs))
             .request_source(Some("external_oltp".to_owned()))
             .not_fill_cache(true)
             .task_id(9001)
@@ -3705,6 +3729,7 @@ mod tests {
             |kind, key_only, reverse, sample_step, max_execution_duration_ms| SeenContext {
                 kind,
                 priority: kvrpcpb::CommandPri::High as i32,
+                isolation_level: kvrpcpb::IsolationLevel::RcCheckTs as i32,
                 request_source: "external_oltp".to_owned(),
                 not_fill_cache: true,
                 task_id: 9001,
@@ -3726,5 +3751,92 @@ mod tests {
                 expected_base("get", false, false, 0, 750),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn isolation_level_variants_forwarded_on_get_batch_get_and_scan() {
+        let seen: Arc<std::sync::Mutex<Vec<(&'static str, i32)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(g) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    seen_hook
+                        .lock()
+                        .unwrap()
+                        .push(("get", g.context.as_ref().map_or(0, |c| c.isolation_level)));
+                    return Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>);
+                }
+                if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    seen_hook.lock().unwrap().push((
+                        "batch_get",
+                        bg.context.as_ref().map_or(0, |c| c.isolation_level),
+                    ));
+                    return Ok(Box::<kvrpcpb::BatchGetResponse>::default() as Box<dyn Any>);
+                }
+                if let Some(sc) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    seen_hook
+                        .lock()
+                        .unwrap()
+                        .push(("scan", sc.context.as_ref().map_or(0, |c| c.isolation_level)));
+                    return Ok(Box::<kvrpcpb::ScanResponse>::default() as Box<dyn Any>);
+                }
+                unreachable!("unexpected request type")
+            },
+        )));
+
+        for level in [
+            kvrpcpb::IsolationLevel::Si,
+            kvrpcpb::IsolationLevel::Rc,
+            kvrpcpb::IsolationLevel::RcCheckTs,
+        ] {
+            let opts = TransactionOptions::new_optimistic()
+                .read_only()
+                .drop_check(super::CheckLevel::None)
+                .isolation_level(Some(level));
+            let mut txn = Transaction::new(
+                Timestamp::from_version(50),
+                Arc::clone(&client),
+                opts,
+                Keyspace::Disable,
+            );
+            let _ = txn.get(b"k1".to_vec()).await.unwrap();
+            let _: Vec<_> = txn.batch_get(vec![b"k2".to_vec()]).await.unwrap().collect();
+            let _: Vec<_> = txn
+                .scan(b"a".to_vec()..b"b".to_vec(), 10)
+                .await
+                .unwrap()
+                .collect();
+            let mut borrowed = txn.scanner(b"a".to_vec()..b"b".to_vec()).await.unwrap();
+            assert!(borrowed.next().await.unwrap().is_none());
+            drop(borrowed);
+            let mut owned = txn.owned_scanner(
+                (b"a".to_vec()..b"b".to_vec()).into(),
+                super::ScanOptions::default(),
+            );
+            assert!(owned.next().await.unwrap().is_none());
+
+            // ScanOptions::isolation_level can override TransactionOptions cleanly.
+            let mut overridden = txn.owned_scanner(
+                (b"a".to_vec()..b"b".to_vec()).into(),
+                super::ScanOptions::default()
+                    .isolation_level(Some(kvrpcpb::IsolationLevel::RcCheckTs)),
+            );
+            assert!(overridden.next().await.unwrap().is_none());
+
+            let expected = level as i32;
+            let got = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(
+                got,
+                vec![
+                    ("get", expected),
+                    ("batch_get", expected),
+                    ("scan", expected),
+                    ("scan", expected),
+                    ("scan", expected),
+                    ("scan", kvrpcpb::IsolationLevel::RcCheckTs as i32),
+                ]
+            );
+        }
     }
 }

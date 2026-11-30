@@ -160,6 +160,17 @@ pub enum Error {
 Use the async TransactionClient instead, or create and use SyncTransactionClient outside of any Tokio runtime.{0}"
     )]
     NestedRuntimeError(String),
+    /// Read timestamp is ahead of the latest TSO allocated by PD (client-go `oracle.ErrFutureTSRead`).
+    #[error(
+        "cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current_ts}"
+    )]
+    FutureTsRead { read_ts: u64, current_ts: u64 },
+    /// `u64::MAX` cannot be used as a stale read timestamp (client-go `oracle.ErrLatestStaleRead`).
+    #[error("cannot set read ts to max uint64 for stale read")]
+    LatestStaleRead,
+    /// Read timestamp is outside the valid signed 64-bit TSO range (`MaxInt64 <= readTS < MaxUint64`).
+    #[error("MaxInt64 <= readTS < MaxUint64, readTS={read_ts}")]
+    ReadTsOutOfRange { read_ts: u64 },
 }
 
 impl Error {
