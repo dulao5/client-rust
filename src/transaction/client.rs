@@ -20,7 +20,9 @@ use crate::transaction::lock::ResolveLocksOptions;
 use crate::transaction::lowering::new_scan_lock_request;
 use crate::transaction::lowering::new_unsafe_destroy_range_request;
 use crate::transaction::resolve_locks;
+use crate::transaction::KVScanner;
 use crate::transaction::ResolveLocksContext;
+use crate::transaction::ScanOptions;
 use crate::transaction::Snapshot;
 use crate::transaction::Transaction;
 use crate::transaction::TransactionOptions;
@@ -241,6 +243,22 @@ impl Client {
     pub fn snapshot(&self, timestamp: Timestamp, options: TransactionOptions) -> Snapshot {
         debug!("creating new snapshot");
         Snapshot::new(self.new_transaction(timestamp, options.read_only()))
+    }
+
+    /// Create an owned streaming forward/reverse [`KVScanner`](KVScanner) at `timestamp` with the
+    /// given transaction and scan options.
+    ///
+    /// Construction performs no network RPCs; pagination begins when stepping the scanner.
+    pub fn scanner(
+        &self,
+        timestamp: Timestamp,
+        options: TransactionOptions,
+        range: impl Into<BoundRange>,
+        scan_options: ScanOptions,
+    ) -> KVScanner {
+        debug!("creating owned scanner on client");
+        self.snapshot(timestamp, options)
+            .into_scanner(range, scan_options)
     }
 
     /// Retrieve the current [`Timestamp`].

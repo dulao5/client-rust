@@ -704,6 +704,7 @@ pub enum PdCmd {
     /// Time between requesting a timestamp and starting to wait for it.
     TsoAsyncWait,
     GetRegion,
+    GetPrevRegion,
     GetRegionById,
     GetStore,
     GetAllStores,
@@ -717,6 +718,7 @@ const PD_CMD_LABELS: [&str; PD_CMD_COUNT] = [
     "tso",
     "tso_async_wait",
     "get_region",
+    "get_prev_region",
     "get_region_byid",
     "get_store",
     "get_all_stores",
@@ -838,6 +840,7 @@ pub fn register() {
     for cmd in [
         PdCmd::Tso,
         PdCmd::GetRegion,
+        PdCmd::GetPrevRegion,
         PdCmd::GetRegionById,
         PdCmd::GetStore,
         PdCmd::GetAllStores,
@@ -885,6 +888,7 @@ mod tests {
         rpc(CmdType::Get, 1, Duration::from_micros(300), 100_000);
         rpc(CmdType::Cop, 5000, Duration::from_millis(2), 0);
         pd_cmd(PdCmd::Tso, Duration::from_micros(200), true);
+        pd_cmd(PdCmd::GetPrevRegion, Duration::from_micros(150), true);
         tso_wait(Duration::ZERO, Duration::from_micros(100));
         let families = prometheus::gather();
         let find = |name: &str| families.iter().find(|f| f.get_name() == name);
@@ -922,5 +926,14 @@ mod tests {
         };
         assert!(labels.contains(&want("Get", "1")), "{labels:?}");
         assert!(labels.contains(&want("Cop", "5000")), "{labels:?}");
+
+        let pd_cmd_family = find("pd_client_cmd_handle_cmds_duration_seconds").unwrap();
+        let has_get_prev = pd_cmd_family.get_metric().iter().any(|m| {
+            m.get_label()
+                .iter()
+                .any(|l| l.get_name() == "type" && l.get_value() == "get_prev_region")
+                && m.get_histogram().get_sample_count() >= 1
+        });
+        assert!(has_get_prev, "get_prev_region histogram sample missing");
     }
 }

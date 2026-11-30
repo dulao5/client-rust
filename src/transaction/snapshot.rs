@@ -4,9 +4,11 @@ use derive_new::new;
 use log::{debug, trace};
 
 use crate::BoundRange;
+use crate::KVScanner;
 use crate::Key;
 use crate::KvPair;
 use crate::Result;
+use crate::ScanOptions;
 use crate::Scanner;
 use crate::Transaction;
 use crate::Value;
@@ -62,6 +64,30 @@ impl Snapshot {
     pub async fn scanner(&mut self, range: impl Into<BoundRange>) -> Result<Scanner<'_>> {
         debug!("creating scanner on snapshot");
         self.transaction.scanner(range).await
+    }
+
+    /// Create an owned streaming forward/reverse scanner over `range` with `options`.
+    ///
+    /// Consumes this [`Snapshot`] and shares its lock hints without holding any borrow lifetime.
+    /// Construction performs no network RPCs; the first page is fetched when stepping the scanner.
+    pub fn into_scanner(self, range: impl Into<BoundRange>, options: ScanOptions) -> KVScanner {
+        debug!("creating owned scanner from snapshot");
+        self.transaction.owned_scanner(range.into(), options)
+    }
+
+    /// Create an owned streaming forward/reverse scanner over `range` without consuming or
+    /// borrowing this [`Snapshot`].
+    ///
+    /// The returned [`KVScanner`] shares this snapshot's timestamp, options, and lock hints via
+    /// `Arc` so callers keeping [`Snapshot`] behind an async mutex can release the lock before
+    /// driving network RPCs.
+    pub fn scanner_with_options(
+        &self,
+        range: impl Into<BoundRange>,
+        options: ScanOptions,
+    ) -> KVScanner {
+        debug!("creating owned scanner sharing snapshot state");
+        self.transaction.owned_scanner(range.into(), options)
     }
 
     /// Scan a range, return at most `limit` keys that lying in the range.

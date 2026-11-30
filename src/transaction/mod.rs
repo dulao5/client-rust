@@ -28,7 +28,10 @@ pub use sync_transaction::SyncTransaction;
 pub use transaction::CheckLevel;
 #[doc(hidden)]
 pub use transaction::HeartbeatOption;
+pub use transaction::KVScanner;
 pub use transaction::Mutation;
+pub use transaction::PageStatus;
+pub use transaction::ScanOptions;
 pub use transaction::Scanner;
 pub use transaction::Transaction;
 pub use transaction::TransactionOptions;

@@ -42,6 +42,20 @@ impl RegionWithLeader {
         key >= start_key.as_slice() && (key < end_key.as_slice() || end_key.is_empty())
     }
 
+    /// Returns true if `key` falls in `(start_key, end_key]` when treated as a range end key.
+    ///
+    /// An empty `key` represents the unbounded right end of the keyspace and matches only a region
+    /// whose own `end_key` is empty.
+    pub fn contains_by_end(&self, key: &Key) -> bool {
+        let key: &[u8] = key.into();
+        if key.is_empty() {
+            return self.region.end_key.is_empty();
+        }
+        let start_key = &self.region.start_key;
+        let end_key = &self.region.end_key;
+        start_key.as_slice() < key && (key <= end_key.as_slice() || end_key.is_empty())
+    }
+
     pub fn start_key(&self) -> Key {
         self.region.start_key.to_vec().into()
     }
