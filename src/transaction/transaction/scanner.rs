@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use log::debug;
 
+use super::apply_read_context;
 use super::Transaction;
 use super::TransactionStatus;
 use crate::backoff::Backoff;
 use crate::metrics::BackoffType;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
+use crate::proto::kvrpcpb;
 use crate::proto::pdpb::Timestamp;
 use crate::region::RegionWithLeader;
 use crate::request::plan::check_store_liveness;
@@ -136,6 +138,8 @@ struct RemoteScanner<PdC: PdClient> {
     keyspace: Keyspace,
     timestamp: Timestamp,
     retry_options: RetryOptions,
+    priority: Option<kvrpcpb::CommandPri>,
+    request_source: Option<String>,
     end: Option<Key>,
     next_start: Key,
     cache: std::vec::IntoIter<KvPair>,
@@ -269,6 +273,8 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
             keyspace: txn.keyspace,
             timestamp: txn.timestamp.clone(),
             retry_options: txn.options.retry_options.clone(),
+            priority: txn.options.priority,
+            request_source: txn.options.request_source.clone(),
             end,
             next_start: start,
             cache: Vec::new().into_iter(),
@@ -393,12 +399,17 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
                 }
             };
 
-            let request = new_scan_request(
+            let mut request = new_scan_request(
                 span,
                 self.timestamp.clone(),
                 SCANNER_BATCH_SIZE,
                 false,
                 false,
+            );
+            apply_read_context(
+                self.priority,
+                self.request_source.as_deref(),
+                &mut request.context,
             );
             let plan = match PlanBuilder::new(self.pd_client.clone(), keyspace, request)
                 .single_region_with_store(region_store.clone())

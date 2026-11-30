@@ -177,12 +177,23 @@ impl<PdC: PdClient> Transaction<PdC> {
         let keyspace = self.keyspace;
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
+        let priority = self.options.priority;
+        let request_source = self.options.request_source.clone();
 
         if timestamp.version() == u64::MAX {
             return self
                 .buffer
                 .get_or_else(key, |key| {
-                    get_at_max_ts(rpc, keyspace, key, retry_options, hints, read_timeout)
+                    get_at_max_ts(
+                        rpc,
+                        keyspace,
+                        key,
+                        retry_options,
+                        hints,
+                        read_timeout,
+                        priority,
+                        request_source,
+                    )
                 })
                 .await;
         }
@@ -190,7 +201,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         // snapshot's `ClientHelper`.
         self.buffer
             .get_or_else(key, |key| async move {
-                let request = new_get_request(key, timestamp.clone());
+                let mut request = new_get_request(key, timestamp.clone());
+                apply_read_context(priority, request_source.as_deref(), &mut request.context);
                 let plan = PlanBuilder::new(rpc, keyspace, request)
                     .read_lock_hints(hints.clone())
                     // `tikv_client_read_timeout` (snapshot.go:845).
@@ -340,12 +352,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         let retry_options = self.options.retry_options.for_read();
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
+        let priority = self.options.priority;
+        let request_source = self.options.request_source.clone();
 
         // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
         // through the snapshot's `ClientHelper`.
         self.buffer
             .batch_get_or_else(keys, move |keys| async move {
-                let request = new_batch_get_request(keys, timestamp.clone());
+                let mut request = new_batch_get_request(keys, timestamp.clone());
+                apply_read_context(priority, request_source.as_deref(), &mut request.context);
                 let plan = PlanBuilder::new(rpc, keyspace, request)
                     .read_lock_hints(hints.clone())
                     // `tikv_client_read_timeout`, per region (snapshot.go:631).
@@ -885,6 +900,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         let rpc = self.rpc.clone();
         let retry_options = self.options.retry_options.for_read();
         let keyspace = self.keyspace;
+        let priority = self.options.priority;
+        let request_source = self.options.request_source.clone();
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 
         self.buffer
@@ -894,13 +911,14 @@ impl<PdC: PdClient> Transaction<PdC> {
                 !key_only,
                 reverse,
                 move |new_range, new_limit| async move {
-                    let request = new_scan_request(
+                    let mut request = new_scan_request(
                         new_range,
                         timestamp.clone(),
                         new_limit,
                         key_only,
                         reverse,
                     );
+                    apply_read_context(priority, request_source.as_deref(), &mut request.context);
                     let plan = PlanBuilder::new(rpc, keyspace, request)
                         .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
                         .lock_region_backoff(retry_options.region_backoff.clone())
@@ -1176,6 +1194,27 @@ impl<PdC: PdClient> Transaction<PdC> {
 ///
 /// `hints` are the snapshot's lock hints (`KVSnapshot.resolvedLocks` / `committedLocks`): they
 /// are sent with every request and kept for the snapshot's later reads.
+pub(super) fn apply_read_context(
+    priority: Option<kvrpcpb::CommandPri>,
+    request_source: Option<&str>,
+    context: &mut Option<kvrpcpb::Context>,
+) {
+    let has_source = request_source.is_some_and(|s| !s.is_empty());
+    if priority.is_none() && !has_source {
+        return;
+    }
+    let ctx = context.get_or_insert_with(Default::default);
+    if let Some(pri) = priority {
+        ctx.priority = pri as i32;
+    }
+    if let Some(src) = request_source {
+        if !src.is_empty() {
+            ctx.request_source = src.to_owned();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn get_at_max_ts<PdC: PdClient>(
     rpc: Arc<PdC>,
     keyspace: Keyspace,
@@ -1183,6 +1222,8 @@ async fn get_at_max_ts<PdC: PdClient>(
     retry_options: RetryOptions,
     hints: ReadLockHints,
     read_timeout: Option<Duration>,
+    priority: Option<kvrpcpb::CommandPri>,
+    request_source: Option<String>,
 ) -> Result<Option<Value>> {
     let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
     let mut first_lock: Option<u64> = None;
@@ -1192,7 +1233,12 @@ async fn get_at_max_ts<PdC: PdClient>(
     loop {
         let mut request = new_get_request(key.clone(), Timestamp::from_version(u64::MAX));
         let ctx = request.context.get_or_insert_with(Default::default);
-        ctx.priority = kvrpcpb::CommandPri::High as i32;
+        ctx.priority = priority.unwrap_or(kvrpcpb::CommandPri::High) as i32;
+        if let Some(src) = request_source.as_deref() {
+            if !src.is_empty() {
+                ctx.request_source = src.to_owned();
+            }
+        }
         // A lock fails the plan at once (no lock backoff): it is handled below.
         let plan = PlanBuilder::new(rpc.clone(), keyspace, request)
             .read_lock_hints(hints.clone())
@@ -1312,6 +1358,10 @@ pub struct TransactionOptions {
     /// The deadline of the first attempt of a point get / BatchGet to each region (TiDB's
     /// `tikv_client_read_timeout`); `None`: client-go's default timeouts.
     read_timeout: Option<Duration>,
+    /// Optional TiKV `Context.priority` for transactional reads (`get`/`batch_get`/`scan`/`scanner`).
+    pub(super) priority: Option<kvrpcpb::CommandPri>,
+    /// Optional TiKV `Context.request_source` for transactional reads (`get`/`batch_get`/`scan`/`scanner`).
+    pub(super) request_source: Option<String>,
     /// What to do if the transaction is dropped without an attempt to commit or rollback
     check_level: CheckLevel,
     #[doc(hidden)]
@@ -1340,6 +1390,8 @@ impl TransactionOptions {
             read_only: false,
             retry_options: RetryOptions::default_optimistic(),
             read_timeout: None,
+            priority: None,
+            request_source: None,
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1354,6 +1406,8 @@ impl TransactionOptions {
             read_only: false,
             retry_options: RetryOptions::default_pessimistic(),
             read_timeout: None,
+            priority: None,
+            request_source: None,
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1409,6 +1463,22 @@ impl TransactionOptions {
     #[must_use]
     pub fn read_timeout(mut self, timeout: Option<Duration>) -> TransactionOptions {
         self.read_timeout = timeout.filter(|t| !t.is_zero());
+        self
+    }
+
+    /// Set TiKV `Context.priority` for this transaction's reads (`get`, `batch_get`, `scan`,
+    /// `scanner`). `None` leaves the default priority (`Normal`, or `High` for `u64::MAX` gets).
+    #[must_use]
+    pub fn priority(mut self, priority: Option<kvrpcpb::CommandPri>) -> TransactionOptions {
+        self.priority = priority;
+        self
+    }
+
+    /// Set TiKV `Context.request_source` for this transaction's reads (`get`, `batch_get`, `scan`,
+    /// `scanner`), e.g. `"internal_meta"`. `None` or empty leaves it unset.
+    #[must_use]
+    pub fn request_source(mut self, source: Option<String>) -> TransactionOptions {
+        self.request_source = source.filter(|s| !s.is_empty());
         self
     }
 
@@ -3233,6 +3303,154 @@ mod tests {
                     && r.kv("error").is_some()
             }),
             "expected '2PC async doActionOnBatches' debug log on secondary failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_priority_and_request_source_propagate_to_kv_context() {
+        type CapturedRead = (&'static str, i32, String);
+        let seen: Arc<std::sync::Mutex<Vec<CapturedRead>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(g) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let ctx = g.context.as_ref().expect("get context");
+                    seen_hook.lock().unwrap().push((
+                        "get",
+                        ctx.priority,
+                        ctx.request_source.clone(),
+                    ));
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"v".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    let ctx = bg.context.as_ref().expect("batch_get context");
+                    seen_hook.lock().unwrap().push((
+                        "batch_get",
+                        ctx.priority,
+                        ctx.request_source.clone(),
+                    ));
+                    return Ok(Box::<kvrpcpb::BatchGetResponse>::default() as Box<dyn Any>);
+                }
+                if let Some(sc) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    let ctx = sc.context.as_ref().expect("scan context");
+                    seen_hook.lock().unwrap().push((
+                        "scan",
+                        ctx.priority,
+                        ctx.request_source.clone(),
+                    ));
+                    return Ok(Box::<kvrpcpb::ScanResponse>::default() as Box<dyn Any>);
+                }
+                unreachable!("unexpected request type")
+            },
+        )));
+
+        // 1. Control-plane read options propagate High priority and internal request source to
+        //    get, get(u64::MAX), batch_get, scan, and paginated scanner.
+        let opts = TransactionOptions::new_optimistic()
+            .read_only()
+            .drop_check(super::CheckLevel::None)
+            .priority(Some(kvrpcpb::CommandPri::High))
+            .request_source(Some("internal_meta".to_owned()));
+
+        let mut txn = Transaction::new(
+            Timestamp::from_version(42),
+            Arc::clone(&client),
+            opts.clone(),
+            Keyspace::Disable,
+        );
+        let _ = txn.get(b"k1".to_vec()).await.unwrap();
+        let _: Vec<_> = txn
+            .batch_get(vec![b"k2".to_vec(), b"k3".to_vec()])
+            .await
+            .unwrap()
+            .collect();
+        let _: Vec<_> = txn
+            .scan(b"a".to_vec()..b"z".to_vec(), 10)
+            .await
+            .unwrap()
+            .collect();
+        {
+            let mut scanner = txn.scanner(b"a".to_vec()..b"z".to_vec()).await.unwrap();
+            assert!(scanner.next().await.unwrap().is_none());
+        }
+
+        let mut max_ts_txn = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            Arc::clone(&client),
+            opts,
+            Keyspace::Disable,
+        );
+        let _ = max_ts_txn.get(b"k_max".to_vec()).await.unwrap();
+
+        let captured = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(
+            captured,
+            vec![
+                (
+                    "get",
+                    kvrpcpb::CommandPri::High as i32,
+                    "internal_meta".to_owned()
+                ),
+                (
+                    "batch_get",
+                    kvrpcpb::CommandPri::High as i32,
+                    "internal_meta".to_owned()
+                ),
+                (
+                    "scan",
+                    kvrpcpb::CommandPri::High as i32,
+                    "internal_meta".to_owned()
+                ),
+                (
+                    "scan",
+                    kvrpcpb::CommandPri::High as i32,
+                    "internal_meta".to_owned()
+                ),
+                (
+                    "get",
+                    kvrpcpb::CommandPri::High as i32,
+                    "internal_meta".to_owned()
+                ),
+            ]
+        );
+
+        // 2. Default options keep Normal priority and empty request_source on regular reads,
+        //    and High priority + empty request_source on u64::MAX gets.
+        let default_opts = TransactionOptions::new_optimistic()
+            .read_only()
+            .drop_check(super::CheckLevel::None);
+        let mut plain = Transaction::new(
+            Timestamp::from_version(42),
+            Arc::clone(&client),
+            default_opts.clone(),
+            Keyspace::Disable,
+        );
+        let _ = plain.get(b"p1".to_vec()).await.unwrap();
+        let _: Vec<_> = plain
+            .scan(b"a".to_vec()..b"z".to_vec(), 10)
+            .await
+            .unwrap()
+            .collect();
+        let mut plain_max = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            client,
+            default_opts,
+            Keyspace::Disable,
+        );
+        let _ = plain_max.get(b"p_max".to_vec()).await.unwrap();
+
+        let captured = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(
+            captured,
+            vec![
+                ("get", kvrpcpb::CommandPri::Normal as i32, String::new()),
+                ("scan", kvrpcpb::CommandPri::Normal as i32, String::new()),
+                ("get", kvrpcpb::CommandPri::High as i32, String::new()),
+            ]
         );
     }
 }
