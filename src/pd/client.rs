@@ -15,7 +15,7 @@ use crate::backoff::Backoff;
 use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::compat::stream_fn;
 use crate::internal_err;
-use crate::kv::codec;
+use crate::kv::codec::{self, BytesEncoder};
 use crate::pd::is_unimplemented_error;
 use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
@@ -458,7 +458,6 @@ pub trait PdClient: Send + Sync + 'static {
                     let start_key: Key = range.start_key.clone().into();
                     let end_key: Key = range.end_key.clone().into();
                     let region = this.region_for_key(&start_key).await?;
-                    let region_start = region.start_key();
                     let region_end = region.end_key();
                     let mut grouped = vec![];
                     if !region_end.is_empty() && (end_key > region_end || end_key.is_empty()) {
@@ -471,7 +470,7 @@ pub trait PdClient: Send + Sync + 'static {
                     while let Some(range) = ranges.pop() {
                         let start_key: Key = range.start_key.clone().into();
                         let end_key: Key = range.end_key.clone().into();
-                        if start_key < region_start || start_key > region_end {
+                        if &*start_key < region.start_key_bytes() || start_key > region_end {
                             ranges.push(range);
                             break;
                         }
@@ -524,14 +523,137 @@ pub trait PdClient: Send + Sync + 'static {
     }
 }
 
+/// Codec-translating wrapper around a PD retry client, matching `client-go` `CodecPDClient`:
+/// encodes outgoing query keys/ranges and decodes incoming region boundaries before
+/// [`RegionCache`] stores and shares [`Arc<metapb::Region>`](metapb::Region).
+// go: client-go locate.CodecPDClient L2
+struct CodecRetryClient<C> {
+    inner: Arc<C>,
+    enable_codec: bool,
+}
+
+impl<C> CodecRetryClient<C> {
+    fn new(inner: Arc<C>, enable_codec: bool) -> Self {
+        Self {
+            inner,
+            enable_codec,
+        }
+    }
+}
+
+#[async_trait]
+impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
+    // go: client-go locate.CodecPDClient.GetRegion L2
+    async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+        let query_key = if self.enable_codec {
+            encode_region_key(&key, true)
+        } else {
+            key
+        };
+        let region = self.inner.clone().get_region(query_key).await?;
+        decode_region_with_codec(region, self.enable_codec)
+    }
+
+    // go: client-go locate.CodecPDClient.GetPrevRegion L2
+    async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+        let query_key = if self.enable_codec {
+            encode_region_key(&key, true)
+        } else {
+            key
+        };
+        let region = self.inner.clone().get_prev_region(query_key).await?;
+        decode_region_with_codec(region, self.enable_codec)
+    }
+
+    // go: client-go locate.CodecPDClient.GetRegionByID L2
+    async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
+        let region = self.inner.clone().get_region_by_id(region_id).await?;
+        decode_region_with_codec(region, self.enable_codec)
+    }
+
+    // go: client-go locate.CodecPDClient.ScanRegions L2
+    async fn scan_regions(
+        self: Arc<Self>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: i32,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let (enc_start, enc_end) = encode_region_range(&start_key, &end_key, self.enable_codec);
+        let regions = self
+            .inner
+            .clone()
+            .scan_regions(enc_start, enc_end, limit)
+            .await?;
+        regions
+            .into_iter()
+            .map(|r| decode_region_with_codec(r, self.enable_codec))
+            .collect()
+    }
+
+    // go: client-go locate.CodecPDClient.BatchScanRegions L2
+    async fn batch_scan_regions(
+        self: Arc<Self>,
+        ranges: Vec<pdpb::KeyRange>,
+        limit: i32,
+        contain_all_key_range: bool,
+        need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let enc_ranges = if self.enable_codec {
+            ranges
+                .iter()
+                .map(|r| {
+                    let (start_key, end_key) = encode_region_range(&r.start_key, &r.end_key, true);
+                    pdpb::KeyRange { start_key, end_key }
+                })
+                .collect()
+        } else {
+            ranges
+        };
+        let regions = self
+            .inner
+            .clone()
+            .batch_scan_regions(enc_ranges, limit, contain_all_key_range, need_buckets)
+            .await?;
+        regions
+            .into_iter()
+            .map(|r| decode_region_with_codec(r, self.enable_codec))
+            .collect()
+    }
+
+    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
+        self.inner.clone().get_store(id).await
+    }
+
+    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+        self.inner.clone().get_all_stores().await
+    }
+
+    async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+        self.inner.clone().get_timestamp().await
+    }
+
+    async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
+        self.inner.clone().get_timestamp_silent().await
+    }
+
+    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
+        self.inner.clone().update_safepoint(safepoint).await
+    }
+
+    async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+        self.inner.load_keyspace(keyspace).await
+    }
+}
+
 /// This client converts requests for the logical TiKV cluster into requests
 /// for a single TiKV store using PD and internal logic.
 pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl = Cluster> {
     pd: Arc<RetryClient<Cl>>,
+    codec_pd: Arc<CodecRetryClient<RetryClient<Cl>>>,
     kv_connect: Arc<KvC>,
-    kv_client_cache: Arc<RwLock<HashMap<String, KvC::KvClient>>>,
+    kv_client_cache: Arc<RwLock<HashMap<String, Arc<KvC::KvClient>>>>,
     enable_codec: bool,
-    region_cache: Arc<RegionCache<RetryClient<Cl>>>,
+    region_cache: Arc<RegionCache<CodecRetryClient<RetryClient<Cl>>>>,
     /// Optional Tokio runtime handle for [`StoreLiveness`] background health-check loops.
     liveness_runtime: OnceLock<tokio::runtime::Handle>,
     /// See [`PdClient::store_liveness`]; built on first use.
@@ -569,11 +691,16 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
             return Err(Error::LeaderNotFound { region: ver_id });
         }
         let kv_client = self.kv_client_for(&store).await?;
-        Ok(RegionStore::new(region, Arc::new(kv_client)).with_store_address(store.address))
+        Ok(RegionStore::new(region, kv_client).with_store(store))
     }
 
     async fn store_address(&self, store_id: StoreId) -> Result<String> {
-        Ok(self.region_cache.get_store_by_id(store_id).await?.address)
+        Ok(self
+            .region_cache
+            .get_store_by_id(store_id)
+            .await?
+            .address
+            .clone())
     }
 
     async fn store_labels(&self, store_id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
@@ -581,32 +708,15 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let enable_codec = self.enable_codec;
-        let key = if enable_codec {
-            key.to_encoded()
-        } else {
-            key.clone()
-        };
-
-        let region = self.region_cache.get_region_by_key(&key).await?;
-        Self::decode_region(region, enable_codec)
+        self.region_cache.get_region_by_key(key).await
     }
 
     async fn region_for_end_key(&self, end_key: &Key) -> Result<RegionWithLeader> {
-        let enable_codec = self.enable_codec;
-        let key = if enable_codec && !end_key.is_empty() {
-            end_key.to_encoded()
-        } else {
-            end_key.clone()
-        };
-
-        let region = self.region_cache.get_region_by_end_key(&key).await?;
-        Self::decode_region(region, enable_codec)
+        self.region_cache.get_region_by_end_key(end_key).await
     }
 
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
-        let region = self.region_cache.get_region_by_id(id).await?;
-        Self::decode_region(region, self.enable_codec)
+        self.region_cache.get_region_by_id(id).await
     }
 
     async fn cached_region_for_ver_id(
@@ -615,10 +725,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     ) -> Result<Option<RegionWithLeader>> {
         // Cache-only lookup matching client-go `RegionCache.GetCachedRegionWithRLock`
         // (`internal/locate/region_cache.go:2549-2554`): never query PD by region ID on miss.
-        match self.region_cache.get_cached_region_by_ver_id(ver_id).await {
-            Some(region) => Self::decode_region(region, self.enable_codec).map(Some),
-            None => Ok(None),
-        }
+        Ok(self.region_cache.get_cached_region_by_ver_id(ver_id).await)
     }
 
     // go: client-go locate.CodecPDClient.ScanRegions L2
@@ -628,17 +735,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         end_key: Vec<u8>,
         limit: i32,
     ) -> Result<Vec<RegionWithLeader>> {
-        let enable_codec = self.enable_codec;
-        let (enc_start, enc_end) = encode_region_range(&start_key, &end_key, enable_codec);
-        let regions = self
-            .pd
+        self.codec_pd
             .clone()
-            .scan_regions(enc_start, enc_end, limit)
-            .await?;
-        regions
-            .into_iter()
-            .map(|r| Self::decode_region(r, enable_codec))
-            .collect()
+            .scan_regions(start_key, end_key, limit)
+            .await
     }
 
     // go: client-go locate.CodecPDClient.BatchScanRegions L2
@@ -652,25 +752,18 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         if limit == 0 || key_ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let enable_codec = self.enable_codec;
-        let enc_ranges: Vec<pdpb::KeyRange> = key_ranges
-            .iter()
-            .map(|r| {
-                let (start_key, end_key) =
-                    encode_region_range(&r.start_key, &r.end_key, enable_codec);
-                pdpb::KeyRange { start_key, end_key }
-            })
-            .collect();
         match self
-            .pd
+            .codec_pd
             .clone()
-            .batch_scan_regions(enc_ranges, limit, contain_all_key_range, need_buckets)
+            .batch_scan_regions(
+                key_ranges.clone(),
+                limit,
+                contain_all_key_range,
+                need_buckets,
+            )
             .await
         {
-            Ok(regions) => regions
-                .into_iter()
-                .map(|r| Self::decode_region(r, enable_codec))
-                .collect(),
+            Ok(regions) => Ok(regions),
             Err(err) if is_unimplemented_error(&err) => {
                 // Fallback to ScanRegions on Unimplemented, keeping decoded key_ranges so
                 // `self.scan_regions` performs codec translation once.
@@ -718,13 +811,9 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<RegionWithLeader>> {
         let mut bo = DEFAULT_REGION_BACKOFF;
-        batch_locate_key_ranges_with_codec(
-            &self.region_cache,
-            self.enable_codec,
-            Some(&mut bo),
-            ranges,
-        )
-        .await
+        self.region_cache
+            .batch_locate_key_ranges(Some(&mut bo), ranges, BatchLoadOptions::default())
+            .await
     }
 
     // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
@@ -733,7 +822,8 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         bo: &mut Backoff,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<RegionWithLeader>> {
-        batch_locate_key_ranges_with_codec(&self.region_cache, self.enable_codec, Some(bo), ranges)
+        self.region_cache
+            .batch_locate_key_ranges(Some(bo), ranges, BatchLoadOptions::default())
             .await
     }
 
@@ -744,23 +834,16 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         end_key: Option<&Key>,
         limit: usize,
     ) -> Result<Vec<RegionWithLeader>> {
-        let enable_codec = self.enable_codec;
         let end_bytes: &[u8] = end_key.map_or(&[], Into::into);
-        let (enc_start, enc_end) = encode_region_range(start_key.as_ref(), end_bytes, enable_codec);
         let mut bo = DEFAULT_REGION_BACKOFF;
-        let regions = self
-            .region_cache
+        self.region_cache
             .locate_key_range_batch(
                 Some(&mut bo),
-                &enc_start,
-                &enc_end,
+                start_key.as_ref(),
+                end_bytes,
                 limit.min(i32::MAX as usize) as i32,
             )
-            .await?;
-        regions
-            .into_iter()
-            .map(|r| Self::decode_region(r, enable_codec))
-            .collect()
+            .await
     }
 
     async fn prewarm_key_ranges(&self, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
@@ -813,7 +896,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
                     };
                     if store.state == metapb::StoreState::Tombstone as i32 {
                         return ProbeOutcome::Invalid {
-                            addr: store.address,
+                            addr: store.address.clone(),
                             state: "tombstone",
                         };
                     }
@@ -840,7 +923,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         let mut stores = Vec::with_capacity(pb_stores.len());
         for store in pb_stores {
             let client = self.kv_client_for(&store).await?;
-            stores.push((store, Store::new(Arc::new(client))));
+            stores.push((store, Store::new(client)));
         }
         Ok(stores)
     }
@@ -947,8 +1030,9 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         );
 
         let pd = Arc::new(pd(security_mgr.clone()).await?);
-        let kv_client_cache: Arc<RwLock<HashMap<String, KvC::KvClient>>> = Default::default();
-        let region_cache = Arc::new(RegionCache::new(pd.clone()));
+        let codec_pd = Arc::new(CodecRetryClient::new(pd.clone(), enable_codec));
+        let kv_client_cache: Arc<RwLock<HashMap<String, Arc<KvC::KvClient>>>> = Default::default();
+        let region_cache = Arc::new(RegionCache::new(codec_pd.clone()));
         let weak_kv_cache = Arc::downgrade(&kv_client_cache);
         region_cache.set_stale_addr_invalidator(Arc::new(move |addrs| {
             let weak_kv_cache = weak_kv_cache.clone();
@@ -965,6 +1049,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         }));
         Ok(PdRpcClient {
             pd,
+            codec_pd,
             kv_client_cache,
             kv_connect: Arc::new(kv_connect(security_mgr)),
             enable_codec,
@@ -1011,13 +1096,13 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         }
     }
 
-    async fn kv_client_for(&self, store: &metapb::Store) -> Result<KvC::KvClient> {
+    async fn kv_client_for(&self, store: &metapb::Store) -> Result<Arc<KvC::KvClient>> {
         self.kv_client_of_type(&store.address, StoreType::of_store(store))
             .await
     }
 
     #[cfg(test)]
-    async fn kv_client(&self, address: &str) -> Result<KvC::KvClient> {
+    async fn kv_client(&self, address: &str) -> Result<Arc<KvC::KvClient>> {
         self.kv_client_of_type(address, StoreType::TiKV).await
     }
 
@@ -1027,7 +1112,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         &self,
         address: &str,
         store_type: StoreType,
-    ) -> Result<KvC::KvClient> {
+    ) -> Result<Arc<KvC::KvClient>> {
         kv_client_of_type_with(
             self.kv_connect.as_ref(),
             &self.kv_client_cache,
@@ -1092,7 +1177,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
                             StoreType::of_store(&store),
                         )
                         .await?;
-                        stores.push((store, Store::new(Arc::new(client))));
+                        stores.push((store, Store::new(client)));
                     }
                     Ok(stores)
                 }
@@ -1108,16 +1193,17 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
 
 async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
     kv_connect: &KvC,
-    kv_client_cache: &RwLock<HashMap<String, KvC::KvClient>>,
+    kv_client_cache: &RwLock<HashMap<String, Arc<KvC::KvClient>>>,
     address: &str,
     store_type: StoreType,
-) -> Result<KvC::KvClient> {
+) -> Result<Arc<KvC::KvClient>> {
     if let Some(cached) = kv_client_cache.read().await.get(address) {
         return Ok(cached.clone());
     }
     info!(endpoint = address; "connect to tikv endpoint");
     match kv_connect.connect_store(address, store_type).await {
         Ok(client) => {
+            let client = Arc::new(client);
             kv_client_cache
                 .write()
                 .await
@@ -1134,32 +1220,25 @@ async fn on_region_epoch_not_match_with_codec<C: RetryClientTrait>(
     enable_codec: bool,
     ver_id: RegionVerId,
     leader_hint_store_id: Option<StoreId>,
-    current_regions: Vec<metapb::Region>,
+    mut current_regions: Vec<metapb::Region>,
 ) -> EpochNotMatchOutcome {
-    if enable_codec
-        && !current_regions.is_empty()
-        && !is_tikv_behind(&ver_id, &current_regions)
-        && current_regions
-            .iter()
-            .any(|region| !is_valid_encoded_region_range(&region.start_key, &region.end_key))
-    {
-        region_cache.invalidate_region_cache(ver_id).await;
-        return EpochNotMatchOutcome::Invalidated;
+    if enable_codec && !current_regions.is_empty() && !is_tikv_behind(&ver_id, &current_regions) {
+        for region in &mut current_regions {
+            if !region.end_key.is_empty() && region.start_key >= region.end_key {
+                region_cache.invalidate_region_cache(ver_id).await;
+                return EpochNotMatchOutcome::Invalidated;
+            }
+            if codec::decode_bytes_in_place(&mut region.start_key, false).is_err()
+                || codec::decode_bytes_in_place(&mut region.end_key, false).is_err()
+            {
+                region_cache.invalidate_region_cache(ver_id).await;
+                return EpochNotMatchOutcome::Invalidated;
+            }
+        }
     }
     region_cache
         .on_region_epoch_not_match(ver_id, leader_hint_store_id, current_regions)
         .await
-}
-
-fn is_valid_encoded_region_range(start_key: &[u8], end_key: &[u8]) -> bool {
-    let valid_key = |key: &[u8]| {
-        if key.is_empty() {
-            return true;
-        }
-        let mut buf = key.to_vec();
-        codec::decode_bytes_in_place(&mut buf, false).is_ok()
-    };
-    valid_key(start_key) && valid_key(end_key)
 }
 
 fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
@@ -1172,7 +1251,11 @@ fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
 // go: client-go apicodec.EncodeRegionKey L1
 fn encode_region_key(key: &[u8], enable_codec: bool) -> Vec<u8> {
     if enable_codec {
-        Key::from(key.to_vec()).to_encoded().into()
+        let mut encoded = Vec::with_capacity(codec::max_encoded_bytes_size(key.len()));
+        encoded
+            .encode_bytes(key, false)
+            .expect("Vec<u8> write cannot fail");
+        encoded
     } else {
         key.to_vec()
     }
@@ -1189,36 +1272,15 @@ fn encode_region_range(start: &[u8], end: &[u8], enable_codec: bool) -> (Vec<u8>
     (enc_start, enc_end)
 }
 
-async fn batch_locate_key_ranges_with_codec<C: RetryClientTrait>(
-    region_cache: &RegionCache<C>,
-    enable_codec: bool,
-    bo: Option<&mut Backoff>,
-    ranges: &[(Vec<u8>, Vec<u8>)],
-) -> Result<Vec<RegionWithLeader>> {
-    let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)> = ranges
-        .iter()
-        .filter(|(start, end)| end.is_empty() || start < end)
-        .map(|(start, end)| encode_region_range(start, end, enable_codec))
-        .collect();
-    if encoded_ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let regions = region_cache
-        .batch_locate_key_ranges(bo, &encoded_ranges, BatchLoadOptions::default())
-        .await?;
-    regions
-        .into_iter()
-        .map(|r| decode_region_with_codec(r, enable_codec))
-        .collect()
-}
-
+// go: client-go locate.CodecPDClient.decodeRegionKeyInPlace L2
 fn decode_region_with_codec(
     mut region: RegionWithLeader,
     enable_codec: bool,
 ) -> Result<RegionWithLeader> {
     if enable_codec {
-        codec::decode_bytes_in_place(&mut region.region.start_key, false)?;
-        codec::decode_bytes_in_place(&mut region.region.end_key, false)?;
+        let meta = Arc::make_mut(&mut region.region);
+        codec::decode_bytes_in_place(&mut meta.start_key, false)?;
+        codec::decode_bytes_in_place(&mut meta.end_key, false)?;
     }
     Ok(region)
 }
@@ -1720,21 +1782,24 @@ pub mod test {
             .await
             .is_none());
 
-        let left_raw = region_cache
-            .get_region_by_key(&Key::from(b"a".to_vec()).to_encoded())
+        let left_decoded = region_cache
+            .get_region_by_key(&Key::from(b"a".to_vec()))
             .await
             .unwrap();
-        let left_decoded = PdRpcClient::<MockKvConnect>::decode_region(left_raw, true).unwrap();
+        let left_hit2 = region_cache
+            .get_region_by_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&left_decoded.region, &left_hit2.region));
         assert_eq!(left_decoded.id(), 1);
         assert_eq!(left_decoded.start_key(), Key::EMPTY);
         assert_eq!(left_decoded.end_key(), Key::from(b"m".to_vec()));
         assert_eq!(left_decoded.leader.unwrap().store_id, 42);
 
-        let right_raw = region_cache
-            .get_region_by_key(&Key::from(b"z".to_vec()).to_encoded())
+        let right_decoded = region_cache
+            .get_region_by_key(&Key::from(b"z".to_vec()))
             .await
             .unwrap();
-        let right_decoded = PdRpcClient::<MockKvConnect>::decode_region(right_raw, true).unwrap();
         assert_eq!(right_decoded.id(), 2);
         assert_eq!(right_decoded.start_key(), Key::from(b"m".to_vec()));
         assert_eq!(right_decoded.end_key(), Key::EMPTY);
@@ -2578,5 +2643,359 @@ pub mod test {
             .is_none());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pd_rpc_client_shares_arc_region_and_store_across_hits() {
+        use std::convert::Infallible;
+        use std::task::{Context, Poll};
+
+        use tonic::codegen::{http, Body, BoxFuture, Service, StdError};
+        use tonic::server::{NamedService, UnaryService};
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct AllocSharePdServer {
+            addr: String,
+            enable_codec: bool,
+            get_region_calls: Arc<AtomicUsize>,
+            get_region_by_id_calls: Arc<AtomicUsize>,
+            get_store_calls: Arc<AtomicUsize>,
+        }
+
+        impl NamedService for AllocSharePdServer {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        impl<B> Service<http::Request<B>> for AllocSharePdServer
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let hdr = || {
+                        Some(pdpb::ResponseHeader {
+                            cluster_id: 77,
+                            ..Default::default()
+                        })
+                    };
+                    let peer1 = metapb::Peer {
+                        id: 101,
+                        store_id: 41,
+                        ..Default::default()
+                    };
+                    let peer2 = metapb::Peer {
+                        id: 102,
+                        store_id: 42,
+                        ..Default::default()
+                    };
+                    let (start_key, end_key) = encode_region_range(b"a", b"z", state.enable_codec);
+                    let meta = metapb::Region {
+                        id: 1,
+                        start_key,
+                        end_key,
+                        region_epoch: Some(metapb::RegionEpoch {
+                            conf_ver: 1,
+                            version: 1,
+                        }),
+                        peers: vec![peer1.clone(), peer2],
+                        ..Default::default()
+                    };
+
+                    struct FnSvc<F, Req, Resp>(F, std::marker::PhantomData<(Req, Resp)>);
+                    impl<F, Req, Resp> UnaryService<Req> for FnSvc<F, Req, Resp>
+                    where
+                        F: FnMut(
+                                tonic::Request<Req>,
+                            )
+                                -> std::result::Result<tonic::Response<Resp>, tonic::Status>
+                            + Send,
+                    {
+                        type Response = Resp;
+                        type Future = futures::future::Ready<
+                            std::result::Result<tonic::Response<Resp>, tonic::Status>,
+                        >;
+                        fn call(&mut self, req: tonic::Request<Req>) -> Self::Future {
+                            futures::future::ready((self.0)(req))
+                        }
+                    }
+
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let addr = state.addr.clone();
+                            let svc = FnSvc(
+                                move |_req: tonic::Request<pdpb::GetMembersRequest>| {
+                                    let member = pdpb::Member {
+                                        member_id: 1,
+                                        client_urls: vec![addr.clone()],
+                                        ..Default::default()
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                                        header: hdr(),
+                                        members: vec![member.clone()],
+                                        leader: Some(member),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        "/pdpb.PD/GetRegion" => {
+                            let svc = FnSvc(
+                                move |_req: tonic::Request<pdpb::GetRegionRequest>| {
+                                    state.get_region_calls.fetch_add(1, Ordering::SeqCst);
+                                    Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                                        header: hdr(),
+                                        region: Some(meta.clone()),
+                                        leader: Some(peer1.clone()),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        "/pdpb.PD/GetRegionByID" => {
+                            let svc = FnSvc(
+                                move |_req: tonic::Request<pdpb::GetRegionByIdRequest>| {
+                                    state.get_region_by_id_calls.fetch_add(1, Ordering::SeqCst);
+                                    Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                                        header: hdr(),
+                                        region: Some(meta.clone()),
+                                        leader: Some(peer1.clone()),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        "/pdpb.PD/GetStore" => {
+                            let svc = FnSvc(
+                                move |req: tonic::Request<pdpb::GetStoreRequest>| {
+                                    state.get_store_calls.fetch_add(1, Ordering::SeqCst);
+                                    let store_id = req.get_ref().store_id;
+                                    Ok(tonic::Response::new(pdpb::GetStoreResponse {
+                                        header: hdr(),
+                                        store: Some(metapb::Store {
+                                            id: store_id,
+                                            address: format!("store-{store_id}"),
+                                            labels: vec![metapb::StoreLabel {
+                                                key: "zone".to_owned(),
+                                                value: "z1".to_owned(),
+                                            }],
+                                            version: "8.5.0".to_owned(),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        "/pdpb.PD/GetAllStores" => {
+                            let svc = FnSvc(
+                                move |_req: tonic::Request<pdpb::GetAllStoresRequest>| {
+                                    Ok(tonic::Response::new(pdpb::GetAllStoresResponse {
+                                        header: hdr(),
+                                        stores: vec![
+                                            metapb::Store {
+                                                id: 41,
+                                                address: "store-41".to_owned(),
+                                                labels: vec![metapb::StoreLabel {
+                                                    key: "zone".to_owned(),
+                                                    value: "z1".to_owned(),
+                                                }],
+                                                version: "8.5.0".to_owned(),
+                                                ..Default::default()
+                                            },
+                                            metapb::Store {
+                                                id: 42,
+                                                address: "store-42".to_owned(),
+                                                labels: vec![metapb::StoreLabel {
+                                                    key: "zone".to_owned(),
+                                                    value: "z1".to_owned(),
+                                                }],
+                                                version: "8.5.0".to_owned(),
+                                                ..Default::default()
+                                            },
+                                        ],
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        for enable_codec in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("{}", listener.local_addr().unwrap());
+            let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+            let state = AllocSharePdServer {
+                addr: endpoint.clone(),
+                enable_codec,
+                get_region_calls: Arc::new(AtomicUsize::new(0)),
+                get_region_by_id_calls: Arc::new(AtomicUsize::new(0)),
+                get_store_calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let server = tokio::spawn(
+                Server::builder()
+                    .add_service(state.clone())
+                    .serve_with_incoming(incoming),
+            );
+
+            let client = Arc::new(
+                PdRpcClient::new(
+                    Config::default(),
+                    |_| MockKvConnect,
+                    |sm| {
+                        let endpoints = vec![endpoint.clone()];
+                        async move {
+                            RetryClient::connect(&endpoints, sm, Config::default().timeout).await
+                        }
+                    },
+                    enable_codec,
+                )
+                .await
+                .unwrap(),
+            );
+
+            let r1 = client
+                .region_for_key(&Key::from(b"m".to_vec()))
+                .await
+                .unwrap();
+            assert_eq!(r1.start_key_bytes(), b"a");
+            assert_eq!(r1.end_key_bytes(), b"z");
+            assert_eq!(state.get_region_calls.load(Ordering::SeqCst), 1);
+
+            let r2 = client
+                .region_for_key(&Key::from(b"n".to_vec()))
+                .await
+                .unwrap();
+            let r_end = client
+                .region_for_end_key(&Key::from(b"z".to_vec()))
+                .await
+                .unwrap();
+            let r_ver = client
+                .cached_region_for_ver_id(&r1.ver_id())
+                .await
+                .unwrap()
+                .unwrap();
+            let r_id = client.region_for_id(1).await.unwrap();
+            assert!(Arc::ptr_eq(&r1.region, &r2.region));
+            assert!(Arc::ptr_eq(&r1.region, &r_end.region));
+            assert!(Arc::ptr_eq(&r1.region, &r_ver.region));
+            assert!(Arc::ptr_eq(&r1.region, &r_id.region));
+            assert_eq!(state.get_region_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.get_region_by_id_calls.load(Ordering::SeqCst), 0);
+
+            // `map_region_to_store` shares `Arc<metapb::Store>` and `Arc<KvClient>` across hits.
+            let rs1 = client
+                .clone()
+                .map_region_to_store(r1.clone())
+                .await
+                .unwrap();
+            let rs2 = client
+                .clone()
+                .map_region_to_store(r2.clone())
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&rs1.region_with_leader.region, &r1.region));
+            assert!(Arc::ptr_eq(
+                rs1.store.as_ref().unwrap(),
+                rs2.store.as_ref().unwrap()
+            ));
+            assert!(Arc::ptr_eq(&rs1.client, &rs2.client));
+            assert_eq!(rs1.store_address(), "store-41");
+            assert_eq!(state.get_store_calls.load(Ordering::SeqCst), 1);
+
+            // `update_leader` preserves `Arc<metapb::Region>` pointer identity.
+            let new_leader = metapb::Peer {
+                id: 102,
+                store_id: 42,
+                ..Default::default()
+            };
+            client
+                .update_leader(r1.ver_id(), new_leader.clone())
+                .await
+                .unwrap();
+            let r_after = client
+                .region_for_key(&Key::from(b"m".to_vec()))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&r1.region, &r_after.region));
+            assert_eq!(r_after.leader, Some(new_leader));
+
+            // `on_region_epoch_not_match` decodes `current_regions` once (when `enable_codec` is
+            // true) and shares the inserted `Arc<metapb::Region>` across subsequent cache hits.
+            let (enc_start, enc_mid) = encode_region_range(b"a", b"m", enable_codec);
+            let child = metapb::Region {
+                id: 1,
+                start_key: enc_start,
+                end_key: enc_mid,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 2,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 101,
+                    store_id: 41,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                client
+                    .on_region_epoch_not_match(r1.ver_id(), Some(41), vec![child])
+                    .await,
+                EpochNotMatchOutcome::Updated
+            );
+            let child_hit_1 = client
+                .region_for_key(&Key::from(b"b".to_vec()))
+                .await
+                .unwrap();
+            let child_hit_2 = client
+                .region_for_key(&Key::from(b"c".to_vec()))
+                .await
+                .unwrap();
+            assert_eq!(child_hit_1.end_key_bytes(), b"m");
+            assert!(Arc::ptr_eq(&child_hit_1.region, &child_hit_2.region));
+            assert_eq!(state.get_region_calls.load(Ordering::SeqCst), 1);
+
+            server.abort();
+        }
     }
 }

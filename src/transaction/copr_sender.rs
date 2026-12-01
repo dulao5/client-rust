@@ -254,8 +254,8 @@ impl<PdC: PdClient> CopSender<PdC> {
             .into_iter()
             .map(|region| RegionLocation {
                 ver_id: region.ver_id(),
-                start_key: region.region.start_key,
-                end_key: region.region.end_key,
+                start_key: region.region.start_key.clone(),
+                end_key: region.region.end_key.clone(),
             })
             .collect())
     }
@@ -423,7 +423,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 store_id: target.peer.store_id,
                 peer: target.peer.clone(),
                 store_estimated_wait_time: Duration::ZERO,
-                addr: region_store.store_address.clone(),
+                addr: region_store.store_address().to_owned(),
             });
 
             let mut rpc = CoprocessorRpc {
@@ -1172,7 +1172,7 @@ mod tests {
         let ctx = s.rpc_context(&region.ver_id()).await.unwrap().unwrap();
         assert_eq!(ctx.store_id, region.leader.unwrap().store_id);
         assert_eq!(ctx.addr, "store-41");
-        let mut stale = region.region.clone();
+        let mut stale = (*region.region).clone();
         stale.region_epoch.as_mut().unwrap().version += 1;
         let stale_id = RegionVerId {
             id: stale.id,
@@ -1500,14 +1500,11 @@ mod tests {
         ) -> Result<crate::store::RegionStore> {
             let store_id = region.get_store_id()?;
             let store = self.cache.get_store_by_id(store_id).await?;
-            Ok(
-                crate::store::RegionStore::new(region, Arc::new(self.kv.clone()))
-                    .with_store_address(store.address),
-            )
+            Ok(crate::store::RegionStore::new(region, Arc::new(self.kv.clone())).with_store(store))
         }
 
         async fn store_address(&self, store_id: crate::region::StoreId) -> Result<String> {
-            Ok(self.cache.get_store_by_id(store_id).await?.address)
+            Ok(self.cache.get_store_by_id(store_id).await?.address.clone())
         }
 
         async fn store_labels(
@@ -3637,8 +3634,8 @@ mod tests {
         let child_left = make_multi_region(470, vec![], vec![10], 2, &[42, 41], 42);
         let child_right = make_multi_region(471, vec![10], vec![20], 2, &[43], 43);
 
-        let left_meta = child_left.region.clone();
-        let right_meta = child_right.region.clone();
+        let left_meta = (*child_left.region).clone();
+        let right_meta = (*child_right.region).clone();
         let (mock_pd, pd_client, sender, recorded) = setup_cached_sender(
             vec![r470.clone()],
             Default::default(),
@@ -3740,7 +3737,7 @@ mod tests {
         let r471 = make_multi_region(471, vec![10], vec![], 1, &[42], 42);
         let merged = make_multi_region(471, vec![], vec![], 2, &[43], 43);
 
-        let merged_meta = merged.region.clone();
+        let merged_meta = (*merged.region).clone();
         let (mock_pd, pd_client, sender, _recorded) = setup_cached_sender(
             vec![r470.clone(), r471.clone()],
             Default::default(),
@@ -3822,7 +3819,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_cop_epoch_not_match_tikv_behind_sleeps_once_and_retries_in_place() {
         let cached = make_multi_region(470, vec![], vec![20], 10, &[41], 41);
-        let behind = make_multi_region(470, vec![], vec![20], 9, &[41], 41).region;
+        let behind = (*make_multi_region(470, vec![], vec![20], 9, &[41], 41).region).clone();
 
         let first_err = Arc::new(AtomicUsize::new(0));
         let err_count = first_err.clone();

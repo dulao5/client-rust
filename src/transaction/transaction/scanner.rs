@@ -1648,8 +1648,8 @@ mod tests {
         end_key: Vec<u8>,
         version: u64,
     ) -> RegionWithLeader {
-        RegionWithLeader {
-            region: metapb::Region {
+        RegionWithLeader::new(
+            metapb::Region {
                 id,
                 start_key,
                 end_key,
@@ -1659,11 +1659,11 @@ mod tests {
                 }),
                 ..Default::default()
             },
-            leader: Some(metapb::Peer {
+            Some(metapb::Peer {
                 store_id: 100 + id,
                 ..Default::default()
             }),
-        }
+        )
     }
 
     struct SplitPdClient {
@@ -2460,8 +2460,7 @@ mod tests {
         ) -> crate::Result<RegionStore> {
             let store_id = region.get_store_id()?;
             let store = self.cache.get_store_by_id(store_id).await?;
-            Ok(RegionStore::new(region, Arc::new(self.kv.clone()))
-                .with_store_address(store.address))
+            Ok(RegionStore::new(region, Arc::new(self.kv.clone())).with_store(store))
         }
 
         async fn region_for_key(&self, key: &Key) -> crate::Result<RegionWithLeader> {
@@ -5726,8 +5725,8 @@ mod tests {
         let dispatches = Arc::new(Mutex::new(Vec::<(u64, u64, u64)>::new()));
         let dispatches_c = dispatches.clone();
         let data_c = data.clone();
-        let left_meta = child_left.region.clone();
-        let right_meta = child_right.region.clone();
+        let left_meta = (*child_left.region).clone();
+        let right_meta = (*child_right.region).clone();
         let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
             let ctx = scan.context.as_ref().unwrap();
@@ -5830,7 +5829,7 @@ mod tests {
         };
 
         let merged = scanner_region_with_peer(2, vec![], vec![], 1, 2, 103);
-        let merged_meta = merged.region.clone();
+        let merged_meta = (*merged.region).clone();
         let data_c = data.clone();
         let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
@@ -5926,7 +5925,7 @@ mod tests {
         let mut data = BTreeMap::new();
         data.insert(b"k1".to_vec(), b"v1".to_vec());
 
-        let behind_meta = scanner_region_with_peer(1, vec![], vec![], 10, 9, 101).region;
+        let behind_meta = (*scanner_region_with_peer(1, vec![], vec![], 10, 9, 101).region).clone();
         let first_err = Arc::new(AtomicBool::new(true));
         let err_flag = first_err.clone();
         let data_c = data.clone();

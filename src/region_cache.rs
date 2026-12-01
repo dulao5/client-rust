@@ -307,12 +307,12 @@ impl RegionCacheMap {
     fn remove_region_entry(&mut self, ver_id: &RegionVerId) -> Option<CachedRegion> {
         let entry = self.ver_id_to_region.remove(ver_id)?;
         let region_id = entry.region.id();
-        let start_key = entry.region.start_key();
+        let start_key = entry.region.start_key_bytes();
         if self.id_to_ver_id.get(&region_id) == Some(ver_id) {
             self.id_to_ver_id.remove(&region_id);
         }
-        if self.key_to_ver_id.get(&start_key) == Some(ver_id) {
-            self.key_to_ver_id.remove(&start_key);
+        if self.key_to_ver_id.get(start_key) == Some(ver_id) {
+            self.key_to_ver_id.remove(start_key);
         }
         Some(entry)
     }
@@ -377,7 +377,7 @@ impl RegionCacheMap {
             region.leader = preserved_leader;
         }
 
-        let end_key = region.end_key();
+        let end_key = region.end_key_bytes();
         let mut to_be_removed: HashSet<RegionVerId> = HashSet::new();
 
         if let Some(ver_id) = self.id_to_ver_id.get(&region.id()) {
@@ -385,9 +385,12 @@ impl RegionCacheMap {
         }
 
         let mut search_range = if end_key.is_empty() {
-            self.key_to_ver_id.range::<Key, _>(..)
+            self.key_to_ver_id.range::<[u8], _>(..)
         } else {
-            self.key_to_ver_id.range::<Key, _>(..end_key)
+            self.key_to_ver_id.range::<[u8], _>((
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Excluded(end_key),
+            ))
         };
         while let Some((_, ver_id_in_cache)) = search_range.next_back() {
             let region_in_cache = &self.ver_id_to_region.get(ver_id_in_cache).unwrap().region;
@@ -411,7 +414,7 @@ impl RegionCacheMap {
             }
         }
 
-        if let Some(ver_at_start) = self.key_to_ver_id.get(&region.start_key()) {
+        if let Some(ver_at_start) = self.key_to_ver_id.get(region.start_key_bytes()) {
             if ver_at_start.ver > new_ver.ver {
                 debug!(
                     region_id = region.id(),
@@ -503,7 +506,7 @@ struct StoreApplyOutcome {
 
 struct RegionCacheCore {
     region_cache: RwLock<RegionCacheMap>,
-    store_cache: RwLock<HashMap<StoreId, Store>>,
+    store_cache: RwLock<HashMap<StoreId, Arc<Store>>>,
     store_tracks: StoreTracksMap,
     store_liveness: Mutex<Option<LivenessChecker>>,
     stale_addr_invalidator: Mutex<Option<StaleAddrInvalidator>>,
@@ -640,8 +643,8 @@ impl RegionCacheCore {
 
     fn apply_store_entry_locked(
         &self,
-        cache: &mut HashMap<StoreId, Store>,
-        incoming: Store,
+        cache: &mut HashMap<StoreId, Arc<Store>>,
+        incoming: Arc<Store>,
         cache_new_tombstone: bool,
     ) -> StoreApplyOutcome {
         let store_id = incoming.id;
@@ -668,7 +671,7 @@ impl RegionCacheCore {
                         stale_addr: old_addr,
                     };
                 }
-                if prev != &incoming {
+                if prev.as_ref() != incoming.as_ref() {
                     cache.insert(store_id, incoming);
                 }
                 return StoreApplyOutcome {
@@ -744,7 +747,7 @@ impl RegionCacheCore {
                     "store metadata updated in cache"
                 );
             }
-            if prev != &incoming {
+            if prev.as_ref() != incoming.as_ref() {
                 cache.insert(store_id, incoming);
             }
             let epoch_bumped = if addr_changed || state_changed {
@@ -781,8 +784,8 @@ impl RegionCacheCore {
 
     fn apply_store_and_record(
         &self,
-        cache: &mut HashMap<StoreId, Store>,
-        store: Store,
+        cache: &mut HashMap<StoreId, Arc<Store>>,
+        store: Arc<Store>,
         cache_new_tombstone: bool,
         changed: &mut HashSet<StoreId>,
         stale_addrs: &mut Vec<String>,
@@ -796,7 +799,7 @@ impl RegionCacheCore {
         }
     }
 
-    async fn apply_store_updates(&self, stores: Vec<Store>, cache_new_tombstone: bool) {
+    async fn apply_store_updates(&self, stores: Vec<Arc<Store>>, cache_new_tombstone: bool) {
         if stores.is_empty() {
             return;
         }
@@ -868,7 +871,7 @@ impl RegionCacheCore {
             for store in pd_stores {
                 self.apply_store_and_record(
                     &mut cache,
-                    store,
+                    Arc::new(store),
                     false,
                     &mut changed,
                     &mut stale_addrs,
@@ -896,7 +899,7 @@ impl RegionCacheCore {
                     let mut cache = self.store_cache.write().await;
                     self.apply_store_and_record(
                         &mut cache,
-                        store,
+                        Arc::new(store),
                         false,
                         &mut all_changed,
                         &mut all_stale_addrs,
@@ -909,7 +912,7 @@ impl RegionCacheCore {
                             if !prev.address.is_empty() {
                                 all_stale_addrs.push(prev.address.clone());
                             }
-                            prev.state = metapb::StoreState::Tombstone as i32;
+                            Arc::make_mut(prev).state = metapb::StoreState::Tombstone as i32;
                             get_or_insert_store_track(&self.store_tracks, missing_id)
                                 .set_tombstone();
                             all_changed.insert(missing_id);
@@ -1177,20 +1180,18 @@ impl<C: RetryClientTrait> RegionCache<C> {
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
         let hit = {
             let region_cache_guard = self.core.region_cache.read().await;
-            let res = region_cache_guard
+            region_cache_guard
                 .key_to_ver_id
                 .range::<Key, _>(..=key)
                 .next_back()
-                .map(|(_, ver_id)| ver_id.clone());
-
-            res.and_then(|candidate_ver_id| {
-                let entry = region_cache_guard.ver_id_to_region.get(&candidate_ver_id)?;
-                if entry.region.contains(key) && self.core.check_entry_ttl(entry) {
-                    Some(entry.region.clone())
-                } else {
-                    None
-                }
-            })
+                .and_then(|(_, candidate_ver_id)| {
+                    let entry = region_cache_guard.ver_id_to_region.get(candidate_ver_id)?;
+                    if entry.region.contains(key) && self.core.check_entry_ttl(entry) {
+                        Some(entry.region.clone())
+                    } else {
+                        None
+                    }
+                })
         };
         if let Some(region) = hit {
             return Ok(region);
@@ -1208,21 +1209,16 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let hit = {
             let region_cache_guard = self.core.region_cache.read().await;
             let candidate = if key.is_empty() {
-                region_cache_guard
-                    .key_to_ver_id
-                    .iter()
-                    .next_back()
-                    .map(|(_, ver_id)| ver_id.clone())
+                region_cache_guard.key_to_ver_id.iter().next_back()
             } else {
                 region_cache_guard
                     .key_to_ver_id
                     .range::<Key, _>(..key)
                     .next_back()
-                    .map(|(_, ver_id)| ver_id.clone())
             };
 
-            candidate.and_then(|candidate_ver_id| {
-                let entry = region_cache_guard.ver_id_to_region.get(&candidate_ver_id)?;
+            candidate.and_then(|(_, candidate_ver_id)| {
+                let entry = region_cache_guard.ver_id_to_region.get(candidate_ver_id)?;
                 if entry.region.contains_by_end(key) && self.core.check_entry_ttl(entry) {
                     Some(entry.region.clone())
                 } else {
@@ -1288,7 +1284,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         )))
     }
 
-    pub async fn get_store_by_id(&self, id: StoreId) -> Result<Store> {
+    pub async fn get_store_by_id(&self, id: StoreId) -> Result<Arc<Store>> {
         let store = self.core.store_cache.read().await.get(&id).cloned();
         match store {
             Some(store) => Ok(store),
@@ -1308,7 +1304,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         {
             return Ok(labels);
         }
-        Ok(self.read_through_store_by_id(id).await?.labels)
+        Ok(self.read_through_store_by_id(id).await?.labels.clone())
     }
 
     /// Force read through (query from PD) and update cache
@@ -1434,12 +1430,14 @@ impl<C: RetryClientTrait> RegionCache<C> {
         result
     }
 
-    async fn read_through_store_by_id(&self, id: StoreId) -> Result<Store> {
-        let store = timed_load(
-            RegionCacheOp::GetStore,
-            self.inner_client.clone().get_store(id),
-        )
-        .await?;
+    async fn read_through_store_by_id(&self, id: StoreId) -> Result<Arc<Store>> {
+        let store = Arc::new(
+            timed_load(
+                RegionCacheOp::GetStore,
+                self.inner_client.clone().get_store(id),
+            )
+            .await?,
+        );
         self.core
             .apply_store_updates(vec![store.clone()], true)
             .await;
@@ -1463,7 +1461,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let region_entry = cache.ver_id_to_region.get_mut(&ver_id);
         if let Some(entry) = region_entry {
             let store_id = leader.store_id;
-            entry.region.leader = Some(leader);
+            entry.region.switch_peer(Some(leader));
             entry.track_store(store_id, &self.core.store_tracks);
             debug!(region:? = ver_id; "updated cached region leader");
         }
@@ -1544,7 +1542,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         EpochNotMatchOutcome::Updated
     }
 
-    pub async fn invalidate_store_cache(&self, store_id: StoreId) -> Option<Store> {
+    pub async fn invalidate_store_cache(&self, store_id: StoreId) -> Option<Arc<Store>> {
         let mut cache = self.core.store_cache.write().await;
         let removed = cache.remove(&store_id);
         if removed.is_some() {
@@ -1556,7 +1554,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     pub async fn read_through_all_stores(&self) -> Result<Vec<Store>> {
         let all_stores = self.inner_client.clone().get_all_stores().await?;
         self.core
-            .apply_store_updates(all_stores.clone(), false)
+            .apply_store_updates(all_stores.iter().cloned().map(Arc::new).collect(), false)
             .await;
         Ok(all_stores
             .into_iter()
@@ -1567,17 +1565,16 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.tryFindRegionByKey L2
     async fn try_find_cached_region_by_key(
         &self,
-        key: &Key,
+        key: &[u8],
         need_leader: bool,
     ) -> Option<RegionWithLeader> {
         let guard = self.core.region_cache.read().await;
-        let candidate_ver_id = guard
+        let (_, candidate_ver_id) = guard
             .key_to_ver_id
-            .range::<Key, _>(..=key)
-            .next_back()
-            .map(|(_, ver_id)| ver_id.clone())?;
-        let entry = guard.ver_id_to_region.get(&candidate_ver_id)?;
-        if entry.region.contains(key)
+            .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(key)))
+            .next_back()?;
+        let entry = guard.ver_id_to_region.get(candidate_ver_id)?;
+        if entry.region.contains_bytes(key)
             && (!need_leader || has_leader(&entry.region))
             && self.core.check_entry_ttl(entry)
         {
@@ -1594,8 +1591,8 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.SortedRegions.AscendGreaterOrEqual L2
     pub(crate) async fn scan_regions_from_cache(
         &self,
-        start_key: &Key,
-        end_key: &Key,
+        start_key: &[u8],
+        end_key: &[u8],
         limit: usize,
         need_leader: bool,
     ) -> Vec<RegionWithLeader> {
@@ -1604,9 +1601,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
         }
         let guard = self.core.region_cache.read().await;
         let mut regions = Vec::new();
-        let mut last_start_key = start_key.clone();
-        for (region_start, ver_id) in guard.key_to_ver_id.range::<Key, _>(start_key.clone()..) {
-            if !end_key.is_empty() && region_start >= end_key {
+        let mut last_start_key = start_key;
+        for (region_start, ver_id) in guard.key_to_ver_id.range::<[u8], _>((
+            std::ops::Bound::Included(start_key),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !end_key.is_empty() && &region_start[..] >= end_key {
                 break;
             }
             let Some(entry) = guard.ver_id_to_region.get(ver_id) else {
@@ -1618,10 +1618,10 @@ impl<C: RetryClientTrait> RegionCache<C> {
             if need_leader && !has_leader(&entry.region) {
                 break;
             }
-            if !entry.region.contains(&last_start_key) {
+            if !entry.region.contains_bytes(last_start_key) {
                 break;
             }
-            last_start_key = entry.region.end_key();
+            last_start_key = entry.region.end_key_bytes();
             regions.push(entry.region.clone());
             if regions.len() >= limit || last_start_key.is_empty() {
                 break;
@@ -1894,21 +1894,24 @@ impl<C: RetryClientTrait> RegionCache<C> {
         limit: i32,
     ) -> Result<Vec<RegionWithLeader>> {
         let limit = limit.max(1);
-        let start_k = Key::from(start_key.to_vec());
-        let end_k = Key::from(end_key.to_vec());
-        if let Some(first) = self.try_find_cached_region_by_key(&start_k, false).await {
-            let mut cached = vec![first.clone()];
+        if let Some(first) = self.try_find_cached_region_by_key(start_key, false).await {
             if (!end_key.is_empty() && start_key >= end_key)
-                || first.contains_by_end(&end_k)
+                || first.contains_by_end_bytes(end_key)
                 || first.region.end_key.is_empty()
                 || limit == 1
             {
-                return Ok(cached);
+                return Ok(vec![first]);
             }
-            let next_start = first.end_key();
             let more = self
-                .scan_regions_from_cache(&next_start, &end_k, (limit as usize) - 1, false)
+                .scan_regions_from_cache(
+                    first.end_key_bytes(),
+                    end_key,
+                    (limit as usize) - 1,
+                    false,
+                )
                 .await;
+            let mut cached = Vec::with_capacity(1 + more.len());
+            cached.push(first);
             cached.extend(more);
             return Ok(cached);
         }
@@ -1939,11 +1942,25 @@ impl<C: RetryClientTrait> RegionCache<C> {
         ranges: &[(Vec<u8>, Vec<u8>)],
         opts: BatchLoadOptions,
     ) -> Result<Vec<RegionWithLeader>> {
+        enum RangeCursor<'a> {
+            Borrowed(&'a [u8]),
+            RegionEnd(Arc<metapb::Region>),
+        }
+
+        impl RangeCursor<'_> {
+            fn as_bytes(&self) -> &[u8] {
+                match self {
+                    Self::Borrowed(bytes) => bytes,
+                    Self::RegionEnd(region) => &region.end_key,
+                }
+            }
+        }
+
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut uncached_ranges: Vec<pdpb::KeyRange> = Vec::with_capacity(ranges.len());
+        let mut uncached_ranges: Vec<pdpb::KeyRange> = Vec::new();
         let mut cached_regions: Vec<RegionWithLeader> = Vec::with_capacity(ranges.len());
         let mut last_region: Option<RegionWithLeader> = None;
 
@@ -1951,63 +1968,63 @@ impl<C: RetryClientTrait> RegionCache<C> {
             if !end.is_empty() && start >= end {
                 continue;
             }
-            let mut cur_start = start.clone();
-            let end_k = Key::from(end.clone());
+            let mut cur_start = RangeCursor::Borrowed(start.as_slice());
 
             if let Some(ref last) = last_region {
-                if last.contains_by_end(&end_k) {
+                if last.contains_by_end_bytes(end) {
                     continue;
                 }
-                if last.contains(&Key::from(cur_start.clone())) {
+                if last.contains_bytes(cur_start.as_bytes()) {
                     if last.region.end_key.is_empty() {
                         continue;
                     }
-                    cur_start = last.region.end_key.clone();
+                    cur_start = RangeCursor::RegionEnd(Arc::clone(&last.region));
                 }
             }
 
-            let cur_start_k = Key::from(cur_start.clone());
             let Some(first) = self
-                .try_find_cached_region_by_key(&cur_start_k, opts.need_leader)
+                .try_find_cached_region_by_key(cur_start.as_bytes(), opts.need_leader)
                 .await
             else {
                 last_region = None;
                 uncached_ranges.push(pdpb::KeyRange {
-                    start_key: cur_start,
+                    start_key: cur_start.as_bytes().to_vec(),
                     end_key: end.clone(),
                 });
                 continue;
             };
 
+            let done = first.contains_by_end_bytes(end) || first.region.end_key.is_empty();
+            cur_start = RangeCursor::RegionEnd(Arc::clone(&first.region));
             cached_regions.push(first.clone());
-            last_region = Some(first.clone());
-            if first.contains_by_end(&end_k) || first.region.end_key.is_empty() {
+            last_region = Some(first);
+            if done {
                 continue;
             }
-            cur_start = first.region.end_key.clone();
 
             let mut contains_all = false;
             'cache_scan: loop {
                 let batch_in_cache = self
                     .scan_regions_from_cache(
-                        &Key::from(cur_start.clone()),
-                        &end_k,
+                        cur_start.as_bytes(),
+                        end,
                         DEFAULT_REGIONS_PER_BATCH as usize,
                         opts.need_leader,
                     )
                     .await;
                 let batch_len = batch_in_cache.len();
                 for r in batch_in_cache {
-                    if !r.contains(&Key::from(cur_start.clone())) {
+                    if !r.contains_bytes(cur_start.as_bytes()) {
                         break 'cache_scan;
                     }
+                    let finished = r.contains_by_end_bytes(end) || r.region.end_key.is_empty();
+                    cur_start = RangeCursor::RegionEnd(Arc::clone(&r.region));
                     cached_regions.push(r.clone());
-                    last_region = Some(r.clone());
-                    if r.contains_by_end(&end_k) || r.region.end_key.is_empty() {
+                    last_region = Some(r);
+                    if finished {
                         contains_all = true;
                         break 'cache_scan;
                     }
-                    cur_start = r.region.end_key.clone();
                 }
                 if batch_len < DEFAULT_REGIONS_PER_BATCH as usize {
                     break;
@@ -2015,7 +2032,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
             }
             if !contains_all {
                 uncached_ranges.push(pdpb::KeyRange {
-                    start_key: cur_start,
+                    start_key: cur_start.as_bytes().to_vec(),
                     end_key: end.clone(),
                 });
             }
@@ -2636,18 +2653,18 @@ mod test {
 
         retry_client.regions.lock().await.insert(
             1,
-            RegionWithLeader {
-                region: metapb::Region {
+            RegionWithLeader::new(
+                metapb::Region {
                     id: 1,
                     end_key: vec![100],
                     region_epoch: Some(RegionEpoch::default()),
                     ..Default::default()
                 },
-                leader: Some(metapb::Peer {
+                Some(metapb::Peer {
                     store_id: 1,
                     ..Default::default()
                 }),
-            },
+            ),
         );
         let region =
             tokio::time::timeout(std::time::Duration::from_secs(5), cache.get_region_by_id(1))
@@ -2664,8 +2681,8 @@ mod test {
         let cache = RegionCache::new(retry_client.clone());
         retry_client.regions.lock().await.insert(
             1,
-            RegionWithLeader {
-                region: metapb::Region {
+            RegionWithLeader::new(
+                metapb::Region {
                     id: 1,
                     start_key: vec![],
                     end_key: vec![100],
@@ -2675,16 +2692,16 @@ mod test {
                     }),
                     ..Default::default()
                 },
-                leader: Some(metapb::Peer {
+                Some(metapb::Peer {
                     store_id: 1,
                     ..Default::default()
                 }),
-            },
+            ),
         );
         retry_client.regions.lock().await.insert(
             2,
-            RegionWithLeader {
-                region: metapb::Region {
+            RegionWithLeader::new(
+                metapb::Region {
                     id: 2,
                     start_key: vec![101],
                     end_key: vec![],
@@ -2694,11 +2711,11 @@ mod test {
                     }),
                     ..Default::default()
                 },
-                leader: Some(metapb::Peer {
+                Some(metapb::Peer {
                     store_id: 2,
                     ..Default::default()
                 }),
-            },
+            ),
         );
 
         assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
@@ -3041,8 +3058,8 @@ mod test {
         assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
 
         // Region evicted by a merged overlapping region: returns None without touching PD.
-        let merged = RegionWithLeader {
-            region: metapb::Region {
+        let merged = RegionWithLeader::new(
+            metapb::Region {
                 id: 471,
                 start_key: vec![],
                 end_key: vec![20],
@@ -3052,8 +3069,8 @@ mod test {
                 }),
                 ..Default::default()
             },
-            leader: None,
-        };
+            None,
+        );
         cache.add_region(region(470, vec![], vec![10])).await;
         cache.add_region(merged.clone()).await;
         assert!(cache.get_cached_region_by_ver_id(&ver1).await.is_none());
@@ -3087,17 +3104,19 @@ mod test {
     }
 
     fn region(id: RegionId, start_key: Vec<u8>, end_key: Vec<u8>) -> RegionWithLeader {
-        let mut region = RegionWithLeader::default();
-        region.region.id = id;
-        region.region.start_key = start_key;
-        region.region.end_key = end_key;
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 0,
-            version: 0,
-        });
-        // We don't care about other fields here
-
-        region
+        RegionWithLeader::new(
+            metapb::Region {
+                id,
+                start_key,
+                end_key,
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 0,
+                    version: 0,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
     }
 
     #[test]
@@ -4492,8 +4511,8 @@ mod test {
                 .into_iter()
                 .flat_map(|r| {
                     [
-                        String::from_utf8(r.region.start_key).unwrap(),
-                        String::from_utf8(r.region.end_key).unwrap(),
+                        String::from_utf8(r.region.start_key.clone()).unwrap(),
+                        String::from_utf8(r.region.end_key.clone()).unwrap(),
                     ]
                 })
                 .collect();
@@ -5249,5 +5268,107 @@ mod test {
                 && r.message == "batch scan regions fallback to scan regions"),
             "expected WARN log on BatchScanRegions fallback, got {fb_logs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn region_cache_shares_arc_across_lookups_leader_updates_and_stores() {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let peer1 = metapb::Peer {
+            id: 101,
+            store_id: 41,
+            ..Default::default()
+        };
+        let peer2 = metapb::Peer {
+            id: 102,
+            store_id: 42,
+            ..Default::default()
+        };
+        let r1 = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: b"a".to_vec(),
+                end_key: b"z".to_vec(),
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![peer1.clone(), peer2.clone()],
+                ..Default::default()
+            },
+            Some(peer1.clone()),
+        );
+        retry_client.regions.lock().await.insert(1, r1.clone());
+        retry_client.stores.lock().await.insert(
+            41,
+            metapb::Store {
+                id: 41,
+                address: "127.0.0.1:20160".to_owned(),
+                labels: vec![metapb::StoreLabel {
+                    key: "zone".to_owned(),
+                    value: "z1".to_owned(),
+                }],
+                version: "8.5.0".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let cache = RegionCache::new(retry_client.clone());
+
+        // Cold load from mock PD -> cache entry created once.
+        let hit_key_1 = cache
+            .get_region_by_key(&Key::from(b"b".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 1);
+
+        // Warm hits across every RegionCache lookup share the exact same Arc<metapb::Region>.
+        let hit_key_2 = cache
+            .get_region_by_key(&Key::from(b"m".to_vec()))
+            .await
+            .unwrap();
+        let hit_end = cache
+            .get_region_by_end_key(&Key::from(b"z".to_vec()))
+            .await
+            .unwrap();
+        let hit_ver = cache
+            .get_cached_region_by_ver_id(&hit_key_1.ver_id())
+            .await
+            .unwrap();
+        let hit_id = cache.get_region_by_id(1).await.unwrap();
+        let hit_batch = cache
+            .batch_locate_key_ranges(
+                None,
+                &[(b"b".to_vec(), b"y".to_vec())],
+                BatchLoadOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&hit_key_1.region, &hit_key_2.region));
+        assert!(Arc::ptr_eq(&hit_key_1.region, &hit_end.region));
+        assert!(Arc::ptr_eq(&hit_key_1.region, &hit_ver.region));
+        assert!(Arc::ptr_eq(&hit_key_1.region, &hit_id.region));
+        assert_eq!(hit_batch.len(), 1);
+        assert!(Arc::ptr_eq(&hit_key_1.region, &hit_batch[0].region));
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 1);
+        assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 0);
+
+        // `update_leader` updates the cached leader without reallocating `metapb::Region`.
+        cache
+            .update_leader(hit_key_1.ver_id(), peer2.clone())
+            .await
+            .unwrap();
+        let after_leader_update = cache
+            .get_region_by_key(&Key::from(b"b".to_vec()))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&hit_key_1.region, &after_leader_update.region));
+        assert_eq!(after_leader_update.leader, Some(peer2));
+
+        // Repeated `get_store_by_id` cache hits share the exact same `Arc<metapb::Store>`.
+        let s1 = cache.get_store_by_id(41).await.unwrap();
+        let s2 = cache.get_store_by_id(41).await.unwrap();
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(retry_client.get_store_count.load(SeqCst), 1);
     }
 }

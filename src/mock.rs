@@ -368,60 +368,60 @@ impl MockPdClient {
     }
 
     pub fn region1() -> RegionWithLeader {
-        let mut region = RegionWithLeader::default();
-        region.region.id = 1;
-        region.region.start_key = vec![];
-        region.region.end_key = vec![10];
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 0,
-            version: 0,
-        });
-
-        let leader = metapb::Peer {
-            store_id: 41,
-            ..Default::default()
-        };
-        region.leader = Some(leader);
-
-        region
+        RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![10],
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 0,
+                    version: 0,
+                }),
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                store_id: 41,
+                ..Default::default()
+            }),
+        )
     }
 
     pub fn region2() -> RegionWithLeader {
-        let mut region = RegionWithLeader::default();
-        region.region.id = 2;
-        region.region.start_key = vec![10];
-        region.region.end_key = vec![250, 250];
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 0,
-            version: 0,
-        });
-
-        let leader = metapb::Peer {
-            store_id: 42,
-            ..Default::default()
-        };
-        region.leader = Some(leader);
-
-        region
+        RegionWithLeader::new(
+            metapb::Region {
+                id: 2,
+                start_key: vec![10],
+                end_key: vec![250, 250],
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 0,
+                    version: 0,
+                }),
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                store_id: 42,
+                ..Default::default()
+            }),
+        )
     }
 
     pub fn region3() -> RegionWithLeader {
-        let mut region = RegionWithLeader::default();
-        region.region.id = 3;
-        region.region.start_key = vec![250, 250];
-        region.region.end_key = vec![];
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 0,
-            version: 0,
-        });
-
-        let leader = metapb::Peer {
-            store_id: 43,
-            ..Default::default()
-        };
-        region.leader = Some(leader);
-
-        region
+        RegionWithLeader::new(
+            metapb::Region {
+                id: 3,
+                start_key: vec![250, 250],
+                end_key: vec![],
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 0,
+                    version: 0,
+                }),
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                store_id: 43,
+                ..Default::default()
+            }),
+        )
     }
 }
 
@@ -627,13 +627,7 @@ impl DeadLeaderFixture {
     }
 
     fn region(leader_store_id: crate::region::StoreId) -> RegionWithLeader {
-        let mut region = RegionWithLeader::default();
-        region.region.id = 1;
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 1,
-            version: 1,
-        });
-        region.region.peers = [41, 44, 45]
+        let peers = [41, 44, 45]
             .iter()
             .enumerate()
             .map(|(index, store_id)| metapb::Peer {
@@ -641,14 +635,23 @@ impl DeadLeaderFixture {
                 store_id: *store_id,
                 ..Default::default()
             })
-            .collect();
-        region.leader = region
-            .region
-            .peers
+            .collect::<Vec<_>>();
+        let leader = peers
             .iter()
             .find(|peer| peer.store_id == leader_store_id)
             .cloned();
-        region
+        RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers,
+                ..Default::default()
+            },
+            leader,
+        )
     }
 
     /// The region cache drops its leader update and reloads the region from PD, which still

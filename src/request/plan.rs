@@ -3562,8 +3562,7 @@ mod test {
         ) -> Result<RegionStore> {
             let store_id = region.get_store_id()?;
             let store = self.cache.get_store_by_id(store_id).await?;
-            Ok(RegionStore::new(region, Arc::new(self.kv.clone()))
-                .with_store_address(store.address))
+            Ok(RegionStore::new(region, Arc::new(self.kv.clone())).with_store(store))
         }
 
         async fn region_for_key(&self, key: &crate::Key) -> Result<RegionWithLeader> {

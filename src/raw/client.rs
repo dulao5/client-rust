@@ -949,7 +949,7 @@ mod tests {
             .encode_keyspace(keyspace, KeyMode::Raw)
             .into();
         let mut final_region = MockPdClient::region3();
-        final_region.region.start_key.clear();
+        Arc::make_mut(&mut final_region.region).start_key.clear();
         let pd_client = Arc::new(
             MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
                 let req = req.downcast_ref::<kvrpcpb::RawScanRequest>().unwrap();

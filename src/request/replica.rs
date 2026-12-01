@@ -172,6 +172,52 @@ pub(crate) struct SelectedReplica {
     pub(crate) replica_read: bool,
 }
 
+fn for_each_selectable_peer(region: &RegionWithLeader, mut visit: impl FnMut(&metapb::Peer, bool)) {
+    let leader_store_id = region.leader.as_ref().map(|leader| leader.store_id);
+    let mut leader_visited = false;
+
+    // A request to an unreachable cached leader cannot wake a cold Raft
+    // group. Lazily try each data-bearing voter after the cached leader
+    // before invalidating it and going back to PD. Learners and witnesses
+    // cannot campaign and are not useful for cold-region recovery or RR-4
+    // voter reads.
+    for peer in &region.region.peers {
+        if leader_store_id == Some(peer.store_id) {
+            if !leader_visited {
+                if let Some(leader) = &region.leader {
+                    leader_visited = true;
+                    visit(leader, true);
+                }
+            }
+            continue;
+        }
+        if peer.is_witness || peer.role == metapb::PeerRole::Learner as i32 {
+            continue;
+        }
+        visit(peer, false);
+    }
+
+    // Some test doubles construct a RegionWithLeader with `leader: Some(..)` and an empty
+    // `region.peers`; keep the leader selectable in that case too.
+    if !leader_visited {
+        if let Some(leader) = &region.leader {
+            visit(leader, true);
+        }
+    }
+}
+
+fn build_replicas(region: &RegionWithLeader) -> (Vec<Replica>, Option<usize>) {
+    let mut replicas = Vec::with_capacity(region.region.peers.len() + 1);
+    let mut leader_idx = None;
+    for_each_selectable_peer(region, |peer, is_leader| {
+        if is_leader {
+            leader_idx = Some(replicas.len());
+        }
+        replicas.push(Replica::new(peer.clone(), is_leader));
+    });
+    (replicas, leader_idx)
+}
+
 /// Selects target replicas across retry rounds of a single region request.
 ///
 /// In [`ReplicaReadType::Leader`] mode, each round preserves the candidate order:
@@ -203,8 +249,14 @@ pub(crate) struct ReplicaSelector {
     is_read_req: bool,
     replica_read: ReplicaRead,
     replicas: Vec<Replica>,
+    /// Populated eagerly for follower-read modes and lazily in `Leader` mode only if fallback or
+    /// error tracking is needed, keeping happy-path point gets free of `Vec<Replica>` allocations.
+    replicas_initialized: bool,
     leader_idx: Option<usize>,
     current_idx: Option<usize>,
+    fast_leader_attempts: u32,
+    fast_leader_attempted_in_round: bool,
+    fast_leader_selected: bool,
     busy_leader_peer_id: Option<u64>,
     busy_count: u8,
     follower_probe_done: bool,
@@ -233,52 +285,49 @@ impl ReplicaSelector {
         } else {
             ReplicaRead::leader()
         };
-        let leader_store_id = region.leader.as_ref().map(|leader| leader.store_id);
-        let mut replicas = Vec::with_capacity(region.region.peers.len() + 1);
-        let mut leader_idx = None;
-
-        // A request to an unreachable cached leader cannot wake a cold Raft
-        // group. Lazily try each data-bearing voter after the cached leader
-        // before invalidating it and going back to PD. Learners and witnesses
-        // cannot campaign and are not useful for cold-region recovery or RR-4
-        // voter reads.
-        for peer in &region.region.peers {
-            if leader_store_id == Some(peer.store_id) {
-                if leader_idx.is_none() {
-                    if let Some(leader) = &region.leader {
-                        leader_idx = Some(replicas.len());
-                        replicas.push(Replica::new(leader.clone(), true));
-                    }
-                }
-                continue;
-            }
-            if peer.is_witness || peer.role == metapb::PeerRole::Learner as i32 {
-                continue;
-            }
-            replicas.push(Replica::new(peer.clone(), false));
-        }
-
-        // Some test doubles construct a RegionWithLeader with `leader: Some(..)` and an empty
-        // `region.peers`; keep the leader selectable in that case too.
-        if leader_idx.is_none() {
-            if let Some(leader) = &region.leader {
-                leader_idx = Some(replicas.len());
-                replicas.push(Replica::new(leader.clone(), true));
-            }
-        }
+        let (replicas, leader_idx, replicas_initialized) =
+            if replica_read.kind != ReplicaReadType::Leader {
+                let (replicas, leader_idx) = build_replicas(&region);
+                (replicas, leader_idx, true)
+            } else {
+                (Vec::new(), None, false)
+            };
 
         Self {
             region,
             is_read_req,
             replica_read,
             replicas,
+            replicas_initialized,
             leader_idx,
             current_idx: None,
+            fast_leader_attempts: 0,
+            fast_leader_attempted_in_round: false,
+            fast_leader_selected: false,
             busy_leader_peer_id: None,
             busy_count: 0,
             follower_probe_done: false,
             followers_only_round: false,
         }
+    }
+
+    fn ensure_replicas(&mut self) {
+        if self.replicas_initialized {
+            return;
+        }
+        let (mut replicas, leader_idx) = build_replicas(&self.region);
+        if self.fast_leader_attempts > 0 || self.fast_leader_attempted_in_round {
+            if let Some(idx) = leader_idx {
+                replicas[idx].attempts = self.fast_leader_attempts;
+                replicas[idx].attempted_in_round = self.fast_leader_attempted_in_round;
+                if self.fast_leader_selected {
+                    self.current_idx = Some(idx);
+                }
+            }
+        }
+        self.replicas = replicas;
+        self.leader_idx = leader_idx;
+        self.replicas_initialized = true;
     }
 
     pub(crate) fn region(&self) -> &RegionWithLeader {
@@ -302,12 +351,22 @@ impl ReplicaSelector {
 
     /// Deduplicated store IDs of all selectable peers in this region.
     pub(crate) fn store_ids(&self) -> Vec<StoreId> {
-        let mut seen = HashSet::with_capacity(self.replicas.len());
-        let mut ids = Vec::with_capacity(self.replicas.len());
-        for replica in &self.replicas {
-            if seen.insert(replica.peer.store_id) {
-                ids.push(replica.peer.store_id);
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        if self.replicas_initialized {
+            seen.reserve(self.replicas.len());
+            ids.reserve(self.replicas.len());
+            for replica in &self.replicas {
+                if seen.insert(replica.peer.store_id) {
+                    ids.push(replica.peer.store_id);
+                }
             }
+        } else {
+            for_each_selectable_peer(&self.region, |peer, _| {
+                if seen.insert(peer.store_id) {
+                    ids.push(peer.store_id);
+                }
+            });
         }
         ids
     }
@@ -317,6 +376,7 @@ impl ReplicaSelector {
         &mut self,
         mut lookup: impl FnMut(StoreId) -> Vec<metapb::StoreLabel>,
     ) {
+        self.ensure_replicas();
         for replica in &mut self.replicas {
             replica.labels = lookup(replica.peer.store_id);
         }
@@ -324,14 +384,16 @@ impl ReplicaSelector {
 
     /// Whether the cached leader has `flags.deadline` set from a configurable short read timeout.
     pub(crate) fn leader_has_deadline(&self) -> bool {
-        self.leader_idx
-            .is_some_and(|idx| self.replicas[idx].flags.deadline)
+        self.replicas_initialized
+            && self
+                .leader_idx
+                .is_some_and(|idx| self.replicas[idx].flags.deadline)
     }
 
     /// Whether any replica in this selector recorded a configurable short read timeout
     /// (`client-go` `hasDeadlineExceededError`, `replica_selector.go:310-318`).
     pub(crate) fn has_deadline_error(&self) -> bool {
-        self.replicas.iter().any(|replica| replica.flags.deadline)
+        self.replicas_initialized && self.replicas.iter().any(|replica| replica.flags.deadline)
     }
 
     pub(crate) fn in_deadline_failover(&self) -> bool {
@@ -341,6 +403,13 @@ impl ReplicaSelector {
     /// Clear `deadline` flags and reset per-round attempt markers so replicas (and the cached
     /// leader in Leader mode) can be retried with the default timeout once round 1 exhausts.
     pub(crate) fn clear_deadline_for_retry(&mut self) {
+        if !self.replicas_initialized {
+            self.current_idx = None;
+            self.fast_leader_selected = false;
+            self.fast_leader_attempted_in_round = false;
+            self.followers_only_round = false;
+            return;
+        }
         for replica in &mut self.replicas {
             replica.flags.deadline = false;
             replica.flags.server_is_busy = false;
@@ -354,6 +423,13 @@ impl ReplicaSelector {
     /// preserving `not_leader` and `deadline` flags so retries in non-Leader mode can begin a
     /// fresh round after every replica was tried.
     pub(crate) fn reset_round(&mut self) {
+        if !self.replicas_initialized {
+            self.current_idx = None;
+            self.fast_leader_selected = false;
+            self.fast_leader_attempted_in_round = false;
+            self.followers_only_round = false;
+            return;
+        }
         for replica in &mut self.replicas {
             replica.attempted_in_round = false;
             replica.flags.server_is_busy = false;
@@ -365,9 +441,19 @@ impl ReplicaSelector {
     /// Returns `true` if `peer` belongs to this selector's region peer list
     /// (`client-go` `isSamePeer`, `region_cache.go:3176`).
     pub(crate) fn contains_peer(&self, peer: &metapb::Peer) -> bool {
-        self.replicas
-            .iter()
-            .any(|replica| replica.peer.id == peer.id && replica.peer.store_id == peer.store_id)
+        if self.replicas_initialized {
+            self.replicas
+                .iter()
+                .any(|replica| replica.peer.id == peer.id && replica.peer.store_id == peer.store_id)
+        } else {
+            let mut found = false;
+            for_each_selectable_peer(&self.region, |candidate, _| {
+                if candidate.id == peer.id && candidate.store_id == peer.store_id {
+                    found = true;
+                }
+            });
+            found
+        }
     }
 
     /// Returns `true` if `hint` belongs to this region, is reachable, and has not already failed
@@ -378,6 +464,9 @@ impl ReplicaSelector {
         hint: &metapb::Peer,
         mut liveness: impl FnMut(StoreId) -> Liveness,
     ) -> bool {
+        if !self.replicas_initialized {
+            return self.contains_peer(hint) && liveness(hint.store_id) != Liveness::Unreachable;
+        }
         self.replicas
             .iter()
             .find(|replica| replica.peer.id == hint.id && replica.peer.store_id == hint.store_id)
@@ -417,6 +506,13 @@ impl ReplicaSelector {
         &self,
         mut liveness: impl FnMut(StoreId) -> Liveness,
     ) -> bool {
+        if !self.replicas_initialized {
+            return self
+                .region
+                .leader
+                .as_ref()
+                .is_some_and(|leader| liveness(leader.store_id) != Liveness::Unreachable);
+        }
         let Some(idx) = self.leader_idx else {
             return false;
         };
@@ -430,6 +526,10 @@ impl ReplicaSelector {
     pub(crate) fn switch_to_leader_mode(&mut self) {
         self.replica_read = ReplicaRead::leader();
         self.followers_only_round = false;
+        if !self.replicas_initialized {
+            self.fast_leader_attempted_in_round = false;
+            return;
+        }
         if let Some(idx) = self.leader_idx {
             let leader = &mut self.replicas[idx];
             if !leader.flags.deadline && !leader.flags.not_leader {
@@ -444,6 +544,7 @@ impl ReplicaSelector {
     /// Returns `false` when `hint` is not in the region or is disqualified by `deadline` or
     /// `not_leader`.
     pub(crate) fn switch_to_leader_mode_with_hint(&mut self, hint: &metapb::Peer) -> bool {
+        self.ensure_replicas();
         let Some(idx) = self
             .replicas
             .iter()
@@ -460,7 +561,7 @@ impl ReplicaSelector {
             replica.is_leader = i == idx;
         }
         let peer = self.replicas[idx].peer.clone();
-        self.region.leader = Some(peer);
+        self.region.switch_peer(Some(peer));
         self.replicas[idx].attempted_in_round = false;
         self.replicas[idx].flags.server_is_busy = false;
         if leader_changed {
@@ -481,8 +582,31 @@ impl ReplicaSelector {
             self.replicas
                 .iter()
                 .any(|replica| self.is_mixed_candidate(replica, liveness(replica.peer.store_id)))
-        } else {
+        } else if self.replicas_initialized {
             self.select_next_idx_leader(&mut liveness).is_some()
+        } else {
+            let leader_liveness =
+                if !self.followers_only_round && !self.fast_leader_attempted_in_round {
+                    self.region
+                        .leader
+                        .as_ref()
+                        .map(|leader| liveness(leader.store_id))
+                } else {
+                    None
+                };
+            if matches!(leader_liveness, Some(Liveness::Reachable)) {
+                return true;
+            }
+            let mut follower_eligible = false;
+            for_each_selectable_peer(&self.region, |peer, is_leader| {
+                if !follower_eligible
+                    && !is_leader
+                    && liveness(peer.store_id) != Liveness::Unreachable
+                {
+                    follower_eligible = true;
+                }
+            });
+            follower_eligible || matches!(leader_liveness, Some(Liveness::Unknown))
         }
     }
 
@@ -502,8 +626,13 @@ impl ReplicaSelector {
             self.followers_only_round = false;
             return false;
         }
-        for replica in &mut self.replicas {
-            replica.attempted_in_round = false;
+        if self.replicas_initialized {
+            for replica in &mut self.replicas {
+                replica.attempted_in_round = false;
+            }
+        } else {
+            self.fast_leader_selected = false;
+            self.fast_leader_attempted_in_round = false;
         }
         let followers_only =
             !self.follower_probe_done && self.busy_count >= Self::LEADER_BUSY_PROBE_THRESHOLD;
@@ -528,6 +657,23 @@ impl ReplicaSelector {
         &mut self,
         mut liveness: impl FnMut(StoreId) -> Liveness,
     ) -> Option<SelectedReplica> {
+        if !self.replicas_initialized {
+            if !self.followers_only_round && !self.fast_leader_attempted_in_round {
+                if let Some(leader) = &self.region.leader {
+                    if liveness(leader.store_id) == Liveness::Reachable {
+                        self.fast_leader_attempted_in_round = true;
+                        self.fast_leader_attempts = self.fast_leader_attempts.saturating_add(1);
+                        self.fast_leader_selected = true;
+                        return Some(SelectedReplica {
+                            peer: leader.clone(),
+                            is_fallback: false,
+                            replica_read: false,
+                        });
+                    }
+                }
+            }
+            self.ensure_replicas();
+        }
         let idx = if self.is_non_leader_mode() {
             self.select_next_idx_mixed(&mut liveness)?
         } else {
@@ -679,6 +825,7 @@ impl ReplicaSelector {
 
     /// Mark the currently selected replica with `not_leader`.
     pub(crate) fn on_not_leader(&mut self) {
+        self.ensure_replicas();
         if let Some(idx) = self.current_idx {
             self.replicas[idx].flags.not_leader = true;
         }
@@ -691,6 +838,7 @@ impl ReplicaSelector {
         if !self.is_read_req {
             return;
         }
+        self.ensure_replicas();
         if let Some(idx) = self.current_idx {
             self.replicas[idx].flags.deadline = true;
         }
@@ -702,6 +850,7 @@ impl ReplicaSelector {
     /// consecutive-busy counter so the next [`Self::begin_round`] can fire the one-shot follower
     /// probe.
     pub(crate) fn on_server_is_busy(&mut self, estimated_wait_ms: u32) {
+        self.ensure_replicas();
         let Some(idx) = self.current_idx else {
             return;
         };
@@ -740,6 +889,7 @@ impl ReplicaSelector {
     /// `maxReplicaAttemptTime` wall-clock cap (`isExhausted`, `region_request.go:620-628, 713`).
     // go: client-go locate.isLeaderCandidate L2
     pub(crate) fn on_stale_command(&mut self) {
+        self.ensure_replicas();
         let Some(idx) = self.current_idx else {
             return;
         };
@@ -751,6 +901,28 @@ impl ReplicaSelector {
             }
         }
     }
+}
+
+fn fmt_replica_entry(
+    f: &mut fmt::Formatter<'_>,
+    peer: &metapb::Peer,
+    is_leader: bool,
+    attempts: u32,
+    attempted_in_round: bool,
+    flags: ReplicaFlags,
+) -> fmt::Result {
+    write!(
+        f,
+        "{{peer: {}, store: {}, leader: {}, attempts: {}, attempted_in_round: {}, flags: (not_leader={}, deadline={}, server_is_busy={})}}",
+        peer.id,
+        peer.store_id,
+        is_leader,
+        attempts,
+        attempted_in_round,
+        flags.not_leader,
+        flags.deadline,
+        flags.server_is_busy,
+    )
 }
 
 impl fmt::Display for ReplicaSelector {
@@ -769,22 +941,52 @@ impl fmt::Display for ReplicaSelector {
             self.followers_only_round,
             self.busy_count,
         )?;
-        for (idx, replica) in self.replicas.iter().enumerate() {
-            if idx > 0 {
-                f.write_str(", ")?;
+        if self.replicas_initialized {
+            for (idx, replica) in self.replicas.iter().enumerate() {
+                if idx > 0 {
+                    f.write_str(", ")?;
+                }
+                fmt_replica_entry(
+                    f,
+                    &replica.peer,
+                    replica.is_leader,
+                    replica.attempts,
+                    replica.attempted_in_round,
+                    replica.flags,
+                )?;
             }
-            write!(
-                f,
-                "{{peer: {}, store: {}, leader: {}, attempts: {}, attempted_in_round: {}, flags: (not_leader={}, deadline={}, server_is_busy={})}}",
-                replica.peer.id,
-                replica.peer.store_id,
-                replica.is_leader,
-                replica.attempts,
-                replica.attempted_in_round,
-                replica.flags.not_leader,
-                replica.flags.deadline,
-                replica.flags.server_is_busy,
-            )?;
+        } else {
+            let mut idx = 0usize;
+            let mut fmt_err = Ok(());
+            for_each_selectable_peer(&self.region, |peer, is_leader| {
+                if fmt_err.is_err() {
+                    return;
+                }
+                if idx > 0 {
+                    if let Err(err) = f.write_str(", ") {
+                        fmt_err = Err(err);
+                        return;
+                    }
+                }
+                idx += 1;
+                let (attempts, attempted_in_round) = if is_leader {
+                    (
+                        self.fast_leader_attempts,
+                        self.fast_leader_attempted_in_round,
+                    )
+                } else {
+                    (0, false)
+                };
+                fmt_err = fmt_replica_entry(
+                    f,
+                    peer,
+                    is_leader,
+                    attempts,
+                    attempted_in_round,
+                    ReplicaFlags::default(),
+                );
+            });
+            fmt_err?;
         }
         f.write_str("]}")
     }
@@ -1479,5 +1681,36 @@ mod tests {
         assert_eq!(follower_stores.len(), 3);
         let unique: HashSet<u64> = follower_stores.into_iter().collect();
         assert_eq!(unique, HashSet::from([41, 44, 45]));
+    }
+
+    #[test]
+    fn leader_mode_defers_replicas_vec_until_failover_or_error() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44.clone(), p45], Some(p41));
+
+        let mut selector = ReplicaSelector::new_with_mode(region, true, ReplicaRead::leader());
+        assert!(!selector.replicas_initialized);
+        assert_eq!(selector.replicas.capacity(), 0);
+        assert!(selector.contains_peer(&p44));
+        assert!(selector.can_switch_to_leader_hint(&p44, |_| Liveness::Reachable));
+        assert!(selector.can_retry_leader_on_flashback(|_| Liveness::Reachable));
+        assert!(selector.has_untried_candidate(|_| Liveness::Reachable));
+
+        assert!(!selector.begin_round());
+        let first = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(first.peer.store_id, 41);
+        assert!(!selector.replicas_initialized);
+        assert_eq!(selector.replicas.capacity(), 0);
+
+        // Once a timeout/error triggers failover, the full replica list materializes lazily
+        // with the fast leader's attempt state preserved.
+        selector.on_read_timeout();
+        assert!(selector.replicas_initialized);
+        assert!(selector.in_deadline_failover());
+        let fallback = selector.next(|_| Liveness::Reachable).unwrap();
+        assert!(fallback.is_fallback && fallback.replica_read);
+        assert_ne!(fallback.peer.store_id, 41);
     }
 }

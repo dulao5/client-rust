@@ -2964,19 +2964,22 @@ mod tests {
         // The transaction spans primary [1] and secondaries [2] and [3]. Every key
         // starts out in one region; after the simulated split, [2] and [3] live in two.
         fn mock_region(id: u64, start_key: Vec<u8>, end_key: Vec<u8>) -> RegionWithLeader {
-            let mut region = RegionWithLeader::default();
-            region.region.id = id;
-            region.region.start_key = start_key;
-            region.region.end_key = end_key;
-            region.region.region_epoch = Some(metapb::RegionEpoch {
-                conf_ver: 0,
-                version: 1,
-            });
-            region.leader = Some(metapb::Peer {
-                store_id: 41,
-                ..Default::default()
-            });
-            region
+            RegionWithLeader::new(
+                metapb::Region {
+                    id,
+                    start_key,
+                    end_key,
+                    region_epoch: Some(metapb::RegionEpoch {
+                        conf_ver: 0,
+                        version: 1,
+                    }),
+                    ..Default::default()
+                },
+                Some(metapb::Peer {
+                    store_id: 41,
+                    ..Default::default()
+                }),
+            )
         }
 
         let split = Arc::new(AtomicBool::new(false));
