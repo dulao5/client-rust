@@ -11,12 +11,13 @@
 //!   the caller gets a response carrying an `EpochNotMatch` region error, as client-go's
 //!   `genRegionErrorResp` when `GetTiKVRPCContext` returns nil;
 //! - gRPC errors and the region errors client-go retries in place (NotLeader, ServerIsBusy,
-//!   StaleCommand, a `tikv_client_read_timeout` deadline) are retried here, charged to the
-//!   caller's [`Backoff`];
+//!   StaleCommand, ReadIndexNotReady, ProposalInMergingMode, RegionNotInitialized, a
+//!   `tikv_client_read_timeout` deadline) are retried here, charged to the caller's [`Backoff`];
 //! - the region errors client-go hands back (EpochNotMatch, RegionNotFound, KeyNotInRegion,
 //!   StoreNotMatch, unknown ones) update the cache and are returned in the response, so the
 //!   caller re-splits its ranges (`handleCopResponse` backs off `BoRegionMiss` and rebuilds
-//!   the tasks);
+//!   the tasks); terminal ones (RaftEntryTooLarge, MaxTimestampNotSynced, FlashbackInProgress,
+//!   FlashbackNotPrepared) return `Err`;
 //! - the request's lock hints ([`ReadLockHints`]) are attached to every RPC, as
 //!   `NewClientHelper(store, &resolvedLocks, &committedLocks, false)` does.
 //!
@@ -122,7 +123,12 @@ fn epoch_not_match_resp() -> coprocessor::Response {
 
 /// Region errors client-go retries inside `SendReqCtx` (`onRegionError` returning true).
 fn retried_in_place(e: &errorpb::Error) -> bool {
-    e.not_leader.is_some() || e.server_is_busy.is_some() || e.stale_command.is_some()
+    e.not_leader.is_some()
+        || e.server_is_busy.is_some()
+        || e.stale_command.is_some()
+        || e.read_index_not_ready.is_some()
+        || e.proposal_in_merging_mode.is_some()
+        || e.region_not_initialized.is_some()
 }
 
 impl<PdC: PdClient> CopSender<PdC> {
@@ -344,10 +350,11 @@ impl<PdC: PdClient> CopSender<PdC> {
                     continue;
                 }
                 if !retried_in_place(&region_error) {
-                    // Update the cache and hand the error back: the caller re-splits.
+                    // Update the cache (or propagate terminal errors such as FlashbackInProgress)
+                    // and hand retriable split errors back so the caller re-splits.
                     let _ =
                         handle_region_error(self.pd_client.clone(), &region_error, region_store)
-                            .await;
+                            .await?;
                     resp.region_error = Some(region_error);
                     return Ok(CopSendResult { resp, rpc_ctx });
                 }
@@ -701,6 +708,7 @@ mod tests {
         regions_by_key: Mutex<Vec<crate::region::RegionWithLeader>>,
         get_region_by_key_calls: AtomicUsize,
         get_region_by_id_calls: AtomicUsize,
+        get_store_calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -752,6 +760,7 @@ mod tests {
         }
 
         async fn get_store(self: Arc<Self>, id: crate::region::StoreId) -> Result<metapb::Store> {
+            self.get_store_calls.fetch_add(1, Ordering::SeqCst);
             Ok(metapb::Store {
                 id,
                 address: format!("10.0.0.{id}:20160"),
@@ -903,6 +912,7 @@ mod tests {
             regions_by_key: Mutex::new(vec![r470.clone(), r471.clone()]),
             get_region_by_key_calls: AtomicUsize::new(0),
             get_region_by_id_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
         });
         let kv_calls = Arc::new(AtomicUsize::new(0));
         let kv_calls_hook = kv_calls.clone();
@@ -994,6 +1004,7 @@ mod tests {
             regions_by_key: Mutex::new(vec![r470.clone()]),
             get_region_by_key_calls: AtomicUsize::new(0),
             get_region_by_id_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
         });
         let kv_calls = Arc::new(AtomicUsize::new(0));
         let kv_calls_hook = kv_calls.clone();
@@ -1041,5 +1052,459 @@ mod tests {
         assert!(res.rpc_ctx.is_none());
         assert_eq!(kv_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CopRr1ErrKind {
+        ReadIndexNotReady,
+        ProposalInMergingMode,
+        RegionNotInitialized,
+        KeyNotInRegion,
+        FlashbackInProgress,
+        FlashbackNotPrepared,
+    }
+
+    impl CopRr1ErrKind {
+        fn to_errorpb(self, msg: &str) -> errorpb::Error {
+            let mut err = errorpb::Error {
+                message: msg.to_owned(),
+                ..Default::default()
+            };
+            match self {
+                Self::ReadIndexNotReady => err.read_index_not_ready = Some(Default::default()),
+                Self::ProposalInMergingMode => {
+                    err.proposal_in_merging_mode = Some(Default::default())
+                }
+                Self::RegionNotInitialized => err.region_not_initialized = Some(Default::default()),
+                Self::KeyNotInRegion => err.key_not_in_region = Some(Default::default()),
+                Self::FlashbackInProgress => {
+                    err.flashback_in_progress = Some(errorpb::FlashbackInProgress {
+                        region_id: 470,
+                        flashback_start_ts: 42,
+                    });
+                }
+                Self::FlashbackNotPrepared => {
+                    err.flashback_not_prepared =
+                        Some(errorpb::FlashbackNotPrepared { region_id: 470 });
+                }
+            }
+            err
+        }
+
+        fn expected_backoff_type(self) -> BackoffType {
+            match self {
+                Self::ReadIndexNotReady | Self::ProposalInMergingMode => {
+                    BackoffType::RegionScheduling
+                }
+                Self::RegionNotInitialized => BackoffType::RegionNotInitialized,
+                Self::KeyNotInRegion | Self::FlashbackInProgress | Self::FlashbackNotPrepared => {
+                    BackoffType::RegionMiss
+                }
+            }
+        }
+
+        fn matches_errorpb(self, err: &errorpb::Error) -> bool {
+            match self {
+                Self::ReadIndexNotReady => err.read_index_not_ready.is_some(),
+                Self::ProposalInMergingMode => err.proposal_in_merging_mode.is_some(),
+                Self::RegionNotInitialized => err.region_not_initialized.is_some(),
+                Self::KeyNotInRegion => err.key_not_in_region.is_some(),
+                Self::FlashbackInProgress => err.flashback_in_progress.is_some(),
+                Self::FlashbackNotPrepared => err.flashback_not_prepared.is_some(),
+            }
+        }
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    fn cop_backoff_metric_samples(label: &str) -> u64 {
+        prometheus::gather()
+            .iter()
+            .find(|f| f.get_name() == "tidb_tikvclient_backoff_seconds")
+            .and_then(|f| {
+                f.get_metric().iter().find(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == "type" && l.get_value() == label)
+                })
+            })
+            .map_or(0, |m| m.get_histogram().get_sample_count())
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    fn cop_region_err_metric_count(err_type: &str, store_id: &str) -> u64 {
+        prometheus::gather()
+            .iter()
+            .find(|f| f.get_name() == "tidb_tikvclient_region_err_total")
+            .and_then(|f| {
+                f.get_metric().iter().find(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == "type" && l.get_value() == err_type)
+                        && m.get_label()
+                            .iter()
+                            .any(|l| l.get_name() == "store" && l.get_value() == store_id)
+                })
+            })
+            .map_or(0, |m| m.get_counter().get_value() as u64)
+    }
+
+    #[rstest::rstest]
+    #[case(
+        CopRr1ErrKind::ReadIndexNotReady,
+        1510,
+        "regionScheduling",
+        "read_index_not_ready"
+    )]
+    #[case(
+        CopRr1ErrKind::ProposalInMergingMode,
+        1510,
+        "regionScheduling",
+        "proposal_in_merging_mode"
+    )]
+    #[case(
+        CopRr1ErrKind::RegionNotInitialized,
+        2022,
+        "",
+        "region_not_initialized"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_in_place_region_errors_retry_without_invalidating_region_or_store(
+        #[case] kind: CopRr1ErrKind,
+        #[case] expected_sleep_ms: u64,
+        #[case] _metric_bo_label: &str,
+        #[case] _metric_err_label: &str,
+    ) {
+        let r470 = make_region(470, vec![], vec![20], 1, 41);
+        let mock_pd = Arc::new(CachedMockPd {
+            regions_by_key: Mutex::new(vec![r470.clone()]),
+            get_region_by_key_calls: AtomicUsize::new(0),
+            get_region_by_id_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let kv_calls_hook = kv_calls.clone();
+        let marker = format!("cop-rr1-in-place-{kind:?}");
+        let marker_hook = marker.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |_req: &dyn Any| {
+            if kv_calls_hook.fetch_add(1, Ordering::SeqCst) < 10 {
+                region_err(kind.to_errorpb(&marker_hook))
+            } else {
+                ok("cop-ok")
+            }
+        });
+        let pd_client = Arc::new(RegionCachePdClient {
+            cache: crate::region_cache::RegionCache::new(mock_pd.clone()),
+            kv,
+        });
+        let sender =
+            CopSender::new(pd_client.clone(), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        let mut backoff = Backoff::time_budget(20_000).start();
+        let locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        assert_eq!(locs[0].ver_id, r470.ver_id());
+
+        #[cfg(feature = "client-go-metrics")]
+        let (bo_before, err_before) = {
+            metrics::register();
+            (
+                cop_backoff_metric_samples(_metric_bo_label),
+                cop_region_err_metric_count(_metric_err_label, "41"),
+            )
+        };
+        let log_start = crate::util::log::test_logger::checkpoint();
+        let start = tokio::time::Instant::now();
+
+        let res = sender
+            .send(
+                &mut backoff,
+                &r470.ver_id(),
+                coprocessor::Request::default(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"cop-ok");
+        assert!(res.resp.region_error.is_none());
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 11);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backoff.total_sleep_ms(), expected_sleep_ms);
+        assert_eq!(start.elapsed(), Duration::from_millis(expected_sleep_ms));
+
+        let retry_logs: Vec<_> = crate::util::log::test_logger::since(log_start)
+            .into_iter()
+            .filter(|r| {
+                r.level == log::Level::Debug
+                    && r.message == "retry later"
+                    && r.kv("error").is_some_and(|e| e.contains(&marker))
+            })
+            .collect();
+        assert_eq!(retry_logs.len(), 10);
+        assert!(retry_logs
+            .iter()
+            .all(|r| r.kv("type") == Some(kind.expected_backoff_type().go_config())));
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            assert!(cop_backoff_metric_samples(_metric_bo_label) >= bo_before + 10);
+            assert!(cop_region_err_metric_count(_metric_err_label, "41") >= err_before + 10);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(CopRr1ErrKind::ReadIndexNotReady)]
+    #[case(CopRr1ErrKind::ProposalInMergingMode)]
+    #[case(CopRr1ErrKind::RegionNotInitialized)]
+    #[tokio::test(start_paused = true)]
+    async fn test_in_place_region_errors_exhaust_budget_cleanly(#[case] kind: CopRr1ErrKind) {
+        let r470 = make_region(470, vec![], vec![20], 1, 41);
+        let mock_pd = Arc::new(CachedMockPd {
+            regions_by_key: Mutex::new(vec![r470.clone()]),
+            get_region_by_key_calls: AtomicUsize::new(0),
+            get_region_by_id_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let kv_calls_hook = kv_calls.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |_req: &dyn Any| {
+            kv_calls_hook.fetch_add(1, Ordering::SeqCst);
+            region_err(kind.to_errorpb("cop-exhaust"))
+        });
+        let pd_client = Arc::new(RegionCachePdClient {
+            cache: crate::region_cache::RegionCache::new(mock_pd.clone()),
+            kv,
+        });
+        let sender =
+            CopSender::new(pd_client.clone(), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        let mut backoff = Backoff::time_budget(10).start();
+        let locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        let err = sender
+            .send(
+                &mut backoff,
+                &locs[0].ver_id,
+                coprocessor::Request::default(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            Error::BackoffExhausted {
+                kind: exhausted_kind,
+                last,
+            } => {
+                assert_eq!(exhausted_kind, kind.expected_backoff_type());
+                assert!(
+                    matches!(*last, Error::RegionError(ref re) if kind.matches_errorpb(re)),
+                    "unexpected last error: {last:?}"
+                );
+            }
+            other => panic!("expected BackoffExhausted, got {other:?}"),
+        }
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(backoff.total_sleep_ms(), 14);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_key_not_in_region_invalidates_region_only_and_hands_back_for_region_miss_backoff()
+    {
+        let r470 = make_region(470, vec![], vec![10], 1, 41);
+        let updated_r470 = make_region(470, vec![], vec![20], 2, 41);
+        let mock_pd = Arc::new(CachedMockPd {
+            regions_by_key: Mutex::new(vec![r470.clone()]),
+            get_region_by_key_calls: AtomicUsize::new(0),
+            get_region_by_id_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let kv_calls_hook = kv_calls.clone();
+        let marker = "cop-key-not-in-region";
+        let kv = MockKvClient::with_dispatch_hook(move |_req: &dyn Any| {
+            if kv_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                region_err(CopRr1ErrKind::KeyNotInRegion.to_errorpb(marker))
+            } else {
+                ok("reloaded")
+            }
+        });
+        let pd_client = Arc::new(RegionCachePdClient {
+            cache: crate::region_cache::RegionCache::new(mock_pd.clone()),
+            kv,
+        });
+        let sender =
+            CopSender::new(pd_client.clone(), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        let mut backoff = Backoff::time_budget(20_000).start();
+        let locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        assert_eq!(locs[0].ver_id, r470.ver_id());
+
+        // PD now serves the updated region boundaries.
+        *mock_pd.regions_by_key.lock().unwrap() = vec![updated_r470.clone()];
+
+        #[cfg(feature = "client-go-metrics")]
+        let (bo_before, err_before) = {
+            metrics::register();
+            (
+                cop_backoff_metric_samples("regionMiss"),
+                cop_region_err_metric_count("key_not_in_region", "41"),
+            )
+        };
+        let log_start = crate::util::log::test_logger::checkpoint();
+        let start = tokio::time::Instant::now();
+
+        let res = sender
+            .send(
+                &mut backoff,
+                &r470.ver_id(),
+                coprocessor::Request::default(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let region_err = res.resp.region_error.expect("region error handed back");
+        assert!(region_err.key_not_in_region.is_some());
+        // `CopSender::send` itself returns `(false, nil)`-equivalent without sleeping so the
+        // outer `handleCopResponse` caller performs a single `BoRegionMiss` sleep before relocating.
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r470.ver_id())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
+
+        // `handle_region_error` returns `Ok(false)` on `KeyNotInRegion` (never `Ok(true)`).
+        let region_store = pd_client
+            .clone()
+            .map_region_to_store(r470.clone())
+            .await
+            .unwrap();
+        let resolved = handle_region_error(
+            pd_client.clone(),
+            &CopRr1ErrKind::KeyNotInRegion.to_errorpb("direct-check"),
+            region_store,
+        )
+        .await
+        .unwrap();
+        assert!(!resolved, "KeyNotInRegion must return Ok(false)");
+
+        // Outer caller (`handleCopResponse`) sleeps `RegionMiss` before re-locating and resending.
+        CopSender::<RegionCachePdClient>::backoff(
+            &mut backoff,
+            BackoffType::RegionMiss,
+            Error::RegionError(Box::new(region_err)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backoff.total_sleep_ms(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert!(start.elapsed() > Duration::ZERO);
+
+        let fresh_locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        assert_eq!(fresh_locs[0].ver_id, updated_r470.ver_id());
+        let ok_res = sender
+            .send(
+                &mut backoff,
+                &fresh_locs[0].ver_id,
+                coprocessor::Request::default(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.resp.data, b"reloaded");
+        assert!(ok_res.resp.region_error.is_none());
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backoff.total_sleep_ms(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+
+        let records = crate::util::log::test_logger::since(log_start);
+        assert!(
+            records.iter().any(|r| r.level == log::Level::Debug
+                && r.message == "retry later"
+                && r.kv("type") == Some("regionMiss")
+                && r.kv("error").is_some_and(|e| e.contains(marker))),
+            "KeyNotInRegion caller backoff should log retry later with type=regionMiss"
+        );
+        assert!(
+            records.iter().any(|r| r.level == log::Level::Error
+                && r.message == "tikv reports KeyNotInRegion"
+                && r.kv("error").is_some_and(|e| e.contains(marker))),
+            "KeyNotInRegion should log an error record"
+        );
+        #[cfg(feature = "client-go-metrics")]
+        {
+            assert!(cop_backoff_metric_samples("regionMiss") > bo_before);
+            assert!(cop_region_err_metric_count("key_not_in_region", "41") > err_before);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(CopRr1ErrKind::FlashbackInProgress)]
+    #[case(CopRr1ErrKind::FlashbackNotPrepared)]
+    #[tokio::test(start_paused = true)]
+    async fn test_flashback_errors_fail_immediately(#[case] kind: CopRr1ErrKind) {
+        let r470 = make_region(470, vec![], vec![20], 1, 41);
+        let mock_pd = Arc::new(CachedMockPd {
+            regions_by_key: Mutex::new(vec![r470.clone()]),
+            get_region_by_key_calls: AtomicUsize::new(0),
+            get_region_by_id_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let kv_calls_hook = kv_calls.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |_req: &dyn Any| {
+            kv_calls_hook.fetch_add(1, Ordering::SeqCst);
+            region_err(kind.to_errorpb("cop-flashback"))
+        });
+        let pd_client = Arc::new(RegionCachePdClient {
+            cache: crate::region_cache::RegionCache::new(mock_pd.clone()),
+            kv,
+        });
+        let sender =
+            CopSender::new(pd_client.clone(), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        let mut backoff = Backoff::time_budget(20_000).start();
+        let locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let err = sender
+            .send(
+                &mut backoff,
+                &locs[0].ver_id,
+                coprocessor::Request::default(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::RegionError(ref re) if kind.matches_errorpb(re)),
+            "expected immediate RegionError, got {err:?}"
+        );
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

@@ -453,7 +453,7 @@ pub enum BackoffType {
     TikvLockFast,
     /// `BoRegionMiss`: region errors that need a region reload.
     RegionMiss,
-    /// `BoRegionScheduling`: a region without a reachable leader.
+    /// `BoRegionScheduling`: a region without a reachable leader or splitting/merging.
     RegionScheduling,
     /// `BoTiKVServerBusy` (label `serverBusy`).
     ServerBusy,
@@ -461,15 +461,18 @@ pub enum BackoffType {
     StaleCommand,
     /// `BoTxnNotFound`, whose metric is client-go's `BackoffHistogramEmpty` (label `""`).
     TxnNotFound,
+    /// `BoMaxRegionNotInitialized`, whose metric is client-go's `BackoffHistogramEmpty` (label `""`).
+    RegionNotInitialized,
 }
 
-pub(crate) const BACKOFF_COUNT: usize = BackoffType::TxnNotFound as usize + 1;
+pub(crate) const BACKOFF_COUNT: usize = BackoffType::RegionNotInitialized as usize + 1;
 
 impl BackoffType {
     /// client-go's config name (`config/retry/config.go:122-140`), which TiDB maps to an error:
     /// `tikvRPC` → `ErrTiKVServerTimeout`, `regionMiss` / `regionScheduling` →
-    /// `ErrRegionUnavailable`, `tikvServerBusy` → `ErrTiKVServerBusy`, `staleCommand` →
-    /// `ErrTiKVStaleCommand`, `txnLockFast` / `txnNotFound` → `ErrResolveLockTimeout`.
+    /// `ErrRegionUnavailable`, `regionNotInitialized` → `ErrRegionNotInitialized`,
+    /// `tikvServerBusy` → `ErrTiKVServerBusy`, `staleCommand` → `ErrTiKVStaleCommand`,
+    /// `txnLockFast` / `txnNotFound` → `ErrResolveLockTimeout`.
     pub fn go_config(self) -> &'static str {
         match self {
             BackoffType::TikvRpc => "tikvRPC",
@@ -479,6 +482,7 @@ impl BackoffType {
             BackoffType::ServerBusy => "tikvServerBusy",
             BackoffType::StaleCommand => "staleCommand",
             BackoffType::TxnNotFound => "txnNotFound",
+            BackoffType::RegionNotInitialized => "regionNotInitialized",
         }
     }
 
@@ -490,6 +494,7 @@ impl BackoffType {
         BackoffType::ServerBusy,
         BackoffType::StaleCommand,
         BackoffType::TxnNotFound,
+        BackoffType::RegionNotInitialized,
     ];
 }
 const BACKOFF_LABELS: [&str; BACKOFF_COUNT] = [
@@ -499,6 +504,7 @@ const BACKOFF_LABELS: [&str; BACKOFF_COUNT] = [
     "regionScheduling",
     "serverBusy",
     "staleCommand",
+    "",
     "",
 ];
 
@@ -525,8 +531,13 @@ pub(crate) fn backoff_type_for_region_error(e: &errorpb::Error) -> BackoffType {
         BackoffType::ServerBusy
     } else if e.stale_command.is_some() {
         BackoffType::StaleCommand
-    } else if e.not_leader.as_ref().is_some_and(|nl| nl.leader.is_none()) {
+    } else if e.not_leader.as_ref().is_some_and(|nl| nl.leader.is_none())
+        || e.read_index_not_ready.is_some()
+        || e.proposal_in_merging_mode.is_some()
+    {
         BackoffType::RegionScheduling
+    } else if e.region_not_initialized.is_some() {
+        BackoffType::RegionNotInitialized
     } else {
         BackoffType::RegionMiss
     }
@@ -981,6 +992,63 @@ mod tests {
         assert_eq!(region_error_label(&e), "deadline_exceeded");
         assert_eq!(backoff_type_for_region_error(&e), BackoffType::ServerBusy);
         assert_eq!(region_error_label(&errorpb::Error::default()), "unknown");
+
+        let e = errorpb::Error {
+            read_index_not_ready: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(region_error_label(&e), "read_index_not_ready");
+        assert_eq!(
+            backoff_type_for_region_error(&e),
+            BackoffType::RegionScheduling
+        );
+
+        let e = errorpb::Error {
+            proposal_in_merging_mode: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(region_error_label(&e), "proposal_in_merging_mode");
+        assert_eq!(
+            backoff_type_for_region_error(&e),
+            BackoffType::RegionScheduling
+        );
+
+        let e = errorpb::Error {
+            region_not_initialized: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(region_error_label(&e), "region_not_initialized");
+        assert_eq!(
+            backoff_type_for_region_error(&e),
+            BackoffType::RegionNotInitialized
+        );
+        assert_eq!(
+            BackoffType::RegionNotInitialized.go_config(),
+            "regionNotInitialized"
+        );
+        assert_eq!(
+            BackoffType::RegionScheduling.go_config(),
+            "regionScheduling"
+        );
+
+        let e = errorpb::Error {
+            key_not_in_region: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(region_error_label(&e), "key_not_in_region");
+        assert_eq!(backoff_type_for_region_error(&e), BackoffType::RegionMiss);
+
+        let e = errorpb::Error {
+            flashback_in_progress: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(region_error_label(&e), "flashback_in_progress");
+
+        let e = errorpb::Error {
+            flashback_not_prepared: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(region_error_label(&e), "flashback_not_prepared");
     }
 
     #[cfg(feature = "client-go-metrics")]
@@ -998,6 +1066,8 @@ mod tests {
         pd_cmd(PdCmd::Tso, Duration::from_micros(200), true);
         pd_cmd(PdCmd::GetPrevRegion, Duration::from_micros(150), true);
         tso_wait(Duration::ZERO, Duration::from_micros(100));
+        backoff(BackoffType::RegionScheduling, Duration::from_millis(2));
+        backoff(BackoffType::RegionNotInitialized, Duration::from_millis(4));
         let families = prometheus::gather();
         let find = |name: &str| families.iter().find(|f| f.get_name() == name);
         for name in [
@@ -1049,5 +1119,17 @@ mod tests {
                 && m.get_histogram().get_sample_count() >= 1
         });
         assert!(has_get_prev, "get_prev_region histogram sample missing");
+
+        let bo_family = find("tidb_tikvclient_backoff_seconds").unwrap();
+        let has_bo_label = |val: &str| {
+            bo_family.get_metric().iter().any(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.get_name() == "type" && l.get_value() == val)
+                    && m.get_histogram().get_sample_count() >= 1
+            })
+        };
+        assert!(has_bo_label("regionScheduling"));
+        assert!(has_bo_label(""));
     }
 }

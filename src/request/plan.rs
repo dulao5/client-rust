@@ -1100,7 +1100,7 @@ where
         context: RetryContext<PdC>,
         plan: P,
         region: RegionWithLeader,
-        backoff: Backoff,
+        mut backoff: Backoff,
         candidate_state: CandidateState,
         followers_only: bool,
         response: CandidateResponse<P::Result>,
@@ -1166,6 +1166,39 @@ where
                 )
                 .await;
             }
+        }
+
+        if context.terminal_on_undetermined && error.undetermined_result.is_some() {
+            return ShardStep::Done(Err(Error::RegionError(Box::new(error))));
+        }
+
+        if error.read_index_not_ready.is_some()
+            || error.proposal_in_merging_mode.is_some()
+            || error.region_not_initialized.is_some()
+        {
+            return match retry_on_region_error(
+                context.pd_client.clone(),
+                &mut backoff,
+                error,
+                region_store,
+                false,
+                || {
+                    warn!(
+                        plan = plan.label(),
+                        region:? = region_ver_id;
+                        "giving up after exhausting retries on region error"
+                    );
+                },
+            )
+            .await
+            {
+                Ok(()) => ShardStep::Again {
+                    plan,
+                    backoff,
+                    candidate_state,
+                },
+                Err(err) => ShardStep::Done(Err(err)),
+            };
         }
 
         ShardStep::Done(
@@ -1252,6 +1285,13 @@ where
     }
 }
 
+fn is_terminal_region_error(e: &errorpb::Error) -> bool {
+    e.raft_entry_too_large.is_some()
+        || e.max_timestamp_not_synced.is_some()
+        || e.flashback_in_progress.is_some()
+        || e.flashback_not_prepared.is_some()
+}
+
 /// Handle a region error and sleep using `backoff` unless the error was resolved immediately
 /// (e.g. a `NotLeader` carrying a valid leader hint) and `force_sleep` is `false`.
 pub(crate) async fn retry_on_region_error<PdC: PdClient>(
@@ -1262,6 +1302,10 @@ pub(crate) async fn retry_on_region_error<PdC: PdClient>(
     force_sleep: bool,
     on_exhausted: impl FnOnce(),
 ) -> Result<()> {
+    if is_terminal_region_error(&error) {
+        let _ = handle_region_error(pd_client, &error, region_store).await?;
+        return Ok(());
+    }
     let backoff_type = metrics::backoff_type_for_region_error(&error);
     let Some(step) = backoff.next_step(backoff_type, None) else {
         on_exhausted();
@@ -1318,8 +1362,23 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         Ok(false)
     } else if let Some(epoch_not_match) = &e.epoch_not_match {
         on_region_epoch_not_match(pd_client.clone(), region_store, epoch_not_match.clone()).await
+    } else if e.key_not_in_region.is_some() {
+        // client-go `region_request.go:1910-1914`: log error, invalidate region cache only
+        // (keep store cache and connection intact), and return `Ok(false)` so
+        // `retry_on_region_error` / outer callers sleep with `BoRegionMiss` before relocating
+        // (`snapshot.go:557-568,858-868`, `scan.go:274-287`, TiDB `coprocessor.go:1556/1703`).
+        error!(region:? = ver_id, error:? = e; "tikv reports KeyNotInRegion");
+        pd_client.invalidate_region_cache(ver_id).await;
+        Ok(false)
     } else if e.stale_command.is_some() || e.region_not_found.is_some() {
         pd_client.invalidate_region_cache(ver_id).await;
+        Ok(false)
+    } else if e.read_index_not_ready.is_some()
+        || e.proposal_in_merging_mode.is_some()
+        || e.region_not_initialized.is_some()
+    {
+        // client-go `region_request.go:2013-2051`: region is splitting/merging or peer not yet
+        // initialized; back off and retry the same peer without invalidating region or store.
         Ok(false)
     } else if e.undetermined_result.is_some() {
         // The apply outcome is UNKNOWN (a raft timeout, errorpb.UndeterminedResult).
@@ -1335,7 +1394,14 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         // cached leader remains valid; the caller applies the normal Region
         // backoff and may run the one-shot follower probe for ServerIsBusy(0).
         Ok(false)
-    } else if e.raft_entry_too_large.is_some() || e.max_timestamp_not_synced.is_some() {
+    } else if is_terminal_region_error(e) {
+        // `client-go` (`region_request.go:1870-1897`) fails immediately without invalidating
+        // caches or backing off on Leader-mode `FlashbackInProgress` / `FlashbackNotPrepared`,
+        // formatting `"region %d is in flashback progress, FlashbackStartTS is %d"` /
+        // `"region %d is not prepared for the flashback"` (surfaced as MySQL 1105 in TiDB).
+        // Downstream `tidb-rs` (`driver/error.rs`) maps `Error::RegionError` and should
+        // format these two variants accordingly instead of falling through to
+        // `RegionUnavailable`.
         Err(Error::RegionError(Box::new(e.clone())))
     } else {
         debug!(
@@ -2935,5 +3001,766 @@ mod test {
             "resolved region error should not be in error history: {:?}",
             warn_rec.message
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Rr1RegionErrKind {
+        ReadIndexNotReady,
+        ProposalInMergingMode,
+        RegionNotInitialized,
+        KeyNotInRegion,
+        FlashbackInProgress,
+        FlashbackNotPrepared,
+    }
+
+    impl Rr1RegionErrKind {
+        fn to_errorpb(self, msg: &str) -> errorpb::Error {
+            let mut err = errorpb::Error {
+                message: msg.to_owned(),
+                ..Default::default()
+            };
+            match self {
+                Self::ReadIndexNotReady => {
+                    err.read_index_not_ready = Some(Default::default());
+                }
+                Self::ProposalInMergingMode => {
+                    err.proposal_in_merging_mode = Some(Default::default());
+                }
+                Self::RegionNotInitialized => {
+                    err.region_not_initialized = Some(Default::default());
+                }
+                Self::KeyNotInRegion => {
+                    err.key_not_in_region = Some(Default::default());
+                }
+                Self::FlashbackInProgress => {
+                    err.flashback_in_progress = Some(errorpb::FlashbackInProgress {
+                        region_id: 1,
+                        flashback_start_ts: 42,
+                    });
+                }
+                Self::FlashbackNotPrepared => {
+                    err.flashback_not_prepared =
+                        Some(errorpb::FlashbackNotPrepared { region_id: 1 });
+                }
+            }
+            err
+        }
+
+        fn expected_backoff_type(self) -> BackoffType {
+            match self {
+                Self::ReadIndexNotReady | Self::ProposalInMergingMode => {
+                    BackoffType::RegionScheduling
+                }
+                Self::RegionNotInitialized => BackoffType::RegionNotInitialized,
+                Self::KeyNotInRegion => BackoffType::RegionMiss,
+                Self::FlashbackInProgress | Self::FlashbackNotPrepared => BackoffType::RegionMiss,
+            }
+        }
+
+        fn matches_errorpb(self, err: &errorpb::Error) -> bool {
+            match self {
+                Self::ReadIndexNotReady => err.read_index_not_ready.is_some(),
+                Self::ProposalInMergingMode => err.proposal_in_merging_mode.is_some(),
+                Self::RegionNotInitialized => err.region_not_initialized.is_some(),
+                Self::KeyNotInRegion => err.key_not_in_region.is_some(),
+                Self::FlashbackInProgress => err.flashback_in_progress.is_some(),
+                Self::FlashbackNotPrepared => err.flashback_not_prepared.is_some(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MultiRegionReadKind {
+        Get,
+        BatchGet,
+    }
+
+    struct PlanCacheRetryPd {
+        regions: std::sync::Mutex<Vec<RegionWithLeader>>,
+        get_region_calls: AtomicUsize,
+        get_store_calls: AtomicUsize,
+    }
+
+    impl PlanCacheRetryPd {
+        fn new(regions: Vec<RegionWithLeader>) -> Self {
+            Self {
+                regions: std::sync::Mutex::new(regions),
+                get_region_calls: AtomicUsize::new(0),
+                get_store_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::pd::RetryClientTrait for PlanCacheRetryPd {
+        async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+            self.get_region_calls.fetch_add(1, Ordering::SeqCst);
+            let k: crate::Key = key.clone().into();
+            self.regions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.contains(&k))
+                .cloned()
+                .ok_or(Error::RegionForKeyNotFound { key })
+        }
+
+        async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+            Err(Error::RegionForKeyNotFound { key })
+        }
+
+        async fn get_region_by_id(
+            self: Arc<Self>,
+            region_id: crate::region::RegionId,
+        ) -> Result<RegionWithLeader> {
+            self.regions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.id() == region_id)
+                .cloned()
+                .ok_or(Error::RegionNotFoundInResponse { region_id })
+        }
+
+        async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
+            self.get_store_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(metapb::Store {
+                id,
+                address: format!("store-{id}"),
+                ..Default::default()
+            })
+        }
+
+        async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+            Ok(Timestamp::default())
+        }
+
+        async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
+            Ok(Timestamp::default())
+        }
+
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn load_keyspace(
+            &self,
+            _keyspace: &str,
+        ) -> Result<crate::proto::keyspacepb::KeyspaceMeta> {
+            unreachable!()
+        }
+    }
+
+    struct PlanCachePdClient {
+        retry: Arc<PlanCacheRetryPd>,
+        cache: crate::region_cache::RegionCache<PlanCacheRetryPd>,
+        kv: crate::mock::MockKvClient,
+    }
+
+    impl PlanCachePdClient {
+        fn new(regions: Vec<RegionWithLeader>, kv: crate::mock::MockKvClient) -> Arc<Self> {
+            let retry = Arc::new(PlanCacheRetryPd::new(regions));
+            let cache = crate::region_cache::RegionCache::new(retry.clone());
+            Arc::new(Self { retry, cache, kv })
+        }
+    }
+
+    #[async_trait]
+    impl PdClient for PlanCachePdClient {
+        type KvClient = crate::mock::MockKvClient;
+
+        async fn map_region_to_store(
+            self: Arc<Self>,
+            region: RegionWithLeader,
+        ) -> Result<RegionStore> {
+            let store_id = region.get_store_id()?;
+            let store = self.cache.get_store_by_id(store_id).await?;
+            Ok(RegionStore::new(region, Arc::new(self.kv.clone()))
+                .with_store_address(store.address))
+        }
+
+        async fn region_for_key(&self, key: &crate::Key) -> Result<RegionWithLeader> {
+            self.cache.get_region_by_key(key).await
+        }
+
+        async fn region_for_end_key(&self, end_key: &crate::Key) -> Result<RegionWithLeader> {
+            self.cache.get_region_by_end_key(end_key).await
+        }
+
+        async fn region_for_id(&self, id: crate::region::RegionId) -> Result<RegionWithLeader> {
+            self.cache.get_region_by_id(id).await
+        }
+
+        async fn all_stores(&self) -> Result<Vec<Store>> {
+            Ok(vec![Store::new(Arc::new(self.kv.clone()))])
+        }
+
+        async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+            Ok(Timestamp::default())
+        }
+
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn load_keyspace(
+            &self,
+            _keyspace: &str,
+        ) -> Result<crate::proto::keyspacepb::KeyspaceMeta> {
+            unreachable!()
+        }
+
+        async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()> {
+            self.cache.update_leader(ver_id, leader).await
+        }
+
+        async fn invalidate_region_cache(&self, ver_id: RegionVerId) {
+            self.cache.invalidate_region_cache(ver_id).await;
+        }
+
+        async fn invalidate_store_cache(&self, store_id: StoreId) {
+            self.cache.invalidate_store_cache(store_id).await;
+        }
+    }
+
+    fn rr1_region(
+        id: u64,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        version: u64,
+        store_id: u64,
+    ) -> RegionWithLeader {
+        let peer = metapb::Peer {
+            id: id * 10,
+            store_id,
+            ..Default::default()
+        };
+        RegionWithLeader::new(
+            metapb::Region {
+                id,
+                start_key,
+                end_key,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version,
+                }),
+                peers: vec![peer.clone()],
+                ..Default::default()
+            },
+            Some(peer),
+        )
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    fn backoff_metric_samples(label: &str) -> u64 {
+        prometheus::gather()
+            .iter()
+            .find(|f| f.get_name() == "tidb_tikvclient_backoff_seconds")
+            .and_then(|f| {
+                f.get_metric().iter().find(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == "type" && l.get_value() == label)
+                })
+            })
+            .map_or(0, |m| m.get_histogram().get_sample_count())
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    fn region_err_metric_count(err_type: &str, store_id: &str) -> u64 {
+        prometheus::gather()
+            .iter()
+            .find(|f| f.get_name() == "tidb_tikvclient_region_err_total")
+            .and_then(|f| {
+                f.get_metric().iter().find(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.get_name() == "type" && l.get_value() == err_type)
+                        && m.get_label()
+                            .iter()
+                            .any(|l| l.get_name() == "store" && l.get_value() == store_id)
+                })
+            })
+            .map_or(0, |m| m.get_counter().get_value() as u64)
+    }
+
+    async fn run_multi_region_read(
+        pd_client: Arc<PlanCachePdClient>,
+        read_kind: MultiRegionReadKind,
+        bo: Backoff,
+        read_timeout: Option<Duration>,
+    ) -> Result<Vec<u8>> {
+        match read_kind {
+            MultiRegionReadKind::Get => {
+                let req = crate::transaction::lowering::new_get_request(
+                    vec![2u8].into(),
+                    Timestamp::from_version(100),
+                );
+                let plan = crate::request::PlanBuilder::new(pd_client, Keyspace::Disable, req)
+                    .read_timeout(read_timeout, false)
+                    .retry_multi_region(bo)
+                    .merge(CollectSingle)
+                    .plan();
+                let resp = plan.execute().await?;
+                Ok(resp.value)
+            }
+            MultiRegionReadKind::BatchGet => {
+                let req = crate::transaction::lowering::new_batch_get_request(
+                    vec![vec![2u8].into(), vec![15u8].into()].into_iter(),
+                    Timestamp::from_version(100),
+                );
+                let plan = crate::request::PlanBuilder::new(pd_client, Keyspace::Disable, req)
+                    .read_timeout(read_timeout, true)
+                    .retry_multi_region(bo)
+                    .plan();
+                let resps = plan.execute().await?;
+                let mut values = Vec::new();
+                for r in resps {
+                    for p in r?.pairs {
+                        values.extend_from_slice(&p.value);
+                    }
+                }
+                Ok(values)
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(
+        Rr1RegionErrKind::ReadIndexNotReady,
+        MultiRegionReadKind::Get,
+        1510,
+        "regionScheduling",
+        "read_index_not_ready"
+    )]
+    #[case(
+        Rr1RegionErrKind::ReadIndexNotReady,
+        MultiRegionReadKind::BatchGet,
+        1510,
+        "regionScheduling",
+        "read_index_not_ready"
+    )]
+    #[case(
+        Rr1RegionErrKind::ProposalInMergingMode,
+        MultiRegionReadKind::Get,
+        1510,
+        "regionScheduling",
+        "proposal_in_merging_mode"
+    )]
+    #[case(
+        Rr1RegionErrKind::ProposalInMergingMode,
+        MultiRegionReadKind::BatchGet,
+        1510,
+        "regionScheduling",
+        "proposal_in_merging_mode"
+    )]
+    #[case(
+        Rr1RegionErrKind::RegionNotInitialized,
+        MultiRegionReadKind::Get,
+        2022,
+        "",
+        "region_not_initialized"
+    )]
+    #[case(
+        Rr1RegionErrKind::RegionNotInitialized,
+        MultiRegionReadKind::BatchGet,
+        2022,
+        "",
+        "region_not_initialized"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn retryable_multi_region_retries_in_place_without_invalidating_region_or_store(
+        #[case] kind: Rr1RegionErrKind,
+        #[case] read_kind: MultiRegionReadKind,
+        #[case] expected_sleep_ms: u64,
+        #[case] _metric_bo_label: &str,
+        #[case] _metric_err_label: &str,
+    ) {
+        use std::any::Any;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deadlines_hook = deadlines.clone();
+        let marker = format!("plan-rr1-in-place-{kind:?}-{read_kind:?}");
+        let marker_hook = marker.clone();
+
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let n = calls_hook.fetch_add(1, Ordering::SeqCst);
+            if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                deadlines_hook.lock().unwrap().push(
+                    get.context
+                        .as_ref()
+                        .map_or(0, |c| c.max_execution_duration_ms),
+                );
+                let resp = if n < 10 {
+                    kvrpcpb::GetResponse {
+                        region_error: Some(kind.to_errorpb(&marker_hook)),
+                        ..Default::default()
+                    }
+                } else {
+                    kvrpcpb::GetResponse {
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }
+                };
+                return Ok(Box::new(resp) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                deadlines_hook.lock().unwrap().push(
+                    bg.context
+                        .as_ref()
+                        .map_or(0, |c| c.max_execution_duration_ms),
+                );
+                let resp = if n < 10 {
+                    kvrpcpb::BatchGetResponse {
+                        region_error: Some(kind.to_errorpb(&marker_hook)),
+                        ..Default::default()
+                    }
+                } else {
+                    kvrpcpb::BatchGetResponse {
+                        pairs: bg
+                            .keys
+                            .iter()
+                            .map(|k| kvrpcpb::KvPair {
+                                key: k.clone(),
+                                value: b"ok".to_vec(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                };
+                return Ok(Box::new(resp) as Box<dyn Any>);
+            }
+            panic!("unexpected request");
+        });
+
+        let pd_client = PlanCachePdClient::new(vec![rr1_region(1, vec![], vec![20], 1, 41)], kv);
+        let bo = Backoff::time_budget(20_000).start();
+        #[cfg(feature = "client-go-metrics")]
+        let (bo_before, err_before) = {
+            metrics::register();
+            (
+                backoff_metric_samples(_metric_bo_label),
+                region_err_metric_count(_metric_err_label, "41"),
+            )
+        };
+        let log_start = crate::util::log::test_logger::checkpoint();
+        let start = tokio::time::Instant::now();
+
+        let got = run_multi_region_read(
+            pd_client.clone(),
+            read_kind,
+            bo.clone(),
+            Some(Duration::from_millis(123)),
+        )
+        .await
+        .unwrap();
+        let expected_val = match read_kind {
+            MultiRegionReadKind::Get => b"ok".to_vec(),
+            MultiRegionReadKind::BatchGet => b"okok".to_vec(),
+        };
+        assert_eq!(got, expected_val);
+        assert_eq!(calls.load(Ordering::SeqCst), 11);
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bo.total_sleep_ms(), expected_sleep_ms);
+        assert_eq!(start.elapsed(), Duration::from_millis(expected_sleep_ms));
+
+        let seen_deadlines = deadlines.lock().unwrap().clone();
+        assert_eq!(seen_deadlines[0], 123);
+        assert!(
+            seen_deadlines[1..].iter().all(|&d| d == 0),
+            "in-place retry must not reset ReadTimeout: {seen_deadlines:?}"
+        );
+
+        let retry_logs: Vec<_> = crate::util::log::test_logger::since(log_start)
+            .into_iter()
+            .filter(|r| {
+                r.level == log::Level::Debug
+                    && r.message == "retry later"
+                    && r.kv("error").is_some_and(|e| e.contains(&marker))
+            })
+            .collect();
+        assert_eq!(retry_logs.len(), 10);
+        assert!(retry_logs
+            .iter()
+            .all(|r| r.kv("type") == Some(kind.expected_backoff_type().go_config())));
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            assert!(backoff_metric_samples(_metric_bo_label) >= bo_before + 10);
+            assert!(region_err_metric_count(_metric_err_label, "41") >= err_before + 10);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(Rr1RegionErrKind::ReadIndexNotReady, MultiRegionReadKind::Get)]
+    #[case(Rr1RegionErrKind::ReadIndexNotReady, MultiRegionReadKind::BatchGet)]
+    #[case(Rr1RegionErrKind::ProposalInMergingMode, MultiRegionReadKind::Get)]
+    #[case(Rr1RegionErrKind::ProposalInMergingMode, MultiRegionReadKind::BatchGet)]
+    #[case(Rr1RegionErrKind::RegionNotInitialized, MultiRegionReadKind::Get)]
+    #[case(Rr1RegionErrKind::RegionNotInitialized, MultiRegionReadKind::BatchGet)]
+    #[tokio::test(start_paused = true)]
+    async fn retryable_multi_region_exhausts_budget_without_invalidating_caches(
+        #[case] kind: Rr1RegionErrKind,
+        #[case] read_kind: MultiRegionReadKind,
+    ) {
+        use std::any::Any;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            let err = kind.to_errorpb("exhausted");
+            if req.is::<kvrpcpb::GetRequest>() {
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    region_error: Some(err),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::BatchGetRequest>() {
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    region_error: Some(err),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected request");
+        });
+
+        let pd_client = PlanCachePdClient::new(vec![rr1_region(1, vec![], vec![20], 1, 41)], kv);
+        let bo = Backoff::time_budget(10).start();
+        let err = run_multi_region_read(pd_client.clone(), read_kind, bo.clone(), None)
+            .await
+            .unwrap_err();
+        match err {
+            Error::BackoffExhausted {
+                kind: exhausted_kind,
+                last,
+            } => {
+                assert_eq!(exhausted_kind, kind.expected_backoff_type());
+                assert!(
+                    matches!(*last, Error::RegionError(ref re) if kind.matches_errorpb(re)),
+                    "unexpected last error: {last:?}"
+                );
+            }
+            other => panic!("expected BackoffExhausted, got {other:?}"),
+        }
+        // 2 + 4 + 8 = 14ms >= 10ms -> 3 retries + 1 final attempt = 4 dispatches.
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(bo.total_sleep_ms(), 14);
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[rstest::rstest]
+    #[case(MultiRegionReadKind::Get, 2, b"ok")]
+    #[case(MultiRegionReadKind::BatchGet, 3, b"okok")]
+    #[tokio::test(start_paused = true)]
+    async fn retryable_multi_region_key_not_in_region_reloads_region_only_with_region_miss_backoff(
+        #[case] read_kind: MultiRegionReadKind,
+        #[case] expected_region_calls: usize,
+        #[case] expected_value: &[u8],
+    ) {
+        use std::any::Any;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let marker = format!("plan-key-not-in-region-{read_kind:?}");
+        let marker_hook = marker.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let n = calls_hook.fetch_add(1, Ordering::SeqCst);
+            if req.is::<kvrpcpb::GetRequest>() {
+                let resp = if n == 0 {
+                    kvrpcpb::GetResponse {
+                        region_error: Some(
+                            Rr1RegionErrKind::KeyNotInRegion.to_errorpb(&marker_hook),
+                        ),
+                        ..Default::default()
+                    }
+                } else {
+                    kvrpcpb::GetResponse {
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }
+                };
+                return Ok(Box::new(resp) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                let resp = if n == 0 {
+                    kvrpcpb::BatchGetResponse {
+                        region_error: Some(
+                            Rr1RegionErrKind::KeyNotInRegion.to_errorpb(&marker_hook),
+                        ),
+                        ..Default::default()
+                    }
+                } else {
+                    kvrpcpb::BatchGetResponse {
+                        pairs: bg
+                            .keys
+                            .iter()
+                            .map(|k| kvrpcpb::KvPair {
+                                key: k.clone(),
+                                value: b"ok".to_vec(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                };
+                return Ok(Box::new(resp) as Box<dyn Any>);
+            }
+            panic!("unexpected request");
+        });
+
+        let pd_client = PlanCachePdClient::new(vec![rr1_region(1, vec![], vec![20], 1, 41)], kv);
+        // Update PD's regions after initial cache population simulation (split on the same store
+        // 41 for BatchGet, epoch bump on store 41 for Get).
+        let pd_for_hook = pd_client.clone();
+        let new_regions = match read_kind {
+            MultiRegionReadKind::Get => vec![rr1_region(1, vec![], vec![20], 2, 41)],
+            MultiRegionReadKind::BatchGet => vec![
+                rr1_region(10, vec![], vec![10], 2, 41),
+                rr1_region(11, vec![10], vec![20], 2, 41),
+            ],
+        };
+        // Pre-populate cache with the stale region, then swap PD metadata before the read.
+        let _ = pd_for_hook.region_for_key(&vec![2u8].into()).await.unwrap();
+        *pd_for_hook.retry.regions.lock().unwrap() = new_regions;
+
+        #[cfg(feature = "client-go-metrics")]
+        let (bo_before, err_before) = {
+            metrics::register();
+            (
+                backoff_metric_samples("regionMiss"),
+                region_err_metric_count("key_not_in_region", "41"),
+            )
+        };
+        let log_start = crate::util::log::test_logger::checkpoint();
+        let start = tokio::time::Instant::now();
+        let bo = Backoff::time_budget(20_000).start();
+
+        let got = run_multi_region_read(pd_client.clone(), read_kind, bo.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(got, expected_value);
+        assert_eq!(bo.total_sleep_ms(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert!(start.elapsed() > Duration::ZERO);
+        assert_eq!(
+            pd_client.retry.get_region_calls.load(Ordering::SeqCst),
+            expected_region_calls
+        );
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
+
+        let records = crate::util::log::test_logger::since(log_start);
+        assert!(
+            records.iter().any(|r| r.level == log::Level::Debug
+                && r.message == "retry later"
+                && r.kv("type") == Some("regionMiss")
+                && r.kv("error").is_some_and(|e| e.contains(&marker))),
+            "KeyNotInRegion should log retry later with type=regionMiss"
+        );
+        assert!(
+            records.iter().any(|r| r.level == log::Level::Error
+                && r.message == "tikv reports KeyNotInRegion"
+                && r.kv("error").is_some_and(|e| e.contains(&marker))),
+            "KeyNotInRegion should log an error record"
+        );
+        #[cfg(feature = "client-go-metrics")]
+        {
+            assert!(backoff_metric_samples("regionMiss") > bo_before);
+            assert!(region_err_metric_count("key_not_in_region", "41") > err_before);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retryable_multi_region_key_not_in_region_persistent_exhausts_without_dropping_store() {
+        use std::any::Any;
+
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            assert!(req.is::<kvrpcpb::GetRequest>());
+            Ok(Box::new(kvrpcpb::GetResponse {
+                region_error: Some(Rr1RegionErrKind::KeyNotInRegion.to_errorpb("persistent-knir")),
+                ..Default::default()
+            }) as Box<dyn Any>)
+        });
+        let pd_client = PlanCachePdClient::new(vec![rr1_region(1, vec![], vec![20], 1, 41)], kv);
+        let start = tokio::time::Instant::now();
+        let bo = Backoff::time_budget(10).start();
+        let err = run_multi_region_read(
+            pd_client.clone(),
+            MultiRegionReadKind::Get,
+            bo.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::BackoffExhausted {
+                kind: BackoffType::RegionMiss,
+                ref last,
+            } if matches!(**last, Error::RegionError(ref re) if re.key_not_in_region.is_some())
+        ));
+        // RegionMiss (2 + 4 + 8 = 14ms >= 10ms) -> 4 PD region reloads, store cache kept.
+        assert_eq!(bo.total_sleep_ms(), 14);
+        assert_eq!(start.elapsed(), Duration::from_millis(14));
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[rstest::rstest]
+    #[case(Rr1RegionErrKind::FlashbackInProgress, MultiRegionReadKind::Get)]
+    #[case(Rr1RegionErrKind::FlashbackInProgress, MultiRegionReadKind::BatchGet)]
+    #[case(Rr1RegionErrKind::FlashbackNotPrepared, MultiRegionReadKind::Get)]
+    #[case(Rr1RegionErrKind::FlashbackNotPrepared, MultiRegionReadKind::BatchGet)]
+    #[tokio::test(start_paused = true)]
+    async fn retryable_multi_region_flashback_fails_immediately(
+        #[case] kind: Rr1RegionErrKind,
+        #[case] read_kind: MultiRegionReadKind,
+    ) {
+        use std::any::Any;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            let err = kind.to_errorpb("flashback");
+            if req.is::<kvrpcpb::GetRequest>() {
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    region_error: Some(err),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::BatchGetRequest>() {
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    region_error: Some(err),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected request");
+        });
+
+        let pd_client = PlanCachePdClient::new(vec![rr1_region(1, vec![], vec![20], 1, 41)], kv);
+        let bo = Backoff::time_budget(20_000).start();
+        let start = tokio::time::Instant::now();
+        let err = run_multi_region_read(pd_client.clone(), read_kind, bo.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::RegionError(ref re) if kind.matches_errorpb(re)),
+            "expected immediate RegionError, got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bo.total_sleep_ms(), 0);
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }
