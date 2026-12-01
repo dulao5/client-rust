@@ -45,6 +45,7 @@ mod client;
 mod copr_sender;
 pub(crate) mod coprocessor;
 pub use copr_sender::CopRpcContext;
+pub use copr_sender::CopSendOptions;
 pub use copr_sender::CopSendResult;
 pub use copr_sender::CopSender;
 pub use copr_sender::RegionLocation;
