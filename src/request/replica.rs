@@ -183,6 +183,11 @@ pub(crate) struct SelectedReplica {
 /// [`ReplicaReadType::PreferLeader`] modes, candidates are filtered and scored using
 /// client-go's `ReplicaSelectMixedStrategy` / `calculateScore` (`NotSlow > LabelMatches >
 /// PreferLeader > NormalPeer > NotAttempted`) with uniform random tie-breaking.
+///
+/// Intentional minor go-gaps: TiKV learner peers are excluded (and [`ReplicaReadType`] omits
+/// `Learner` per the follower-read scope), and when all candidates exhaust a non-Leader round with
+/// `ServerIsBusy`, callers back off `ServerBusy` once on the cached region and reset the round
+/// instead of invalidating the region cache with `RegionMiss`.
 #[derive(Clone, Debug)]
 pub(crate) struct ReplicaSelector {
     region: RegionWithLeader,
@@ -373,9 +378,10 @@ impl ReplicaSelector {
             })
     }
 
-    /// Returns `true` when a follower error (such as `RegionNotFound`) in non-Leader mode can
-    /// safely fall back to the cached leader without invalidating the region cache first
-    /// (`client-go` `onRegionNotFound`, `replica_selector.go:518`).
+    /// Returns `true` when a follower `RegionNotFound` in non-Leader mode may retry the cached
+    /// leader once on the current route (`client-go` `onRegionNotFound`, `replica_selector.go:513-532`;
+    /// the caller hard-invalidates the region cache immediately so concurrent and subsequent reads
+    /// stop targeting the stale follower).
     pub(crate) fn can_retry_leader_on_follower_error(
         &self,
         mut liveness: impl FnMut(StoreId) -> Liveness,

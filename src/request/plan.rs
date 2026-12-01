@@ -1114,9 +1114,16 @@ where
                                 .map_or(Liveness::Reachable, |l| l.get(store_id))
                         }) =>
                 {
-                    // Follower has not created the region yet (e.g. during split): switch to
-                    // Leader mode and retry the cached leader without invalidating the cache first
-                    // (client-go `onRegionNotFound`, `replica_selector.go:513-533`).
+                    // Follower has not created the region yet (e.g. after split): hard-invalidate
+                    // the cached region immediately so concurrent and subsequent requests stop
+                    // targeting the stale follower, while allowing this in-flight selector to
+                    // retry the cached leader once on the current route with `replica_read = false`
+                    // and zero backoff (client-go `onRegionNotFound` +
+                    // `regionInvalidatedForRetry`, `replica_selector.go:513-528`).
+                    if let Some(ref region_err) = response.region_error {
+                        metrics::region_error(region_err, target.peer.store_id);
+                    }
+                    pd_client.invalidate_region_cache(region.ver_id()).await;
                     selector.switch_to_leader_mode();
                     continue;
                 }
@@ -6126,8 +6133,9 @@ mod test {
     ) {
         use std::sync::Mutex;
 
-        // 1. Follower returns RegionNotFound -> switches to Leader mode with 0 sleeps and
-        // WITHOUT invalidating region cache (get_region_calls == 1).
+        // 1. Follower returns RegionNotFound -> hard-invalidates region cache immediately so
+        // concurrent/subsequent requests reload from PD, while switching this in-flight request to
+        // Leader mode with 0 sleeps and 0 mid-request PD reloads (get_region_calls == 1).
         let attempts_rnf = Arc::new(Mutex::new(Vec::new()));
         let attempts_rnf_hook = attempts_rnf.clone();
         let kv_rnf =
@@ -6167,6 +6175,18 @@ mod test {
         assert_eq!(rec_rnf.len(), 2);
         assert!(rec_rnf[0].replica_read);
         assert_eq!((rec_rnf[1].store_id, rec_rnf[1].replica_read), (41, false));
+
+        // A subsequent read on the same key must miss the cache and reload the region from PD.
+        let _ = run_multi_region_read_with_mode(
+            pd_rnf.clone(),
+            read_kind,
+            Backoff::time_budget(20_000).start(),
+            None,
+            ReplicaRead::leader(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pd_rnf.retry.get_region_calls.load(Ordering::SeqCst), 2);
 
         // 1b. If leader also returns RegionNotFound -> invalidates region cache + reloads from PD.
         let rnf_both = Arc::new(AtomicUsize::new(0));

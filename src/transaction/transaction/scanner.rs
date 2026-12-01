@@ -1065,6 +1065,15 @@ impl<PdC: PdClient> KVScanner<PdC> {
                                     .map_or(Liveness::Reachable, |l| l.get(store_id))
                             })
                         {
+                            // Hard-invalidate the cached region immediately so concurrent and
+                            // subsequent requests stop hitting the stale follower, while allowing
+                            // this in-flight selector to retry the cached leader once on the
+                            // current route (`client-go` `onRegionNotFound` +
+                            // `regionInvalidatedForRetry`, `replica_selector.go:513-528`).
+                            crate::metrics::region_error(&region_error, target.peer.store_id);
+                            self.pd_client
+                                .invalidate_region_cache(region.ver_id())
+                                .await;
                             selector.switch_to_leader_mode();
                             continue;
                         }
@@ -5282,8 +5291,9 @@ mod tests {
             rec1[1].store_id
         );
 
-        // 2. Follower returns RegionNotFound -> switches to Leader mode (41) without invalidating
-        // region cache and with 0 sleeps.
+        // 2. Follower returns RegionNotFound -> hard-invalidates region cache immediately while
+        // switching this in-flight scan to Leader mode (41) with 0 sleeps and 0 mid-request PD
+        // reloads; a subsequent scan reloads the region from PD.
         let data2 = data.clone();
         let attempts2 = Arc::new(Mutex::new(Vec::new()));
         let attempts2_hook = attempts2.clone();
@@ -5331,6 +5341,14 @@ mod tests {
         assert_eq!(rec2.len(), 2);
         assert!(rec2[0].replica_read);
         assert_eq!((rec2[1].store_id, rec2[1].replica_read), (41, false));
+
+        // Subsequent scan on the same range must miss the cache and reload the region from PD.
+        let mut s2_next = txn2.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().replica_read(Some(crate::ReplicaRead::leader())),
+        );
+        assert_eq!(collect_kv_scanner(&mut s2_next).await.unwrap().len(), 1);
+        assert_eq!(retry_pd2.get_region_calls.load(Ordering::SeqCst), 2);
 
         // 3. Follower returns FlashbackInProgress -> switches to Leader mode (0 sleeps).
         // If leader also returns FlashbackInProgress, fails immediately.
