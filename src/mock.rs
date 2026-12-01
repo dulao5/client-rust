@@ -17,6 +17,7 @@ use futures::FutureExt;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::pd::RetryClient;
+use crate::pd::RetryClientTrait;
 use crate::proto::keyspacepb;
 use crate::proto::metapb::RegionEpoch;
 use crate::proto::metapb::{self};
@@ -76,6 +77,45 @@ impl MockKvClient {
 pub struct MockKvConnect;
 
 pub struct MockCluster;
+
+#[async_trait]
+impl RetryClientTrait for RetryClient<MockCluster> {
+    async fn get_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn get_prev_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn get_region_by_id(self: Arc<Self>, _region_id: RegionId) -> Result<RegionWithLeader> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn get_store(self: Arc<Self>, _id: crate::region::StoreId) -> Result<metapb::Store> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+        Err(Error::Unimplemented)
+    }
+
+    async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+        Err(Error::Unimplemented)
+    }
+}
 
 type AsyncTimestampHook =
     Arc<dyn Fn() -> BoxFuture<'static, Result<Timestamp>> + Send + Sync + 'static>;
