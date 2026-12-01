@@ -656,16 +656,28 @@ where
 {
     // A plan may involve multiple shards
     #[async_recursion]
+    // go: client-go locate.RegionCache.loadRegion L2
     async fn single_plan_handler(
         context: RetryContext<PdC>,
         current_plan: P,
-        backoff: Backoff,
+        mut backoff: Backoff,
         first_attempt: bool,
     ) -> Result<<Self as Plan>::Result> {
-        let shards = current_plan
-            .shards(&context.pd_client)
-            .collect::<Vec<_>>()
-            .await;
+        let shards = loop {
+            let shards = current_plan
+                .shards(&context.pd_client)
+                .collect::<Vec<_>>()
+                .await;
+            let pd_err_idx = shards
+                .iter()
+                .position(|res| res.as_ref().err().is_some_and(Error::is_pd_rpc_error));
+            if let Some(idx) = pd_err_idx {
+                let err = shards.into_iter().nth(idx).unwrap().unwrap_err();
+                backoff.backoff(BackoffType::PdRpc, err).await?;
+                continue;
+            }
+            break shards;
+        };
         let shards_len = shards.len();
         debug!(shards = shards_len; "single_plan_handler");
         // The first attempt of a plan with one shard (a point get, a batch within one region):
@@ -1651,7 +1663,9 @@ where
         mut backoff: Backoff,
         error: Error,
     ) -> Result<<Self as Plan>::Result> {
-        let t = if is_grpc_error(&error) {
+        let t = if matches!(error, Error::PdClientError(_)) {
+            BackoffType::PdRpc
+        } else if is_grpc_error(&error) {
             BackoffType::TikvRpc
         } else {
             BackoffType::RegionMiss
@@ -6947,5 +6961,100 @@ mod test {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_shard_pd_rpc_error_backs_off_as_pd_rpc_and_recovers() {
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(|req: &dyn std::any::Any| {
+            rr4_kv_ok_value(req, b"ok", &std::sync::Mutex::new(Vec::new()))
+                .unwrap()
+                .1
+        });
+        let region = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 101,
+                    store_id: 41,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 101,
+                store_id: 41,
+                ..Default::default()
+            }),
+        );
+
+        // 1. Always-failing PD during region lookup exhausts as BackoffType::PdRpc.
+        let fail_calls = Arc::new(AtomicUsize::new(0));
+        let fail_calls_hook = fail_calls.clone();
+        let pd_fail = Arc::new(
+            MockPdClient::new(kv.clone()).with_region_for_key_hook(move |_| {
+                fail_calls_hook.fetch_add(1, Ordering::SeqCst);
+                Err(Error::PdClientError(
+                    "failed to connect to PD endpoints [http://127.0.0.1:2379]".to_owned(),
+                ))
+            }),
+        );
+        let req = crate::transaction::lowering::new_get_request(
+            vec![2u8].into(),
+            Timestamp::from_version(100),
+        );
+        let err = crate::request::PlanBuilder::new(pd_fail, Keyspace::Disable, req)
+            .retry_multi_region(Backoff::time_budget(2_000).start())
+            .merge(CollectSingle)
+            .plan()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            fail_calls.load(Ordering::SeqCst) >= 2,
+            "expected PdRpc retries on PD shard failure, got {}",
+            fail_calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            matches!(
+                err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::PdRpc,
+                    ..
+                }
+            ),
+            "expected BackoffExhausted(PdRpc), got {err:?}"
+        );
+
+        // 2. Transient PD failure (2 errors then valid region) recovers cleanly.
+        let recover_calls = Arc::new(AtomicUsize::new(0));
+        let recover_calls_hook = recover_calls.clone();
+        let region_ok = region.clone();
+        let pd_recover = Arc::new(MockPdClient::new(kv).with_region_for_key_hook(move |_| {
+            if recover_calls_hook.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(Error::PdClientError("PD temporarily hung".to_owned()))
+            } else {
+                Ok(region_ok.clone())
+            }
+        }));
+        let req_ok = crate::transaction::lowering::new_get_request(
+            vec![2u8].into(),
+            Timestamp::from_version(100),
+        );
+        let got = crate::request::PlanBuilder::new(pd_recover, Keyspace::Disable, req_ok)
+            .retry_multi_region(Backoff::time_budget(5_000).start())
+            .merge(CollectSingle)
+            .plan()
+            .execute()
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(got, b"ok");
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 3);
     }
 }

@@ -260,45 +260,44 @@ impl Connection {
                 info!(endpoints:? = endpoints; "all PD endpoints are consistent");
                 Ok(members)
             }
-            _ => Err(internal_err!("PD cluster failed to respond")),
+            _ => Err(Error::PdClientError(
+                "PD cluster failed to respond".to_owned(),
+            )),
         }
     }
 
+    // go: client-go pd.pdServiceDiscovery.getMembers L2
     async fn connect(
         &self,
         addr: &str,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<(
         pdpb::pd_client::PdClient<Channel>,
         keyspacepb::keyspace_client::KeyspaceClient<Channel>,
         pdpb::GetMembersResponse,
     )> {
-        let mut client = self
+        let ch = self
             .security_mgr
-            .connect(addr, pdpb::pd_client::PdClient::<Channel>::new)
+            .connect_with_timeout(addr, timeout, |ch| ch)
             .await?;
-        let keyspace_client = self
-            .security_mgr
-            .connect(
-                addr,
-                keyspacepb::keyspace_client::KeyspaceClient::<Channel>::new,
-            )
-            .await?;
-        let resp: pdpb::GetMembersResponse = client
-            .get_members(pdpb::GetMembersRequest::default())
-            .await?
-            .into_inner();
+        let mut client = pdpb::pd_client::PdClient::new(ch.clone());
+        let keyspace_client = keyspacepb::keyspace_client::KeyspaceClient::new(ch);
+        let mut req = tonic::Request::new(pdpb::GetMembersRequest::default());
+        req.set_timeout(timeout);
+        let resp: pdpb::GetMembersResponse = client.get_members(req).await?.into_inner();
         if let Some(err) = resp
             .header
             .as_ref()
             .and_then(|header| header.error.as_ref())
         {
-            return Err(internal_err!("failed to get PD members, err {:?}", err));
+            return Err(Error::PdClientError(format!(
+                "failed to get PD members: {}",
+                err.message
+            )));
         }
         if resp.leader.is_none() {
-            return Err(internal_err!(
-                "unexpected no PD leader in get member resp: {:?}",
-                resp
+            return Err(Error::PdClientError(
+                "unexpected no PD leader in GetMembers response".to_owned(),
             ));
         }
         Ok((client, keyspace_client, resp))
@@ -354,7 +353,7 @@ impl Connection {
         let previous_leader = previous
             .leader
             .as_ref()
-            .ok_or_else(|| internal_err!("PD cluster has no leader"))?;
+            .ok_or_else(|| Error::PdClientError("PD cluster has no leader".to_owned()))?;
 
         let members = &previous.members;
         let cluster_id = previous.header.as_ref().unwrap().cluster_id;
@@ -382,10 +381,9 @@ impl Connection {
 
         // Then try to connect the PD cluster leader.
         if let Some(resp) = resp {
-            let leader = resp
-                .leader
-                .as_ref()
-                .ok_or_else(|| internal_err!("no leader found in GetMembersResponse"))?;
+            let leader = resp.leader.as_ref().ok_or_else(|| {
+                Error::PdClientError("no leader found in GetMembersResponse".to_owned())
+            })?;
 
             for ep in &leader.client_urls {
                 if let Ok((client, keyspace_client, members)) =
@@ -396,7 +394,14 @@ impl Connection {
             }
         }
 
-        Err(internal_err!("failed to connect to {:?}", members))
+        let endpoints: Vec<&str> = members
+            .iter()
+            .flat_map(|m| m.client_urls.iter().map(String::as_str))
+            .collect();
+        Err(Error::PdClientError(format!(
+            "failed to connect to PD endpoints [{}]",
+            endpoints.join(", ")
+        )))
     }
 }
 
@@ -558,5 +563,63 @@ impl PdResponse for pdpb::UpdateGcSafePointResponse {
 impl PdResponse for keyspacepb::LoadKeyspaceResponse {
     fn header(&self) -> Option<&pdpb::ResponseHeader> {
         self.header.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_hung_pd_connection_honors_timeout_and_sanitizes_error() {
+        // Accept TCP connections and never reply (simulating a SIGSTOPped PD server).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let conn = Connection::new(Arc::new(SecurityManager::default()));
+        let member = pdpb::Member {
+            name: "pd-0".to_owned(),
+            member_id: 1,
+            client_urls: vec![endpoint.clone()],
+            ..Default::default()
+        };
+        let previous = pdpb::GetMembersResponse {
+            header: Some(pdpb::ResponseHeader {
+                cluster_id: 42,
+                ..Default::default()
+            }),
+            members: vec![member.clone()],
+            leader: Some(member),
+            ..Default::default()
+        };
+
+        let start = Instant::now();
+        let err = conn
+            .try_connect_leader(&previous, Duration::from_millis(150))
+            .await
+            .expect_err("hung PD must fail");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "try_connect_leader must honor the 150 ms timeout instead of hanging, took {elapsed:?}"
+        );
+        assert!(err.is_pd_rpc_error(), "expected PD RPC error, got {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&endpoint),
+            "expected endpoint URL in error message, got: {msg}"
+        );
+        assert!(
+            !msg.contains(".rs:") && !msg.contains("Member {"),
+            "error message must not leak source paths or protobuf Member struct: {msg}"
+        );
+
+        accept.abort();
     }
 }

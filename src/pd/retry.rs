@@ -31,7 +31,10 @@ use crate::SecurityManager;
 // FIXME: these numbers and how they are used are all just cargo-culted in, there
 // may be more optimal values.
 const RECONNECT_INTERVAL_SEC: u64 = 1;
-const MAX_REQUEST_COUNT: usize = 5;
+/// Try reconnecting once per failed PD RPC (`try_connect_leader` already probes all cluster
+/// members with `self.timeout`). Retries across repeated PD unavailability are driven by the
+/// caller's `BackoffType::PdRpc` budget (`client-go` `BoPDRPC`).
+const MAX_REQUEST_COUNT: usize = 1;
 const LEADER_CHANGE_RETRY: usize = 10;
 
 #[async_trait]

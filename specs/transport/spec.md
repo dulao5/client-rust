@@ -30,9 +30,38 @@ Reference: `client-go` commit `c3b50791b9fb` (`internal/client/client.go`, `conf
 
 ---
 
-## 2. Traceability Matrix
+## 2. PD RPC Timeout, Clean Errors & `BoPDRPC` Retry Parity (`tidb-rs#639`)
+
+### 2.1 `client-go` / `pd/client` behavior
+
+- `pd/client` (`opt/option.go:27`, `servicediscovery/pd_service_discovery.go`): bounds every PD RPC (`GetMembers`, `GetRegion`, `GetTS` batch) by `option.Timeout` (`3s` default, configured via TiDB `pd-server-timeout`).
+- `client-go` (`tikv/kv.go:404, 474, 504-525`, `txnkv/transaction/2pc.go:1619`): wraps TSO allocation (`GetTimestampWithRetry`) in a `Backoffer` with `TsoMaxBackoff = 15_000 ms` retrying under `BoPDRPC` (`500..3000 ms`, `EqualJitter`), and wraps region loads (`RegionCache.loadRegion` / `loadRegionByID`, `internal/locate/region_cache.go:2137, 2190`) in the caller's `Backoffer` under `BoPDRPC`. Exhaustion returns `tikverr.ErrPDServerTimeout` (mapped by TiDB to MySQL `9001` `"PD server timeout: "` with no source-file paths).
+
+### 2.2 `client-rust` implementation
+
+- **`Connection::connect` timeout & shared channel (`src/pd/cluster.rs`)**:
+  - Connects once via `SecurityManager::connect_with_timeout(addr, timeout, |ch| ch)` (sharing `Channel::clone()` between `PdClient` and `KeyspaceClient`) and sets `req.set_timeout(timeout)` on `GetMembersRequest` so a hung (`SIGSTOP`ped) PD fails after `timeout` (`3s`) instead of hanging until keepalive/TCP timeout.
+  - Replaces `internal_err!` source-path + raw `Member` struct dumps in `try_connect_leader`, `validate_endpoints`, and `TimestampOracle` (`src/pd/timestamp.rs`) with `Error::PdClientError(String)` carrying only endpoint URLs / clean messages.
+- **TSO stream-open pending batch deadline (`src/pd/timestamp.rs`)**:
+  - `run_tso` races `pd_client.tso(request_stream)` against `wait_for_pending_deadline(&shared)` so a hung (`SIGSTOP`ped) PD that never returns HTTP/2 response headers still hits `TSO_BATCH_DEADLINE` (`3s`) once a batch is in flight (while idle streams with no pending requests wait passively, preserving Go `grpc-go` lazy-header compatibility). After `MAX_STREAM_FAILURES + 1` failures (~12.2s), `run_tso` closes its request channel so subsequent `get_timestamp` retries fall directly into `reconnect` + `BoPDRPC`.
+- **Single reconnect per `RetryClient` call (`src/pd/retry.rs`)**:
+  - `MAX_REQUEST_COUNT = 1` (`try_connect_leader` already probes all cluster members with `self.timeout`), letting the outer `BackoffType::PdRpc` budget drive retries across prolonged PD outages instead of multiplying per-attempt reconnect waits.
+- **`BoPDRPC` backoff on TSO & region loads (`src/pd/client.rs`, `src/request/plan.rs`, `src/transaction/transaction/scanner.rs`)**:
+  - `PdRpcClient::{get_timestamp, get_timestamp_silent}` retry via `get_timestamp_with_retry` with `Backoff::time_budget(TSO_MAX_BACKOFF_MS)` (`15_000 ms`) and `BackoffType::PdRpc`, returning `Error::BackoffExhausted { kind: BackoffType::PdRpc, last }` on exhaustion.
+  - `RetryableMultiRegion::single_plan_handler` and `KVScanner::fetch_remote_page` back off `Error::is_pd_rpc_error()` shard/region lookup failures under `BackoffType::PdRpc` on the caller's `Backoff` budget (`Error::BackoffExhausted { kind: BackoffType::PdRpc, .. }` on exhaustion).
+
+### 2.3 Known differences
+
+1. **Hung-PD total wall time (~55–65 s vs Go ~107 s)**: Both use `TsoMaxBackoff = 15_000 ms` with `BoPDRPC` (`500..3000 ms` `EqualJitter`) and `3 s` PD RPC timeout. Go TiDB v8.5.8 additionally fails an initial `txnFuture` async wait before entering `GetTimestampWithRetry` and rebuilds TSO streams up to 6 times per attempt, yielding ~107 s wall time vs ~55–65 s in `client-rust` once the initial `TimestampOracle` closes.
+
+---
+
+## 3. Traceability Matrix
 
 | Reference | Location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
 | `grpc-go/internal/transport.newHTTP2Client` | `internal/transport/http2_client.go:261-275` | `src/common/security.rs` `SecurityManager::resolved_tcp_user_timeout`, `TcpUserTimeoutConnector::call` | L2 | Sets `TCP_USER_TIMEOUT` on every TCP connect/reconnect when keepalive is enabled; TLS & timeout still handled by `tonic` |
 | `grpc-go/internal/syscall.SetTCPUserTimeout` | `internal/syscall/syscall_linux.go:71-89` | `src/common/security.rs` `apply_tcp_user_timeout` | L1 | Linux/Android `setsockopt(IPPROTO_TCP, TCP_USER_TIMEOUT)` via `socket2::SockRef`; no-op elsewhere |
+| `pd.pdServiceDiscovery.getMembers` | `servicediscovery/pd_service_discovery.go` | `src/pd/cluster.rs` `Connection::connect`, `try_connect_leader` | L2 | Honors `timeout` on connect + `GetMembers` RPC; shares `Channel`; clean `Error::PdClientError` without source paths |
+| `tikv.KVStore.getTimestampWithRetry` / `TsoMaxBackoff` | `tikv/kv.go:404,474,504-525`, `txnkv/transaction/2pc.go:1619` | `src/pd/client.rs` `TSO_MAX_BACKOFF_MS`, `get_timestamp_with_retry`, `PdRpcClient::{get_timestamp,get_timestamp_silent}` | L2 | `15_000 ms` `BackoffType::PdRpc` sleep budget -> `Error::BackoffExhausted { kind: PdRpc }` |
+| `locate.RegionCache.loadRegion` | `internal/locate/region_cache.go:2137,2190` | `src/request/plan.rs` `single_plan_handler`, `src/transaction/transaction/scanner.rs` `fetch_remote_page` | L2 | Retries `Error::is_pd_rpc_error()` shard/region lookup failures under `BackoffType::PdRpc` |
