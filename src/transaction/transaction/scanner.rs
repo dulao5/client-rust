@@ -797,12 +797,33 @@ impl<PdC: PdClient> KVScanner<PdC> {
         req_upper: &[u8],
         page_read_timeout: &Option<ReadTimeout>,
     ) -> Result<ScanRoundOutcome> {
+        let result = self
+            .scan_round_inner(selector, region, req_lower, req_upper, page_read_timeout)
+            .await;
+        // Short read timeout applies across one selector round (including immediate follower
+        // failover on replica timeouts); exiting the round consumes it so subsequent rounds
+        // revert to the default RPC timeout and max_execution_duration_ms = 0.
+        if let Some(read_timeout) = page_read_timeout {
+            read_timeout.consume();
+        }
+        result
+    }
+
+    async fn scan_round_inner(
+        &self,
+        selector: &mut ReplicaSelector,
+        region: &RegionWithLeader,
+        req_lower: &[u8],
+        req_upper: &[u8],
+        page_read_timeout: &Option<ReadTimeout>,
+    ) -> Result<ScanRoundOutcome> {
         let followers_only = selector.begin_round();
         let mut last_map_error: Option<(RegionWithLeader, Error)> = None;
         let mut last_routing_error: Option<(RegionWithLeader, Error, bool)> = None;
         let mut invalidate_region = false;
         let mut saw_fallback_not_leader = false;
         let mut last_server_busy: Option<(RegionStore, errorpb::Error, SelectedReplica)> = None;
+        let mut saw_deadline_timeout = false;
 
         while let Some(target) = selector.next(|store_id| {
             self.pd_client
@@ -864,6 +885,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                             && is_deadline_exceeded_server_is_busy(Some(&region_error))
                         {
                             selector.on_read_timeout();
+                            saw_deadline_timeout = true;
                             continue;
                         }
                         if target.is_fallback && region_error.not_leader.is_some() {
@@ -936,6 +958,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                     GrpcErrorAction::TryNextPeer => {
                         if sent_with_read_timeout && is_grpc_deadline_exceeded(&error) {
                             selector.on_read_timeout();
+                            saw_deadline_timeout = true;
                             continue;
                         }
                         last_routing_error = Some((candidate_region, error, false));
@@ -1013,7 +1036,16 @@ impl<PdC: PdClient> KVScanner<PdC> {
             })
         } else if selector.has_deadline_error() {
             selector.clear_deadline_for_retry();
-            Ok(ScanRoundOutcome::RetrySameRegion)
+            if saw_deadline_timeout {
+                Ok(ScanRoundOutcome::RetrySameRegionBackoff {
+                    error: Error::LeaderNotFound {
+                        region: region.ver_id(),
+                    },
+                    backoff_type: BackoffType::RegionMiss,
+                })
+            } else {
+                Ok(ScanRoundOutcome::RetrySameRegion)
+            }
         } else if followers_only {
             Ok(ScanRoundOutcome::RetrySameRegion)
         } else {
@@ -3997,6 +4029,7 @@ mod tests {
         replica_read: bool,
         stale_read: bool,
         deadline_ms: u64,
+        rpc_timeout_ms: u64,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -4054,12 +4087,18 @@ mod tests {
     }
 
     fn capture_scan_ctx(scan: &kvrpcpb::ScanRequest) -> ScanCapturedAttempt {
+        use crate::store::Request;
+
         let ctx = scan.context.as_ref().expect("scan context");
+        let mut ctx_for_rpc = Some(ctx.clone());
+        let rpc_timeout_ms = crate::store::with_deadline(&mut ctx_for_rpc, scan.default_timeout())
+            .as_millis() as u64;
         ScanCapturedAttempt {
             store_id: ctx.peer.as_ref().expect("target peer").store_id,
             replica_read: ctx.replica_read,
             stale_read: ctx.stale_read,
             deadline_ms: ctx.max_execution_duration_ms,
+            rpc_timeout_ms,
         }
     }
 
@@ -4131,12 +4170,14 @@ mod tests {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
             ]
         );
@@ -4160,9 +4201,189 @@ mod tests {
                 replica_read: false,
                 stale_read: false,
                 deadline_ms: 100,
+                rpc_timeout_ms: 100,
             }
         );
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[case(ScanTimeoutTrigger::ServerIsBusyDeadline)]
+    #[case(ScanTimeoutTrigger::GrpcDeadlineExceeded)]
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_short_read_timeout_follower1_also_times_out_advances_to_follower2(
+        #[case] trigger: ScanTimeoutTrigger,
+    ) {
+        let mut data = BTreeMap::new();
+        data.insert(b"k1".to_vec(), b"v1".to_vec());
+        let data_c = data.clone();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let attempts_hook = attempts.clone();
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            let captured = capture_scan_ctx(scan);
+            let store_id = captured.store_id;
+            attempts_hook.lock().unwrap().push(captured);
+            if matches!(store_id, 41 | 44) {
+                return trigger.into_scan_result();
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions: Mutex::new(vec![scanner_multi_peer_region(1, &[41, 44, 45])]),
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone())),
+            kv,
+        });
+
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(scan_retry_options(20_000)),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().read_timeout(Some(Duration::from_millis(100))),
+        );
+        let start = tokio::time::Instant::now();
+        let pairs = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(pairs, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec![
+                ScanCapturedAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+            ]
+        );
+        assert_eq!(
+            pd_client
+                .region_for_key(&Key::EMPTY)
+                .await
+                .unwrap()
+                .leader
+                .unwrap()
+                .store_id,
+            41
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(ScanTimeoutTrigger::ServerIsBusyDeadline)]
+    #[case(ScanTimeoutTrigger::GrpcDeadlineExceeded)]
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_short_read_timeout_all_replicas_time_out_backs_off_once_and_retries_leader_with_default_timeout(
+        #[case] trigger: ScanTimeoutTrigger,
+    ) {
+        let mut data = BTreeMap::new();
+        data.insert(b"k1".to_vec(), b"v1".to_vec());
+        let data_c = data.clone();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let attempts_hook = attempts.clone();
+        let call = Arc::new(AtomicUsize::new(0));
+        let call_hook = call.clone();
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            attempts_hook.lock().unwrap().push(capture_scan_ctx(scan));
+            if call_hook.fetch_add(1, Ordering::SeqCst) < 3 {
+                return trigger.into_scan_result();
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions: Mutex::new(vec![scanner_multi_peer_region(1, &[41, 44, 45])]),
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone())),
+            kv,
+        });
+
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(scan_retry_options(20_000)),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default().read_timeout(Some(Duration::from_millis(100))),
+        );
+        let start = tokio::time::Instant::now();
+        let pairs = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(pairs, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec![
+                ScanCapturedAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 0,
+                    rpc_timeout_ms: 60_000,
+                },
+            ]
+        );
     }
 
     #[rstest::rstest]
@@ -4215,7 +4436,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let pairs = collect_kv_scanner(&mut scanner).await.unwrap();
         assert_eq!(pairs, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -4226,12 +4447,14 @@ mod tests {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: 60_000,
                 },
             ]
         );
@@ -4364,25 +4587,50 @@ mod tests {
 
         let expected_attempts = match case {
             ScanFollowerFailureCase::BusyAdvancesToSecondFollower
-            | ScanFollowerFailureCase::NotLeaderAdvancesToSecondFollower
-            | ScanFollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower => vec![
+            | ScanFollowerFailureCase::NotLeaderAdvancesToSecondFollower => vec![
                 ScanCapturedAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+            ],
+            ScanFollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower => vec![
+                ScanCapturedAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                ScanCapturedAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 45,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: 60_000,
                 },
             ],
             ScanFollowerFailureCase::AllNotLeaderRecoversToLeader
@@ -4392,24 +4640,28 @@ mod tests {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 45,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: 60_000,
                 },
             ],
         };
@@ -4473,18 +4725,21 @@ mod tests {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
             ]
         );

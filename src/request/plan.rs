@@ -97,6 +97,11 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     #[doc(hidden)]
     fn clear_last_read_timeout(&self) {}
 
+    /// Consume the configurable read timeout once the first selector round finishes (or before
+    /// a post-lock retry in `ResolveLock`), so subsequent rounds use the default timeout.
+    #[doc(hidden)]
+    fn consume_read_timeout(&self) {}
+
     /// Make the lock resolution inside this plan draw from `budget`, a
     /// [`Backoff::time_budget`] forked for one region of a multi-region request, so that a
     /// region's retries, lock resolution and lock waits share one budget as client-go's
@@ -116,21 +121,27 @@ pub struct Dispatch<Req: KvRequest> {
     pub read_timeout: Option<ReadTimeout>,
 }
 
-/// TiDB's `tikv_client_read_timeout`: client-go sends the **first** attempt with this
-/// deadline (as RPC timeout and `MaxExecutionDurationMs`) and the retries with the default
-/// timeout (`useConfigurableKVTimeout`), so a slow replica is given up on quickly but a retry
-/// is not. "First" is per `get` call (txnsnapshot/snapshot.go:845) and, for a BatchGet, per
-/// request to one region (`batchGetSingleRegion`, :631), also when a region error re-splits
+/// TiDB's `tikv_client_read_timeout`: client-go applies this deadline (as both RPC timeout and
+/// `Context.max_execution_duration_ms`) for the **first** `SendReqCtx` / selector round —
+/// including immediate follower failover attempts when replicas time out within that round —
+/// while retries after that round finishes (exhausting all replicas, other region errors, or lock
+/// resolution) use the default timeout (`useConfigurableKVTimeout`). That round scope is once per
+/// `get` call (`txnsnapshot/snapshot.go:845`), once per `KVScanner` page, and per region request
+/// for a `BatchGet` (`batchGetSingleRegion`, `:631`), re-arming when a region error re-splits
 /// the keys.
 #[derive(Clone, Debug)]
 pub struct ReadTimeout {
     duration: Duration,
-    /// Shared by the clones that count as one request (its retries).
-    unused: Arc<AtomicBool>,
-    /// Whether each region gets its own first attempt (BatchGet) or the whole read has one
-    /// (Get).
+    /// Shared by the clones belonging to one round scope (`Get` across the whole request, or
+    /// `BatchGet` per region). Stays `true` across all attempts within the first selector round
+    /// and is cleared by [`ReadTimeout::consume`] when leaving that round (or before post-lock
+    /// retries).
+    active: Arc<AtomicBool>,
+    /// Whether each region gets its own first round (`BatchGet`) or the whole read has one
+    /// (`Get`).
     per_region: bool,
-    /// Whether the last attempt carried the deadline (shared like `unused`).
+    /// Whether the most recent dispatch applied this deadline and it is shorter than
+    /// `READ_TIMEOUT_SHORT` (shared like `active`).
     last_used: Arc<AtomicBool>,
 }
 
@@ -138,17 +149,18 @@ impl ReadTimeout {
     pub fn new(duration: Duration, per_region: bool) -> ReadTimeout {
         ReadTimeout {
             duration,
-            unused: Arc::new(AtomicBool::new(true)),
+            active: Arc::new(AtomicBool::new(true)),
             per_region,
             last_used: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// The deadline for the next attempt: `Some` the first time only.
-    fn take(&self) -> Option<Duration> {
-        let first = self.unused.swap(false, AtomicOrdering::Relaxed);
-        self.last_used.store(first, AtomicOrdering::Relaxed);
-        first.then_some(self.duration)
+    /// The deadline for an attempt inside the first selector round; `None` once the round's read
+    /// timeout has been consumed.
+    fn current(&self) -> Option<Duration> {
+        let active = self.active.load(AtomicOrdering::Relaxed);
+        self.last_used.store(active, AtomicOrdering::Relaxed);
+        active.then_some(self.duration)
     }
 
     /// Whether the last attempt was sent with this read timeout, and it is shorter than
@@ -164,7 +176,14 @@ impl ReadTimeout {
         self.last_used.store(false, AtomicOrdering::Relaxed);
     }
 
-    /// The deadline of a request split off for one region: unused again for a BatchGet,
+    /// Consume this read timeout when exiting the first selector round or before post-lock
+    /// retries, so subsequent rounds use the default timeout (`max_execution_duration_ms = 0`).
+    pub(crate) fn consume(&self) {
+        self.active.store(false, AtomicOrdering::Relaxed);
+        self.last_used.store(false, AtomicOrdering::Relaxed);
+    }
+
+    /// The deadline of a request split off for one region: fresh again for a BatchGet,
     /// the same (shared) one for a Get.
     pub(crate) fn for_region(&self) -> ReadTimeout {
         if self.per_region {
@@ -203,12 +222,18 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         }
     }
 
+    fn consume_read_timeout(&self) {
+        if let Some(read_timeout) = &self.read_timeout {
+            read_timeout.consume();
+        }
+    }
+
     async fn execute(&self) -> Result<Self::Result> {
         let stats = tikv_stats(self.request.label());
         // client-go `ClientHelper.SendReqCtx`: `req.ResolvedLocks = resolvedLocks.GetAll()`,
         // `req.CommittedLocks = committedLocks.GetAll()` on every send.
         let hints = self.lock_hints.as_ref().and_then(ReadLockHints::get_all);
-        let deadline = self.read_timeout.as_ref().and_then(ReadTimeout::take);
+        let deadline = self.read_timeout.as_ref().and_then(ReadTimeout::current);
         let clear_replica_read = !self.request.is_read_req() && self.request.has_replica_read();
         let changed;
         let request = if hints.is_some() || deadline.is_some() || clear_replica_read {
@@ -833,6 +858,28 @@ where
         permits: &Semaphore,
         terminal_on_dispatch_error: bool,
     ) -> CandidateRoundResult<P::Result> {
+        let result = Self::execute_candidate_round_inner(
+            pd_client,
+            plan,
+            selector,
+            permits,
+            terminal_on_dispatch_error,
+        )
+        .await;
+        // Short read timeout applies across one selector round (including immediate follower
+        // failover on replica timeouts); exiting the round consumes it so subsequent rounds /
+        // outer retries revert to the default RPC timeout and max_execution_duration_ms = 0.
+        plan.consume_read_timeout();
+        result
+    }
+
+    async fn execute_candidate_round_inner(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        selector: &mut ReplicaSelector,
+        permits: &Semaphore,
+        terminal_on_dispatch_error: bool,
+    ) -> CandidateRoundResult<P::Result> {
         let region = selector.region().clone();
         let followers_only = selector.begin_round();
         let mut last_map_region_to_store_error = None;
@@ -840,6 +887,7 @@ where
         let mut invalidate_region = false;
         let mut saw_fallback_not_leader = false;
         let mut last_server_busy_response = None;
+        let mut saw_deadline_timeout = false;
 
         while let Some(target) = selector.next(|store_id| {
             pd_client
@@ -877,10 +925,12 @@ where
                         && is_grpc_deadline_exceeded(&error)
                     {
                         // Attempt sent with short `tikv_client_read_timeout` timed out on RPC:
-                        // mark leader with deadline and failover to a follower immediately with
-                        // `replica_read = true` and default timeout, without invalidating caches
-                        // or sleeping (client-go `onSendFail`, region_request.go:1613-1618).
+                        // mark the target replica with deadline and failover immediately to the
+                        // next untried follower with `replica_read = true`, keeping the short
+                        // timeout within this round and skipping cache invalidation/sleep
+                        // (client-go `onSendFail`, region_request.go:1613-1618).
                         selector.on_read_timeout();
+                        saw_deadline_timeout = true;
                         continue;
                     }
                     // Preserve the fact that at least one mapped candidate had
@@ -895,9 +945,11 @@ where
                         && is_deadline_exceeded_server_is_busy(response.region_error.as_ref()) =>
                 {
                     // TiKV gave up at `tikv_client_read_timeout`: mark current replica with
-                    // deadline and failover to a follower immediately with `replica_read = true`
-                    // and default timeout (client-go `onRegionError`, region_request.go:1941-1946).
+                    // deadline and failover immediately to the next untried follower with
+                    // `replica_read = true`, keeping the short timeout within this round
+                    // (client-go `onRegionError`, region_request.go:1941-1946).
                     selector.on_read_timeout();
+                    saw_deadline_timeout = true;
                     continue;
                 }
                 CandidateAttempt::Response(response) if response.is_fallback_not_leader() => {
@@ -989,7 +1041,19 @@ where
             }
             CandidateRoundResult::MapRegionToStoreError(error)
         } else if selector.has_deadline_error() {
-            CandidateRoundResult::RetryLeaderAfterDeadline
+            if saw_deadline_timeout {
+                // Every replica in this round hit the short read timeout: match client-go's
+                // pseudo region error (`IsFakeRegionError` -> single `BoRegionMiss` backoff)
+                // without invalidating the region cache, then retry leader on default timeout.
+                CandidateRoundResult::RetryLeaderAfterDeadlineBackoff {
+                    error: Error::LeaderNotFound {
+                        region: region.ver_id(),
+                    },
+                    backoff_type: BackoffType::RegionMiss,
+                }
+            } else {
+                CandidateRoundResult::RetryLeaderAfterDeadline
+            }
         } else {
             CandidateRoundResult::RoutingError {
                 error: Error::LeaderNotFound {
@@ -1778,6 +1842,10 @@ macro_rules! forward_target_plan_methods {
         fn clear_last_read_timeout(&self) {
             self.inner.clear_last_read_timeout();
         }
+
+        fn consume_read_timeout(&self) {
+            self.inner.consume_read_timeout();
+        }
     };
 }
 
@@ -1894,6 +1962,9 @@ where
             if locks.is_empty() {
                 return Ok(result);
             }
+            // Once a response returned locks, the first selector round is over; post-lock retries
+            // must use the default timeout (`snapshot.go:845`).
+            self.inner.consume_read_timeout();
 
             if self.backoff.is_none() {
                 return Err(Error::ResolveLockError(locks));
@@ -3897,6 +3968,7 @@ mod test {
         replica_read: bool,
         stale_read: bool,
         deadline_ms: u64,
+        rpc_timeout_ms: u64,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -3976,13 +4048,20 @@ mod test {
         )
     }
 
-    fn capture_ctx(ctx: Option<&kvrpcpb::Context>) -> CapturedReadAttempt {
+    fn capture_ctx<R: crate::store::Request>(
+        req: &R,
+        ctx: Option<&kvrpcpb::Context>,
+    ) -> CapturedReadAttempt {
         let ctx = ctx.expect("context must be populated");
+        let mut ctx_for_rpc = Some(ctx.clone());
+        let rpc_timeout_ms =
+            crate::store::with_deadline(&mut ctx_for_rpc, req.default_timeout()).as_millis() as u64;
         CapturedReadAttempt {
             store_id: ctx.peer.as_ref().expect("target peer").store_id,
             replica_read: ctx.replica_read,
             stale_read: ctx.stale_read,
             deadline_ms: ctx.max_execution_duration_ms,
+            rpc_timeout_ms,
         }
     }
 
@@ -4012,7 +4091,7 @@ mod test {
 
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
-                let captured = capture_ctx(get.context.as_ref());
+                let captured = capture_ctx(get, get.context.as_ref());
                 let store_id = captured.store_id;
                 attempts_hook.lock().unwrap().push(captured);
                 if store_id == 41 && fail_hook.swap(false, Ordering::SeqCst) {
@@ -4024,7 +4103,7 @@ mod test {
                 }) as Box<dyn Any>);
             }
             if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-                let captured = capture_ctx(bg.context.as_ref());
+                let captured = capture_ctx(bg, bg.context.as_ref());
                 let store_id = captured.store_id;
                 attempts_hook.lock().unwrap().push(captured);
                 if store_id == 41 && fail_hook.swap(false, Ordering::SeqCst) {
@@ -4078,12 +4157,14 @@ mod test {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
             ]
         );
@@ -4113,10 +4194,265 @@ mod test {
                 replica_read: false,
                 stale_read: false,
                 deadline_ms: 100,
+                rpc_timeout_ms: 100,
             }
         );
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[case(ShortTimeoutTrigger::ServerIsBusyDeadline, MultiRegionReadKind::Get)]
+    #[case(ShortTimeoutTrigger::GrpcDeadlineExceeded, MultiRegionReadKind::Get)]
+    #[case(
+        ShortTimeoutTrigger::ServerIsBusyDeadline,
+        MultiRegionReadKind::BatchGet
+    )]
+    #[case(
+        ShortTimeoutTrigger::GrpcDeadlineExceeded,
+        MultiRegionReadKind::BatchGet
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn rr3_short_read_timeout_follower1_also_times_out_advances_to_follower2(
+        #[case] trigger: ShortTimeoutTrigger,
+        #[case] read_kind: MultiRegionReadKind,
+    ) {
+        use std::any::Any;
+        use std::sync::Mutex;
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let attempts_hook = attempts.clone();
+
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                let captured = capture_ctx(get, get.context.as_ref());
+                let store_id = captured.store_id;
+                attempts_hook.lock().unwrap().push(captured);
+                if matches!(store_id, 41 | 44) {
+                    return trigger.into_get_result();
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"from-45".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                let captured = capture_ctx(bg, bg.context.as_ref());
+                let store_id = captured.store_id;
+                attempts_hook.lock().unwrap().push(captured);
+                if matches!(store_id, 41 | 44) {
+                    return trigger.into_batch_get_result();
+                }
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: bg
+                        .keys
+                        .iter()
+                        .map(|k| kvrpcpb::KvPair {
+                            key: k.clone(),
+                            value: b"from-45".to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected request");
+        });
+
+        let pd_client = PlanCachePdClient::new(
+            vec![multi_peer_region(1, vec![], vec![20], 1, &[41, 44, 45])],
+            kv,
+        );
+        let bo = Backoff::time_budget(20_000).start();
+        let start = tokio::time::Instant::now();
+
+        let got = run_multi_region_read(
+            pd_client.clone(),
+            read_kind,
+            bo.clone(),
+            Some(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+        let expected_val = match read_kind {
+            MultiRegionReadKind::Get => b"from-45".to_vec(),
+            MultiRegionReadKind::BatchGet => b"from-45from-45".to_vec(),
+        };
+        assert_eq!(got, expected_val);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(bo.total_sleep_ms(), 0);
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec![
+                CapturedReadAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+            ]
+        );
+        assert_eq!(
+            pd_client
+                .region_for_key(&vec![2u8].into())
+                .await
+                .unwrap()
+                .leader
+                .unwrap()
+                .store_id,
+            41
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(ShortTimeoutTrigger::ServerIsBusyDeadline, MultiRegionReadKind::Get)]
+    #[case(ShortTimeoutTrigger::GrpcDeadlineExceeded, MultiRegionReadKind::Get)]
+    #[case(
+        ShortTimeoutTrigger::ServerIsBusyDeadline,
+        MultiRegionReadKind::BatchGet
+    )]
+    #[case(
+        ShortTimeoutTrigger::GrpcDeadlineExceeded,
+        MultiRegionReadKind::BatchGet
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn rr3_short_read_timeout_all_replicas_time_out_backs_off_once_and_retries_leader_with_default_timeout(
+        #[case] trigger: ShortTimeoutTrigger,
+        #[case] read_kind: MultiRegionReadKind,
+    ) {
+        use std::any::Any;
+        use std::sync::Mutex;
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let attempts_hook = attempts.clone();
+        let call = Arc::new(AtomicUsize::new(0));
+        let call_hook = call.clone();
+
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let n = call_hook.fetch_add(1, Ordering::SeqCst);
+            if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                attempts_hook
+                    .lock()
+                    .unwrap()
+                    .push(capture_ctx(get, get.context.as_ref()));
+                if n < 3 {
+                    return trigger.into_get_result();
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"leader-default".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                attempts_hook
+                    .lock()
+                    .unwrap()
+                    .push(capture_ctx(bg, bg.context.as_ref()));
+                if n < 3 {
+                    return trigger.into_batch_get_result();
+                }
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: bg
+                        .keys
+                        .iter()
+                        .map(|k| kvrpcpb::KvPair {
+                            key: k.clone(),
+                            value: b"leader-default".to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected request");
+        });
+
+        let pd_client = PlanCachePdClient::new(
+            vec![multi_peer_region(1, vec![], vec![20], 1, &[41, 44, 45])],
+            kv,
+        );
+        let bo = Backoff::time_budget(20_000).start();
+        #[cfg(feature = "client-go-metrics")]
+        let region_miss_before = {
+            metrics::register();
+            backoff_metric_samples("regionMiss")
+        };
+        let start = tokio::time::Instant::now();
+
+        let got = run_multi_region_read(
+            pd_client.clone(),
+            read_kind,
+            bo.clone(),
+            Some(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+        let expected_val = match read_kind {
+            MultiRegionReadKind::Get => b"leader-default".to_vec(),
+            MultiRegionReadKind::BatchGet => b"leader-defaultleader-default".to_vec(),
+        };
+        let default_rpc_ms = match read_kind {
+            MultiRegionReadKind::Get => 30_000,
+            MultiRegionReadKind::BatchGet => 60_000,
+        };
+        assert_eq!(got, expected_val);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert_eq!(bo.total_sleep_ms(), 2);
+        assert_eq!(bo.longest_sleep(), Some(BackoffType::RegionMiss));
+        #[cfg(feature = "client-go-metrics")]
+        assert!(backoff_metric_samples("regionMiss") > region_miss_before);
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec![
+                CapturedReadAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 0,
+                    rpc_timeout_ms: default_rpc_ms,
+                },
+            ]
+        );
     }
 
     #[rstest::rstest]
@@ -4148,7 +4484,7 @@ mod test {
                 attempts_hook
                     .lock()
                     .unwrap()
-                    .push(capture_ctx(get.context.as_ref()));
+                    .push(capture_ctx(get, get.context.as_ref()));
                 if fail_hook.swap(false, Ordering::SeqCst) {
                     return trigger.into_get_result();
                 }
@@ -4161,7 +4497,7 @@ mod test {
                 attempts_hook
                     .lock()
                     .unwrap()
-                    .push(capture_ctx(bg.context.as_ref()));
+                    .push(capture_ctx(bg, bg.context.as_ref()));
                 if fail_hook.swap(false, Ordering::SeqCst) {
                     return trigger.into_batch_get_result();
                 }
@@ -4194,8 +4530,12 @@ mod test {
         )
         .await
         .unwrap();
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        assert_eq!(bo.total_sleep_ms(), 0);
+        let default_rpc_ms = match read_kind {
+            MultiRegionReadKind::Get => 30_000,
+            MultiRegionReadKind::BatchGet => 60_000,
+        };
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert_eq!(bo.total_sleep_ms(), 2);
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -4206,12 +4546,14 @@ mod test {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: default_rpc_ms,
                 },
             ]
         );
@@ -4226,7 +4568,7 @@ mod test {
         AllBusyRecoversToLeader,
         AllNotLeaderRecoversToLeader,
         AllReadIndexNotReadyRecoversToLeader,
-        AllDefaultDeadlineRecoversToLeader,
+        ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader,
     }
 
     #[rstest::rstest]
@@ -4266,9 +4608,9 @@ mod test {
         6..=6
     )]
     #[case(
-        FollowerFailureCase::AllDefaultDeadlineRecoversToLeader,
+        FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader,
         MultiRegionReadKind::BatchGet,
-        50..=100
+        52..=102
     )]
     #[tokio::test(start_paused = true)]
     async fn rr3_short_read_timeout_follower_failures_advance_and_recover_to_leader(
@@ -4308,6 +4650,7 @@ mod test {
                     })
                 }
                 (FollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower, 44)
+                | (FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader, 44)
                 | (FollowerFailureCase::AllReadIndexNotReadyRecoversToLeader, 44 | 45) => {
                     Some(errorpb::Error {
                         read_index_not_ready: Some(Default::default()),
@@ -4321,10 +4664,10 @@ mod test {
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let (store_id, captured, bg_keys) =
                 if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
-                    let c = capture_ctx(get.context.as_ref());
+                    let c = capture_ctx(get, get.context.as_ref());
                     (c.store_id, c, None)
                 } else if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-                    let c = capture_ctx(bg.context.as_ref());
+                    let c = capture_ctx(bg, bg.context.as_ref());
                     (c.store_id, c, Some(bg.keys.clone()))
                 } else {
                     panic!("unexpected request");
@@ -4349,8 +4692,9 @@ mod test {
                 }
                 if matches!(
                     case,
-                    FollowerFailureCase::AllDefaultDeadlineRecoversToLeader
-                ) {
+                    FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader
+                ) && store_id == 45
+                {
                     return Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
                         "follower slow",
                     )));
@@ -4407,6 +4751,10 @@ mod test {
             MultiRegionReadKind::Get => b"ok".to_vec(),
             MultiRegionReadKind::BatchGet => b"okok".to_vec(),
         };
+        let default_rpc_ms = match read_kind {
+            MultiRegionReadKind::Get => 30_000,
+            MultiRegionReadKind::BatchGet => 60_000,
+        };
         assert_eq!(got, expected_val);
         assert!(
             expected_sleep_ms_range.contains(&bo.total_sleep_ms()),
@@ -4429,54 +4777,112 @@ mod test {
         let expected_attempts = match case {
             FollowerFailureCase::BusyAdvancesToSecondFollower
             | FollowerFailureCase::NotLeaderAdvancesToSecondFollower
-            | FollowerFailureCase::UnavailableAdvancesToSecondFollower
-            | FollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower => vec![
+            | FollowerFailureCase::UnavailableAdvancesToSecondFollower => vec![
                 CapturedReadAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+            ],
+            FollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower => vec![
+                CapturedReadAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 45,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: default_rpc_ms,
                 },
             ],
             FollowerFailureCase::AllBusyRecoversToLeader
-            | FollowerFailureCase::AllNotLeaderRecoversToLeader
-            | FollowerFailureCase::AllReadIndexNotReadyRecoversToLeader
-            | FollowerFailureCase::AllDefaultDeadlineRecoversToLeader => vec![
+            | FollowerFailureCase::AllNotLeaderRecoversToLeader => vec![
                 CapturedReadAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 45,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: default_rpc_ms,
+                },
+            ],
+            FollowerFailureCase::AllReadIndexNotReadyRecoversToLeader
+            | FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader => vec![
+                CapturedReadAttempt {
+                    store_id: 41,
+                    replica_read: false,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 45,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: default_rpc_ms,
                 },
                 CapturedReadAttempt {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: default_rpc_ms,
                 },
             ],
         };
@@ -4498,7 +4904,10 @@ mod test {
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
                 let ctx = get.context.as_ref().unwrap();
-                attempts_hook.lock().unwrap().push(capture_ctx(Some(ctx)));
+                attempts_hook
+                    .lock()
+                    .unwrap()
+                    .push(capture_ctx(get, Some(ctx)));
                 hints_hook
                     .lock()
                     .unwrap()
@@ -4581,18 +4990,21 @@ mod test {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
+                },
+                CapturedReadAttempt {
+                    store_id: 44,
+                    replica_read: true,
+                    stale_read: false,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 44,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
-                },
-                CapturedReadAttempt {
-                    store_id: 44,
-                    replica_read: true,
-                    stale_read: false,
-                    deadline_ms: 0,
+                    rpc_timeout_ms: 30_000,
                 },
             ]
         );
@@ -4626,7 +5038,7 @@ mod test {
 
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let get = req.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
-            let captured = capture_ctx(get.context.as_ref());
+            let captured = capture_ctx(get, get.context.as_ref());
             let store_id = captured.store_id;
             attempts_hook.lock().unwrap().push(captured);
             if store_id == 41 {
@@ -4660,12 +5072,14 @@ mod test {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
                     store_id: 44,
                     replica_read: false,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
             ]
         );
@@ -4691,7 +5105,7 @@ mod test {
 
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             if let Some(prewrite) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
-                let captured = capture_ctx(prewrite.context.as_ref());
+                let captured = capture_ctx(prewrite, prewrite.context.as_ref());
                 let store_id = captured.store_id;
                 attempts_hook.lock().unwrap().push(captured);
                 if store_id == 41 {
@@ -4700,7 +5114,7 @@ mod test {
                 return Ok(Box::new(kvrpcpb::PrewriteResponse::default()) as Box<dyn Any>);
             }
             if let Some(check) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
-                let captured = capture_ctx(check.context.as_ref());
+                let captured = capture_ctx(check, check.context.as_ref());
                 let store_id = captured.store_id;
                 attempts_hook.lock().unwrap().push(captured);
                 if store_id == 41 {
@@ -4775,7 +5189,7 @@ mod test {
 
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let get = req.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
-            let captured = capture_ctx(get.context.as_ref());
+            let captured = capture_ctx(get, get.context.as_ref());
             let store_id = captured.store_id;
             attempts_hook.lock().unwrap().push(captured);
             if store_id == 41 {
@@ -4806,12 +5220,14 @@ mod test {
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: 30_000,
                 },
                 CapturedReadAttempt {
                     store_id: 44,
                     replica_read: false,
                     stale_read: false,
                     deadline_ms: 0,
+                    rpc_timeout_ms: 30_000,
                 },
             ]
         );
