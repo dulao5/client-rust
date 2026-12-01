@@ -48,6 +48,12 @@ pub struct Config {
     /// `overload-threshold`, `max-concurrency-request-limit`, with client-go's defaults:
     /// batching on, up to 128 requests per batch).
     pub batch: BatchConfig,
+    /// Maximum number of startup attempts when connecting to PD (`pd/client`
+    /// `opt.maxInitClusterRetries`, default `100`).
+    pub pd_init_max_retries: usize,
+    /// Ticker interval between startup PD connection retries (`pd/client`
+    /// `pdServiceDiscovery.initRetry`, default `1s`).
+    pub pd_init_retry_interval: Duration,
 }
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -59,6 +65,10 @@ const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = usize::MAX;
 const DEFAULT_GRPC_CONNECTION_COUNT: usize = 1;
 pub(crate) const DEFAULT_GRPC_KEEPALIVE_TIME: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
+// go: pd/client opt.maxInitClusterRetries L1
+pub(crate) const DEFAULT_PD_INIT_MAX_RETRIES: usize = 100;
+// go: pd/client servicediscovery.pdServiceDiscovery.initRetry L1
+pub(crate) const DEFAULT_PD_INIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 fn non_empty_path(path: PathBuf) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
@@ -81,6 +91,8 @@ impl Default for Config {
             grpc_keepalive_time: DEFAULT_GRPC_KEEPALIVE_TIME,
             grpc_keepalive_timeout: DEFAULT_GRPC_KEEPALIVE_TIMEOUT,
             batch: BatchConfig::default(),
+            pd_init_max_retries: DEFAULT_PD_INIT_MAX_RETRIES,
+            pd_init_retry_interval: DEFAULT_PD_INIT_RETRY_INTERVAL,
         }
     }
 }
@@ -222,6 +234,22 @@ impl Config {
         self.keyspace = Some(keyspace.to_owned());
         self
     }
+
+    /// Set the maximum number of startup attempts when connecting to PD (clamped to at least `1`;
+    /// defaults to `100`, matching `pd/client` `opt.maxInitClusterRetries`).
+    #[must_use]
+    pub fn with_pd_init_max_retries(mut self, retries: usize) -> Self {
+        self.pd_init_max_retries = retries.max(1);
+        self
+    }
+
+    /// Set the ticker interval between startup PD connection retries (defaults to `1s`, matching
+    /// `pd/client` `pdServiceDiscovery.initRetry`).
+    #[must_use]
+    pub fn with_pd_init_retry_interval(mut self, interval: Duration) -> Self {
+        self.pd_init_retry_interval = interval;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -287,5 +315,26 @@ mod tests {
         assert!(json.contains("grpc-keepalive-timeout"));
         let decoded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn pd_init_retry_defaults_and_overrides_match_pd_client() {
+        let cfg = Config::default();
+        assert_eq!(cfg.pd_init_max_retries, 100);
+        assert_eq!(cfg.pd_init_retry_interval, Duration::from_secs(1));
+
+        let custom = Config::default()
+            .with_pd_init_max_retries(5)
+            .with_pd_init_retry_interval(Duration::from_millis(200));
+        assert_eq!(custom.pd_init_max_retries, 5);
+        assert_eq!(custom.pd_init_retry_interval, Duration::from_millis(200));
+
+        // Zero retries clamps to at least 1 attempt.
+        let clamped = Config::default().with_pd_init_max_retries(0);
+        assert_eq!(clamped.pd_init_max_retries, 1);
+
+        let from_empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.pd_init_max_retries, 100);
+        assert_eq!(from_empty.pd_init_retry_interval, Duration::from_secs(1));
     }
 }

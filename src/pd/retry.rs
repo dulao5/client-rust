@@ -194,8 +194,28 @@ impl RetryClient<Cluster> {
         security_mgr: Arc<SecurityManager>,
         timeout: Duration,
     ) -> Result<RetryClient> {
+        Self::connect_with_retry(
+            endpoints,
+            security_mgr,
+            timeout,
+            crate::config::DEFAULT_PD_INIT_MAX_RETRIES,
+            crate::config::DEFAULT_PD_INIT_RETRY_INTERVAL,
+        )
+        .await
+    }
+
+    // go: pd/client servicediscovery.pdServiceDiscovery.Init L2
+    pub async fn connect_with_retry(
+        endpoints: &[String],
+        security_mgr: Arc<SecurityManager>,
+        timeout: Duration,
+        max_retries: usize,
+        retry_interval: Duration,
+    ) -> Result<RetryClient> {
         let connection = Connection::new(security_mgr);
-        let connected = connection.connect_cluster(endpoints, timeout).await?;
+        let connected = connection
+            .connect_cluster_with_retry(endpoints, timeout, max_retries, retry_interval)
+            .await?;
         let cluster_id = connected.id();
         let cluster = RwLock::new((connected, Instant::now()));
         Ok(RetryClient {
