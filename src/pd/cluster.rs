@@ -52,40 +52,41 @@ impl Cluster {
     }
 
     pub async fn get_region(
-        &mut self,
+        &self,
         key: Vec<u8>,
         timeout: Duration,
     ) -> Result<pdpb::GetRegionResponse> {
         let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
         req.region_key = key;
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
     pub async fn get_prev_region(
-        &mut self,
+        &self,
         key: Vec<u8>,
         timeout: Duration,
     ) -> Result<pdpb::GetRegionResponse> {
         let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
         req.region_key = key;
-        GetPrevRegionRequest(req)
-            .send(&mut self.client, timeout)
-            .await
+        let mut client = self.client.clone();
+        GetPrevRegionRequest(req).send(&mut client, timeout).await
     }
 
     pub async fn get_region_by_id(
-        &mut self,
+        &self,
         id: u64,
         timeout: Duration,
     ) -> Result<pdpb::GetRegionResponse> {
         let mut req = pd_request!(self.id, pdpb::GetRegionByIdRequest);
         req.region_id = id;
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
     // go: client-go pd.client.ScanRegions L2
     pub async fn scan_regions(
-        &mut self,
+        &self,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: i32,
@@ -95,12 +96,13 @@ impl Cluster {
         req.start_key = start_key;
         req.end_key = end_key;
         req.limit = limit;
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
     // go: client-go pd.client.BatchScanRegions L2
     pub async fn batch_scan_regions(
-        &mut self,
+        &self,
         ranges: Vec<pdpb::KeyRange>,
         limit: i32,
         contain_all_key_range: bool,
@@ -112,25 +114,21 @@ impl Cluster {
         req.limit = limit;
         req.contain_all_key_range = contain_all_key_range;
         req.need_buckets = need_buckets;
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
-    pub async fn get_store(
-        &mut self,
-        id: u64,
-        timeout: Duration,
-    ) -> Result<pdpb::GetStoreResponse> {
+    pub async fn get_store(&self, id: u64, timeout: Duration) -> Result<pdpb::GetStoreResponse> {
         let mut req = pd_request!(self.id, pdpb::GetStoreRequest);
         req.store_id = id;
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
-    pub async fn get_all_stores(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<pdpb::GetAllStoresResponse> {
+    pub async fn get_all_stores(&self, timeout: Duration) -> Result<pdpb::GetAllStoresResponse> {
         let req = pd_request!(self.id, pdpb::GetAllStoresRequest);
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
     pub async fn get_timestamp(&self) -> Result<Timestamp> {
@@ -142,23 +140,25 @@ impl Cluster {
     }
 
     pub async fn update_safepoint(
-        &mut self,
+        &self,
         safepoint: u64,
         timeout: Duration,
     ) -> Result<pdpb::UpdateGcSafePointResponse> {
         let mut req = pd_request!(self.id, pdpb::UpdateGcSafePointRequest);
         req.safe_point = safepoint;
-        req.send(&mut self.client, timeout).await
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
     }
 
     pub async fn load_keyspace(
-        &mut self,
+        &self,
         keyspace: &str,
         timeout: Duration,
     ) -> Result<keyspacepb::KeyspaceMeta> {
         let mut req = pd_request!(self.id, keyspacepb::LoadKeyspaceRequest);
         req.name = keyspace.to_string();
-        let resp = req.send(&mut self.keyspace_client, timeout).await?;
+        let mut keyspace_client = self.keyspace_client.clone();
+        let resp = req.send(&mut keyspace_client, timeout).await?;
         let keyspace = resp
             .keyspace
             .ok_or_else(|| Error::KeyspaceNotFound(keyspace.to_owned()))?;
@@ -257,14 +257,16 @@ impl Connection {
         Ok(cluster)
     }
 
-    // Re-establish connection with PD leader in asynchronous fashion.
-    pub async fn reconnect(&self, cluster: &mut Cluster, timeout: Duration) -> Result<()> {
+    // Re-establish connection with PD leader in asynchronous fashion without mutating
+    // the caller's existing `Cluster` handle in place.
+    // go: pd/client servicediscovery.pdServiceDiscovery.updateMember L2
+    pub async fn reconnect(&self, cluster: &Cluster, timeout: Duration) -> Result<Cluster> {
         warn!("updating pd client");
         let start = Instant::now();
         let (client, keyspace_client, members) =
             self.try_connect_leader(&cluster.members, timeout).await?;
         let tso = TimestampOracle::new(cluster.id, &client)?;
-        *cluster = Cluster {
+        let next = Cluster {
             id: cluster.id,
             client,
             keyspace_client,
@@ -273,7 +275,7 @@ impl Connection {
         };
 
         info!(spent:% = GoDuration(start.elapsed()); "updating PD client done");
-        Ok(())
+        Ok(next)
     }
 
     // go: pd/client servicediscovery.pdServiceDiscovery.initClusterID L2
