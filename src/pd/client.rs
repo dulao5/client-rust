@@ -572,13 +572,12 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         MakePd: FnOnce(Arc<SecurityManager>) -> PdFut,
     {
         let security_mgr = Arc::new(
-            if let (Some(ca_path), Some(cert_path), Some(key_path)) =
-                (&config.ca_path, &config.cert_path, &config.key_path)
-            {
-                SecurityManager::load(ca_path, cert_path, key_path)?
-            } else {
-                SecurityManager::default()
-            },
+            SecurityManager::load_optional(
+                config.ca_path.as_deref(),
+                config.cert_path.as_deref(),
+                config.key_path.as_deref(),
+            )?
+            .with_keepalive(config.grpc_keepalive_time, config.grpc_keepalive_timeout),
         );
 
         let pd = Arc::new(pd(security_mgr.clone()).await?);
@@ -1368,6 +1367,77 @@ pub mod test {
             )
             .await,
             EpochNotMatchOutcome::Updated
+        );
+    }
+
+    #[tokio::test]
+    async fn pd_rpc_client_propagates_ca_only_tls_and_keepalive() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca_path = temp.path().join("ca.pem");
+        let cert_path = temp.path().join("cert.pem");
+        let key_path = temp.path().join("key.pem");
+        std::fs::write(&ca_path, b"ca").unwrap();
+        std::fs::write(&cert_path, b"cert").unwrap();
+        std::fs::write(&key_path, b"key").unwrap();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kv_cap = captured.clone();
+        let pd_cap = captured.clone();
+        let cfg = Config::default().with_ca(&ca_path).with_grpc_keepalive(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(5),
+        );
+        PdRpcClient::new(
+            cfg,
+            move |sm| {
+                kv_cap.lock().unwrap().push(sm);
+                MockKvConnect
+            },
+            move |sm| async move {
+                pd_cap.lock().unwrap().push(sm.clone());
+                Ok(RetryClient::new_with_cluster(
+                    sm,
+                    Config::default().timeout,
+                    MockCluster,
+                ))
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        {
+            let sms = captured.lock().unwrap();
+            assert_eq!(sms.len(), 2);
+            for sm in sms.iter() {
+                assert!(sm.is_tls_enabled());
+                assert!(!sm.has_client_identity());
+                assert_eq!(sm.keepalive_time(), std::time::Duration::from_secs(20));
+                assert_eq!(sm.keepalive_timeout(), std::time::Duration::from_secs(5));
+            }
+            assert!(Arc::ptr_eq(&sms[0], &sms[1]));
+        }
+
+        // Partial TLS credentials fail at client construction time.
+        let partial_cfg = Config::default().with_security(&ca_path, &cert_path, "");
+        let err = PdRpcClient::new(
+            partial_cfg,
+            |_| MockKvConnect,
+            |sm| async move {
+                Ok(RetryClient::new_with_cluster(
+                    sm,
+                    Config::default().timeout,
+                    MockCluster,
+                ))
+            },
+            false,
+        )
+        .await
+        .err()
+        .expect("partial TLS paths must fail");
+        assert!(
+            format!("{err}").contains("both client certificate and private key"),
+            "unexpected error: {err}"
         );
     }
 }
