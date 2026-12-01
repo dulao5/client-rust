@@ -111,6 +111,11 @@ const FLAG_PREFER_LEADER: u8 = 1 << 2;
 const FLAG_LABEL_MATCHES: u8 = 1 << 3;
 const FLAG_NOT_SLOW: u8 = 1 << 4;
 
+/// Maximum attempts against the cached leader in [`ReplicaReadType::Leader`] mode (`client-go`
+/// `maxReplicaAttempt = 10`, `internal/locate/region_request.go:709`) for errors that retry the
+/// leader in place without marking `not_leader` (such as `StaleCommand`).
+pub(crate) const MAX_REPLICA_ATTEMPT: u32 = 10;
+
 /// Returns `true` when `store_labels` contains every `(key, value)` pair in `target_labels`
 /// (including trivially when `target_labels` is empty), matching client-go `Store.IsLabelsMatch`
 /// (`internal/locate/store_cache.go:360-386`).
@@ -720,6 +725,28 @@ impl ReplicaSelector {
             self.busy_count = 0;
         }
         self.busy_count = self.busy_count.saturating_add(1);
+    }
+
+    /// Record a `StaleCommand` response on the currently selected replica.
+    ///
+    /// Mirrors `client-go`'s `isLeaderCandidate` (`internal/locate/replica_selector.go:233-248`,
+    /// `internal/locate/region_request.go:709`): in `Leader` mode (outside deadline failover or
+    /// one-shot follower probe), keeps the cached leader selectable for up to
+    /// [`MAX_REPLICA_ATTEMPT`] (10) attempts before stepping through the remaining voters once each;
+    /// in non-`Leader` modes (`Follower`, `Mixed`, `PreferLeader`), leaves `attempted_in_round` set
+    /// so the selector immediately moves to the next untried candidate.
+    // go: client-go locate.isLeaderCandidate L2
+    pub(crate) fn on_stale_command(&mut self) {
+        let Some(idx) = self.current_idx else {
+            return;
+        };
+        if !self.is_non_leader_mode() && !self.followers_only_round && !self.in_deadline_failover()
+        {
+            let replica = &mut self.replicas[idx];
+            if replica.is_leader && replica.attempts < MAX_REPLICA_ATTEMPT {
+                replica.attempted_in_round = false;
+            }
+        }
     }
 }
 
@@ -1413,5 +1440,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(41, false), (44, false), (45, false)]
         );
+    }
+
+    #[test]
+    fn on_stale_command_retries_leader_up_to_max_then_steps_through_voters() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44, p45], Some(p41));
+
+        // Leader mode: retries leader up to MAX_REPLICA_ATTEMPT (10) attempts, then walks
+        // remaining voters once each with `replica_read = false`.
+        let mut leader_sel = ReplicaSelector::new(region.clone(), true);
+        assert!(!leader_sel.begin_round());
+        let mut leader_stores = Vec::new();
+        while let Some(target) = leader_sel.next(|_| Liveness::Reachable) {
+            assert!(!target.replica_read);
+            leader_stores.push((target.peer.store_id, target.is_fallback));
+            leader_sel.on_stale_command();
+        }
+        let mut expected = vec![(41, false); MAX_REPLICA_ATTEMPT as usize];
+        expected.push((44, true));
+        expected.push((45, true));
+        assert_eq!(leader_stores, expected);
+
+        // Follower mode: each candidate is attempted at most once before exhausting.
+        let mut follower_sel =
+            ReplicaSelector::new_with_mode(region, true, ReplicaRead::follower());
+        assert!(!follower_sel.begin_round());
+        let mut follower_stores = Vec::new();
+        while let Some(target) = follower_sel.next(|_| Liveness::Reachable) {
+            follower_stores.push(target.peer.store_id);
+            follower_sel.on_stale_command();
+        }
+        assert_eq!(follower_stores.len(), 3);
+        let unique: HashSet<u64> = follower_stores.into_iter().collect();
+        assert_eq!(unique, HashSet::from([41, 44, 45]));
     }
 }

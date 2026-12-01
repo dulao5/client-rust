@@ -1719,6 +1719,7 @@ pub(crate) async fn retry_on_region_error<PdC: PdClient>(
 // 1. Ok(true): error has been resolved, retry immediately
 // 2. Ok(false): backoff, and then retry
 // 3. Err(Error): can't be resolved, return the error to upper level
+// go: client-go locate.RegionRequestSender.onRegionError L2
 pub(crate) async fn handle_region_error<PdC: PdClient>(
     pd_client: Arc<PdC>,
     e: &errorpb::Error,
@@ -1768,8 +1769,13 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         error!(region:? = ver_id, error:? = e; "tikv reports KeyNotInRegion");
         pd_client.invalidate_region_cache(ver_id).await;
         Ok(false)
-    } else if e.stale_command.is_some() || e.region_not_found.is_some() {
+    } else if e.region_not_found.is_some() {
         pd_client.invalidate_region_cache(ver_id).await;
+        Ok(false)
+    } else if e.stale_command.is_some() {
+        // client-go `region_request.go:1969-1981`: without a replica selector, `StaleCommand`
+        // backs off `BoStaleCmd` without invalidating the region cache (a Raft term bump does
+        // not mean region boundaries or peers changed).
         Ok(false)
     } else if e.read_index_not_ready.is_some()
         || e.proposal_in_merging_mode.is_some()
@@ -1819,19 +1825,20 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
 // 1. Ok(true): error has been resolved, retry immediately
 // 2. Ok(false): backoff, and then retry
 // 3. Err(Error): can't be resolved, return the error to upper level
+// go: client-go locate.RegionRequestSender.onRegionError L2
 pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
     pd_client: Arc<PdC>,
     region_store: RegionStore,
     error: EpochNotMatch,
 ) -> Result<EpochNotMatchOutcome> {
     let ver_id = region_store.region_with_leader.ver_id();
-    let responding_store_id = region_store
+    let leader_hint_store_id = region_store
         .region_with_leader
         .leader
         .as_ref()
         .map(|peer| peer.store_id);
     Ok(pd_client
-        .on_region_epoch_not_match(ver_id, responding_store_id, error.current_regions)
+        .on_region_epoch_not_match(ver_id, leader_hint_store_id, error.current_regions)
         .await)
 }
 
@@ -3616,11 +3623,11 @@ mod test {
         async fn on_region_epoch_not_match(
             &self,
             ver_id: RegionVerId,
-            responding_store_id: Option<StoreId>,
+            leader_hint_store_id: Option<StoreId>,
             current_regions: Vec<metapb::Region>,
         ) -> EpochNotMatchOutcome {
             self.cache
-                .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+                .on_region_epoch_not_match(ver_id, leader_hint_store_id, current_regions)
                 .await
         }
     }
@@ -6495,7 +6502,7 @@ mod test {
     ) {
         use std::sync::Mutex;
 
-        // Child 1 lists store 42 before store 41 so the test proves responding_store_id (41)
+        // Child 1 lists store 42 before store 41 so the test proves leader_hint_store_id (41)
         // overrides peer order as the initial work leader; child 2 is hosted on store 43.
         let split_left = metapb::Region {
             id: 1,
@@ -6888,5 +6895,58 @@ mod test {
                 .ver,
             2
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_command_does_not_invalidate_region_cache() {
+        use std::any::Any;
+
+        use crate::mock::MockKvClient;
+
+        let pd_regions = vec![multi_peer_region(1, vec![], vec![20], 1, &[41])];
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let n = attempts_hook.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Ok(rr4_region_err_response(
+                    req,
+                    errorpb::Error {
+                        stale_command: Some(Default::default()),
+                        ..Default::default()
+                    },
+                ));
+            }
+            rr4_kv_ok_value(req, b"ok", &std::sync::Mutex::new(Vec::new()))
+                .unwrap()
+                .1
+        });
+        let pd_client = PlanCachePdClient::new(pd_regions, kv);
+        let ver = pd_client
+            .region_for_key(&vec![2u8].into())
+            .await
+            .unwrap()
+            .ver_id();
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+
+        let bo = Backoff::no_jitter_backoff(2, 100, 3);
+        let got = run_multi_region_read_with_mode(
+            pd_client.clone(),
+            MultiRegionReadKind::Get,
+            bo,
+            None,
+            ReplicaRead::leader(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, b"ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        // Preserves RegionCache across StaleCommand retry (0 extra PD GetRegion calls).
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert!(pd_client
+            .cached_region_for_ver_id(&ver)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

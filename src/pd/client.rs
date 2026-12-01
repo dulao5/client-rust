@@ -313,11 +313,14 @@ pub trait PdClient: Send + Sync + 'static {
     ///
     /// Cache-backed clients update their local [`RegionCache`] directly without a PD round-trip
     /// when `current_regions` advances the epoch, preserve the cache when TiKV is behind
-    /// `ver_id`, and invalidate `ver_id` when `current_regions` is empty or unusable.
+    /// `ver_id`, and invalidate `ver_id` when `current_regions` is empty or unusable. Callers
+    /// pass `leader_hint_store_id` from the cached leader (`region_with_leader.leader`) so
+    /// follower/mixed reads never crown a responding follower as the initial leader.
+    // go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
     async fn on_region_epoch_not_match(
         &self,
         ver_id: RegionVerId,
-        _responding_store_id: Option<StoreId>,
+        _leader_hint_store_id: Option<StoreId>,
         current_regions: Vec<metapb::Region>,
     ) -> EpochNotMatchOutcome {
         if is_tikv_behind(&ver_id, &current_regions) {
@@ -514,17 +517,18 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         }
     }
 
+    // go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
     async fn on_region_epoch_not_match(
         &self,
         ver_id: RegionVerId,
-        responding_store_id: Option<StoreId>,
+        leader_hint_store_id: Option<StoreId>,
         current_regions: Vec<metapb::Region>,
     ) -> EpochNotMatchOutcome {
         on_region_epoch_not_match_with_codec(
             &self.region_cache,
             self.enable_codec,
             ver_id,
-            responding_store_id,
+            leader_hint_store_id,
             current_regions,
         )
         .await
@@ -601,8 +605,8 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         self.pd.cluster_id()
     }
 
-    /// Configure the Tokio runtime handle used for [`StoreLiveness`], [`LowResolutionTs`],
-    /// and [`SafeTsCache`] background loops.
+    /// Configure the Tokio runtime handle used for [`RegionCache`] background GC, [`StoreLiveness`],
+    /// [`LowResolutionTs`], and [`SafeTsCache`] background loops.
     ///
     /// Returns `true` if the handle was installed, or `false` if a handle was already set or
     /// `store_liveness` has already been initialized.
@@ -613,6 +617,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         if self.liveness_runtime.set(handle.clone()).is_err() {
             return false;
         }
+        self.region_cache.set_runtime(handle.clone());
         if let Some(lr) = self.low_resolution_ts.get() {
             lr.set_runtime(handle.clone());
         }
@@ -746,11 +751,12 @@ async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
     }
 }
 
+// go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
 async fn on_region_epoch_not_match_with_codec<C: RetryClientTrait>(
     region_cache: &RegionCache<C>,
     enable_codec: bool,
     ver_id: RegionVerId,
-    responding_store_id: Option<StoreId>,
+    leader_hint_store_id: Option<StoreId>,
     current_regions: Vec<metapb::Region>,
 ) -> EpochNotMatchOutcome {
     if enable_codec
@@ -764,7 +770,7 @@ async fn on_region_epoch_not_match_with_codec<C: RetryClientTrait>(
         return EpochNotMatchOutcome::Invalidated;
     }
     region_cache
-        .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+        .on_region_epoch_not_match(ver_id, leader_hint_store_id, current_regions)
         .await
 }
 

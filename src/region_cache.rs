@@ -3,12 +3,20 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
+use std::time::Duration;
 
 use log::debug;
 use log::info;
+use rand::Rng;
+use tokio::sync::watch;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 use crate::common::Error;
 use crate::metrics;
@@ -27,6 +35,39 @@ use crate::Result;
 
 const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
 
+/// Default idle TTL for cached regions (`client-go` `regionCacheTTLSec = 600`,
+/// `internal/locate/region_cache.go:142`).
+pub(crate) const DEFAULT_REGION_CACHE_TTL: Duration = Duration::from_secs(600);
+/// Default maximum random jitter added on top of [`DEFAULT_REGION_CACHE_TTL`] (`client-go`
+/// `regionCacheTTLJitterSec = 60`, `internal/locate/region_cache.go:150`).
+pub(crate) const DEFAULT_REGION_CACHE_JITTER: Duration = Duration::from_secs(60);
+/// Default background GC interval (`client-go` `cleanCacheInterval = time.Second`,
+/// `internal/locate/region_cache.go:2801`).
+pub(crate) const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum cached regions checked per background GC tick (`client-go`
+/// `cleanRegionNumPerRound = 50`, `internal/locate/region_cache.go:2802`).
+pub(crate) const DEFAULT_GC_REGION_NUM_PER_ROUND: usize = 50;
+
+/// Configuration for [`RegionCache`] idle TTL, jitter, and background eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegionCacheConfig {
+    pub(crate) ttl: Duration,
+    pub(crate) jitter: Duration,
+    pub(crate) gc_interval: Duration,
+    pub(crate) gc_limit: usize,
+}
+
+impl Default for RegionCacheConfig {
+    fn default() -> Self {
+        Self {
+            ttl: DEFAULT_REGION_CACHE_TTL,
+            jitter: DEFAULT_REGION_CACHE_JITTER,
+            gc_interval: DEFAULT_GC_INTERVAL,
+            gc_limit: DEFAULT_GC_REGION_NUM_PER_ROUND,
+        }
+    }
+}
+
 /// Outcome of handling an `EpochNotMatch` error's `current_regions` against the local cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EpochNotMatchOutcome {
@@ -36,14 +77,23 @@ pub enum EpochNotMatchOutcome {
     /// TiKV reported an older epoch for `ver_id.id` than our cached `ver_id`; preserve the cache
     /// and back off `BoRegionMiss`.
     TikvBehind,
-    /// `current_regions` was empty, invalid, or carried no newer region; `ver_id` was invalidated
-    /// and caller should back off `BoRegionMiss`.
+    /// `current_regions` was empty, lacked an epoch or electable voter, had an invalid key range,
+    /// failed to advance the epoch, or (with codec enabled) failed memcomparable decoding; `ver_id`
+    /// was invalidated and the caller should back off `BoRegionMiss` before reloading from PD.
+    ///
+    /// Intentional conservative go-gap: when `current_regions` is empty, both `client-go`
+    /// (`IsFakeRegionError` in `txnkv/*` and `coprocessor.go`) and `client-rust` back off
+    /// `BoRegionMiss`; when `current_regions` is non-empty but unusable, `client-go`'s
+    /// `IsFakeRegionError` is `false` so KV callers reload without sleeping (risking a tight loop
+    /// on malformed metadata), whereas `client-rust` pays one `BoRegionMiss` (2 ms initial step)
+    /// before reloading from PD.
     Invalidated,
 }
 
 /// Returns `true` when `current_regions` contains a region with `id == ver_id.id` whose epoch is
 /// older than `ver_id` (`conf_ver < ver_id.conf_ver || version < ver_id.ver`), meaning TiKV has
 /// not yet applied a conf change/split/merge that our cache already knows.
+// go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
 pub(crate) fn is_tikv_behind(ver_id: &RegionVerId, current_regions: &[metapb::Region]) -> bool {
     current_regions.iter().any(|meta| {
         if meta.id != ver_id.id {
@@ -57,13 +107,14 @@ pub(crate) fn is_tikv_behind(ver_id: &RegionVerId, current_regions: &[metapb::Re
     })
 }
 
+// go: client-go locate.Region.switchWorkLeaderToPeer L2
 fn select_initial_leader_peer(
     peers: &[metapb::Peer],
-    responding_store_id: Option<StoreId>,
+    leader_hint_store_id: Option<StoreId>,
 ) -> Option<metapb::Peer> {
     let is_electable =
         |peer: &&metapb::Peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32;
-    if let Some(store_id) = responding_store_id {
+    if let Some(store_id) = leader_hint_store_id {
         if let Some(peer) = peers
             .iter()
             .filter(is_electable)
@@ -75,11 +126,34 @@ fn select_initial_leader_peer(
     peers.iter().find(is_electable).cloned()
 }
 
+struct CachedRegion {
+    region: RegionWithLeader,
+    /// Monotonic expiry timestamp in milliseconds relative to `RegionCacheCore::start`.
+    ttl_ms: AtomicI64,
+}
+
+impl CachedRegion {
+    fn new(region: RegionWithLeader, ttl_ms: i64) -> Self {
+        Self {
+            region,
+            ttl_ms: AtomicI64::new(ttl_ms),
+        }
+    }
+
+    // go: client-go locate.Region.isCacheTTLExpired L1
+    fn is_ttl_expired(&self, now_ms: i64) -> bool {
+        now_ms > self.ttl_ms.load(Ordering::Acquire)
+    }
+
+    fn refresh_ttl(&self, new_ttl_ms: i64) {
+        self.ttl_ms.store(new_ttl_ms, Ordering::Release);
+    }
+}
+
 struct RegionCacheMap {
-    /// RegionVerID -> Region. It stores the concrete region caches.
+    /// RegionVerID -> CachedRegion. It stores the concrete region caches.
     /// RegionVerID is the unique identifer of a region *across time*.
-    // TODO: does it need TTL?
-    ver_id_to_region: HashMap<RegionVerId, RegionWithLeader>,
+    ver_id_to_region: HashMap<RegionVerId, CachedRegion>,
     /// Start_key -> RegionVerID
     ///
     /// Invariant: there are no intersecting regions in the map at any time.
@@ -102,16 +176,46 @@ impl RegionCacheMap {
         }
     }
 
+    // go: client-go locate.regionIndexMu.removeVersionFromCache L2
+    fn remove_region_entry(&mut self, ver_id: &RegionVerId) -> Option<CachedRegion> {
+        let entry = self.ver_id_to_region.remove(ver_id)?;
+        let region_id = entry.region.id();
+        let start_key = entry.region.start_key();
+        if self.id_to_ver_id.get(&region_id) == Some(ver_id) {
+            self.id_to_ver_id.remove(&region_id);
+        }
+        if self.key_to_ver_id.get(&start_key) == Some(ver_id) {
+            self.key_to_ver_id.remove(&start_key);
+        }
+        Some(entry)
+    }
+
+    // go: client-go locate.RegionCache.InvalidateCachedRegion L2
     fn invalidate_region(&mut self, ver_id: &RegionVerId) {
-        if let Some(region) = self.ver_id_to_region.remove(ver_id) {
-            self.id_to_ver_id.remove(&region.id());
-            self.key_to_ver_id.remove(&region.start_key());
+        if self.remove_region_entry(ver_id).is_some() {
             metrics::region_cache(RegionCacheOp::InvalidateRegionFromCache, true);
             debug!(region:? = ver_id; "invalidated region cache entry");
         }
     }
 
-    fn insert_region(&mut self, region: RegionWithLeader, preserve_existing_leader: bool) -> bool {
+    // go: client-go locate.RegionCache.gcRoundFunc L2
+    fn evict_expired_region(&mut self, ver_id: &RegionVerId) -> bool {
+        // Like client-go `gcRoundFunc`, TTL eviction deletes the map/BTree entries directly without
+        // bumping `InvalidateRegionFromCache`.
+        let evicted = self.remove_region_entry(ver_id).is_some();
+        if evicted {
+            debug!(region:? = ver_id; "evicted expired region cache entry");
+        }
+        evicted
+    }
+
+    // go: client-go locate.regionIndexMu.insertRegionToCache L2
+    fn insert_region(
+        &mut self,
+        region: RegionWithLeader,
+        preserve_existing_leader: bool,
+        ttl_ms: i64,
+    ) {
         let new_ver = region.ver_id();
         if let Some(old_ver) = self.id_to_ver_id.get(&region.id()) {
             if old_ver.ver > new_ver.ver || old_ver.conf_ver > new_ver.conf_ver {
@@ -121,12 +225,13 @@ impl RegionCacheMap {
                     incoming_ver:? = new_ver;
                     "skipping stale region insert for region id"
                 );
-                return false;
+                return;
             }
             if preserve_existing_leader && old_ver == &new_ver {
                 if let Some(existing) = self.ver_id_to_region.get(old_ver) {
-                    if existing.leader.is_some() {
-                        return true;
+                    if existing.region.leader.is_some() {
+                        existing.refresh_ttl(ttl_ms);
+                        return;
                     }
                 }
             }
@@ -145,7 +250,7 @@ impl RegionCacheMap {
             self.key_to_ver_id.range::<Key, _>(..end_key)
         };
         while let Some((_, ver_id_in_cache)) = search_range.next_back() {
-            let region_in_cache = self.ver_id_to_region.get(ver_id_in_cache).unwrap();
+            let region_in_cache = &self.ver_id_to_region.get(ver_id_in_cache).unwrap().region;
             let cache_ver = region_in_cache.ver_id();
             // Empty `end_key` represents +infinity in TiKV region ranges.
             if region_in_cache.region.end_key.is_empty()
@@ -158,7 +263,7 @@ impl RegionCacheMap {
                         incoming_ver:? = new_ver;
                         "skipping stale region insert overlapping newer cached region"
                     );
-                    return false;
+                    return;
                 }
                 to_be_removed.insert(ver_id_in_cache.clone());
             } else {
@@ -174,128 +279,377 @@ impl RegionCacheMap {
                     incoming_ver:? = new_ver;
                     "skipping stale region insert at matching start key"
                 );
-                return false;
+                return;
             }
             to_be_removed.insert(ver_at_start.clone());
         }
 
         for ver_id in to_be_removed {
-            if let Some(region_to_remove) = self.ver_id_to_region.remove(&ver_id) {
-                self.key_to_ver_id.remove(&region_to_remove.start_key());
-                self.id_to_ver_id.remove(&region_to_remove.id());
-            }
+            self.remove_region_entry(&ver_id);
         }
         self.key_to_ver_id
             .insert(region.start_key(), new_ver.clone());
         self.id_to_ver_id.insert(region.id(), new_ver.clone());
-        self.ver_id_to_region.insert(new_ver, region);
-        true
+        self.ver_id_to_region
+            .insert(new_ver, CachedRegion::new(region, ttl_ms));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GcControl {
+    stopped: bool,
+    generation: u64,
+}
+
+struct RegionCacheCore {
+    region_cache: RwLock<RegionCacheMap>,
+    start: Instant,
+    base_ttl_ms: i64,
+    jitter_ttl_ms: i64,
+    gc_interval: Duration,
+    gc_limit: usize,
+    gc_control_lock: Mutex<()>,
+    gc_control_tx: watch::Sender<GcControl>,
+}
+
+impl RegionCacheCore {
+    fn now_ms(&self) -> i64 {
+        let ms = Instant::now()
+            .saturating_duration_since(self.start)
+            .as_millis();
+        i64::try_from(ms).unwrap_or(i64::MAX)
+    }
+
+    // go: client-go locate.nextTTL L1
+    fn next_ttl_ms(&self, now_ms: i64) -> i64 {
+        let jitter = if self.jitter_ttl_ms > 0 {
+            rand::thread_rng().gen_range(0..self.jitter_ttl_ms)
+        } else {
+            0
+        };
+        now_ms
+            .saturating_add(self.base_ttl_ms)
+            .saturating_add(jitter)
+    }
+
+    // go: client-go locate.Region.checkRegionCacheTTL L2
+    fn check_entry_ttl(&self, entry: &CachedRegion) -> bool {
+        let now_ms = self.now_ms();
+        let mut new_ttl: Option<i64> = None;
+        loop {
+            let ttl = entry.ttl_ms.load(Ordering::Acquire);
+            if now_ms > ttl {
+                return false;
+            }
+            // Skip CAS write when the remaining TTL still has jitter headroom beyond
+            // `now_ms + base_ttl_ms`, matching client-go `ttl > ts + regionCacheTTLSec`.
+            if ttl > now_ms.saturating_add(self.base_ttl_ms) {
+                return true;
+            }
+            let next = *new_ttl.get_or_insert_with(|| self.next_ttl_ms(now_ms));
+            if entry
+                .ttl_ms
+                .compare_exchange(ttl, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    // go: client-go locate.RegionCache.gcRoundFunc L2
+    async fn gc_round(&self, cursor: &mut Key, limit: usize) -> usize {
+        let limit = limit.max(1);
+        let now_ms = self.now_ms();
+        let (expired_ver_ids, next_cursor) = {
+            let guard = self.region_cache.read().await;
+            let mut scanned = 0usize;
+            let mut expired = Vec::new();
+            let mut next_cursor = None;
+            for (start_key, ver_id) in guard.key_to_ver_id.range::<Key, _>(cursor.clone()..) {
+                scanned += 1;
+                if scanned > limit {
+                    next_cursor = Some(start_key.clone());
+                    break;
+                }
+                if let Some(entry) = guard.ver_id_to_region.get(ver_id) {
+                    if entry.is_ttl_expired(now_ms) {
+                        expired.push(ver_id.clone());
+                    }
+                }
+            }
+            (expired, next_cursor)
+        };
+
+        *cursor = next_cursor.unwrap_or(Key::EMPTY);
+        if expired_ver_ids.is_empty() {
+            return 0;
+        }
+
+        let mut evicted = 0usize;
+        let mut guard = self.region_cache.write().await;
+        let now_ms = self.now_ms();
+        for ver_id in expired_ver_ids {
+            // Re-verify under write lock so a concurrent PD reload that replaced this entry with
+            // a fresh TTL (even with the same RegionVerId) is never mistakenly evicted.
+            let still_expired = guard
+                .ver_id_to_region
+                .get(&ver_id)
+                .is_some_and(|entry| entry.is_ttl_expired(now_ms));
+            if still_expired && guard.evict_expired_region(&ver_id) {
+                evicted += 1;
+            }
+        }
+        evicted
     }
 }
 
 pub struct RegionCache<Client = RetryClient<Cluster>> {
-    region_cache: RwLock<RegionCacheMap>,
+    core: Arc<RegionCacheCore>,
     store_cache: RwLock<HashMap<StoreId, Store>>,
     inner_client: Arc<Client>,
 }
 
+impl<Client> Drop for RegionCache<Client> {
+    // go: client-go locate.RegionCache.Close L2
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl<Client> RegionCache<Client> {
     pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
-        RegionCache {
-            region_cache: RwLock::new(RegionCacheMap::new()),
+        Self::with_config(inner_client, RegionCacheConfig::default())
+    }
+
+    // go: client-go locate.NewRegionCache L2
+    pub(crate) fn with_config(
+        inner_client: Arc<Client>,
+        config: RegionCacheConfig,
+    ) -> RegionCache<Client> {
+        let base_ttl_ms = i64::try_from(config.ttl.as_millis()).unwrap_or(i64::MAX);
+        let jitter_ttl_ms = i64::try_from(config.jitter.as_millis()).unwrap_or(i64::MAX);
+        let (gc_control_tx, _) = watch::channel(GcControl {
+            stopped: false,
+            generation: 0,
+        });
+        let cache = RegionCache {
+            core: Arc::new(RegionCacheCore {
+                region_cache: RwLock::new(RegionCacheMap::new()),
+                start: Instant::now(),
+                base_ttl_ms,
+                jitter_ttl_ms,
+                gc_interval: config.gc_interval,
+                gc_limit: config.gc_limit,
+                gc_control_lock: Mutex::new(()),
+                gc_control_tx,
+            }),
             store_cache: RwLock::new(HashMap::new()),
             inner_client,
+        };
+        cache.start_gc_if_in_runtime();
+        cache
+    }
+
+    /// Stop the background expired-region GC loop promptly.
+    // go: client-go locate.RegionCache.Close L2
+    pub(crate) fn shutdown(&self) {
+        let _guard = self
+            .core
+            .gc_control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ctrl = *self.core.gc_control_tx.borrow();
+        if ctrl.stopped {
+            return;
         }
+        ctrl.stopped = true;
+        ctrl.generation = ctrl.generation.wrapping_add(1);
+        self.core.gc_control_tx.send_replace(ctrl);
+    }
+
+    fn start_gc_if_in_runtime(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.spawn_gc_on_handle(&handle);
+        }
+    }
+
+    /// Start (or restart) the background expired-region GC loop on `handle`.
+    pub(crate) fn set_runtime(&self, handle: tokio::runtime::Handle) {
+        self.spawn_gc_on_handle(&handle);
+    }
+
+    fn spawn_gc_on_handle(&self, handle: &tokio::runtime::Handle) {
+        if self.core.gc_interval.is_zero() || self.core.gc_limit == 0 {
+            return;
+        }
+        let _guard = self
+            .core
+            .gc_control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ctrl = *self.core.gc_control_tx.borrow();
+        if ctrl.stopped {
+            return;
+        }
+        ctrl.generation = ctrl.generation.wrapping_add(1);
+        let generation = ctrl.generation;
+        self.core.gc_control_tx.send_replace(ctrl);
+
+        let weak = Arc::downgrade(&self.core);
+        let control_rx = self.core.gc_control_tx.subscribe();
+        let interval = self.core.gc_interval;
+        let limit = self.core.gc_limit;
+        handle.spawn(run_gc_loop(weak, control_rx, generation, interval, limit));
+    }
+
+    #[cfg(test)]
+    async fn run_gc_round_for_test(&self, cursor: &mut Key, limit: usize) -> usize {
+        self.core.gc_round(cursor, limit).await
+    }
+}
+
+// go: client-go locate.RegionCache.gcRoundFunc L2
+async fn run_gc_loop(
+    weak: Weak<RegionCacheCore>,
+    mut control_rx: watch::Receiver<GcControl>,
+    generation: u64,
+    interval: Duration,
+    limit: usize,
+) {
+    let mut cursor = Key::EMPTY;
+    loop {
+        {
+            let ctrl = *control_rx.borrow_and_update();
+            if ctrl.stopped || ctrl.generation != generation {
+                return;
+            }
+        }
+        tokio::select! {
+            biased;
+            changed = control_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let ctrl = *control_rx.borrow_and_update();
+                if ctrl.stopped || ctrl.generation != generation {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+        {
+            let ctrl = *control_rx.borrow();
+            if ctrl.stopped || ctrl.generation != generation {
+                return;
+            }
+        }
+        let Some(core) = weak.upgrade() else {
+            return;
+        };
+        core.gc_round(&mut cursor, limit).await;
     }
 }
 
 impl<C: RetryClientTrait> RegionCache<C> {
-    // Retrieve cache entry by key. If there's no entry, query PD and update cache.
+    // Retrieve cache entry by key. If there's no entry or its idle TTL expired, query PD and
+    // update cache.
+    // go: client-go locate.RegionCache.searchCachedRegionByKey L2
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let region_cache_guard = self.region_cache.read().await;
-        let res = {
-            region_cache_guard
+        let hit = {
+            let region_cache_guard = self.core.region_cache.read().await;
+            let res = region_cache_guard
                 .key_to_ver_id
                 .range::<Key, _>(..=key)
                 .next_back()
-                .map(|(x, y)| (x.clone(), y.clone()))
+                .map(|(_, ver_id)| ver_id.clone());
+
+            res.and_then(|candidate_ver_id| {
+                let entry = region_cache_guard.ver_id_to_region.get(&candidate_ver_id)?;
+                if entry.region.contains(key) && self.core.check_entry_ttl(entry) {
+                    Some(entry.region.clone())
+                } else {
+                    None
+                }
+            })
         };
-
-        if let Some((_, candidate_region_ver_id)) = res {
-            let region = region_cache_guard
-                .ver_id_to_region
-                .get(&candidate_region_ver_id)
-                .unwrap();
-
-            if region.contains(key) {
-                return Ok(region.clone());
-            }
+        if let Some(region) = hit {
+            return Ok(region);
         }
-        drop(region_cache_guard);
         self.read_through_region_by_key(key.clone()).await
     }
 
     /// Retrieve cache entry covering `key` as an exclusive/inclusive end key `(start_key, end_key]`.
     ///
-    /// On a cache miss, queries PD via `get_region` and falls back to `get_prev_region` when `key`
-    /// matches a region boundary (`reg.start_key == key && !key.is_empty()`), matching client-go
-    /// `RegionCache.LocateEndKey`.
+    /// On a cache miss or expired TTL, queries PD via `get_region` and falls back to
+    /// `get_prev_region` when `key` matches a region boundary
+    /// (`reg.start_key == key && !key.is_empty()`), matching client-go `RegionCache.LocateEndKey`.
+    // go: client-go locate.RegionCache.LocateEndKey L2
     pub async fn get_region_by_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let region_cache_guard = self.region_cache.read().await;
-        let candidate = if key.is_empty() {
-            region_cache_guard
-                .key_to_ver_id
-                .iter()
-                .next_back()
-                .map(|(_, ver_id)| ver_id.clone())
-        } else {
-            region_cache_guard
-                .key_to_ver_id
-                .range::<Key, _>(..key)
-                .next_back()
-                .map(|(_, ver_id)| ver_id.clone())
-        };
+        let hit = {
+            let region_cache_guard = self.core.region_cache.read().await;
+            let candidate = if key.is_empty() {
+                region_cache_guard
+                    .key_to_ver_id
+                    .iter()
+                    .next_back()
+                    .map(|(_, ver_id)| ver_id.clone())
+            } else {
+                region_cache_guard
+                    .key_to_ver_id
+                    .range::<Key, _>(..key)
+                    .next_back()
+                    .map(|(_, ver_id)| ver_id.clone())
+            };
 
-        if let Some(candidate_ver_id) = candidate {
-            let region = region_cache_guard
-                .ver_id_to_region
-                .get(&candidate_ver_id)
-                .unwrap();
-            if region.contains_by_end(key) {
-                return Ok(region.clone());
-            }
+            candidate.and_then(|candidate_ver_id| {
+                let entry = region_cache_guard.ver_id_to_region.get(&candidate_ver_id)?;
+                if entry.region.contains_by_end(key) && self.core.check_entry_ttl(entry) {
+                    Some(entry.region.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(region) = hit {
+            return Ok(region);
         }
-        drop(region_cache_guard);
         self.read_through_region_by_end_key(key.clone()).await
     }
 
     /// Look up a cached region by its exact [`RegionVerId`] without querying PD.
     ///
-    /// Mirrors client-go `RegionCache.GetCachedRegionWithRLock`
-    /// (`internal/locate/region_cache.go:2549-2554`): returns `None` when the cache does not
-    /// hold this exact epoch (for example after an invalidation, split, or merge).
+    /// Mirrors client-go `RegionCache.GetCachedRegionWithRLock` + `isValid`
+    /// (`internal/locate/region_cache.go:916-918,2549-2554`): returns `None` when the cache does
+    /// not hold this exact epoch or its idle TTL has expired.
+    // go: client-go locate.RegionCache.GetCachedRegionWithRLock L2
     pub async fn get_cached_region_by_ver_id(
         &self,
         ver_id: &RegionVerId,
     ) -> Option<RegionWithLeader> {
-        self.region_cache
-            .read()
-            .await
-            .ver_id_to_region
-            .get(ver_id)
-            .cloned()
+        let guard = self.core.region_cache.read().await;
+        let entry = guard.ver_id_to_region.get(ver_id)?;
+        if self.core.check_entry_ttl(entry) {
+            Some(entry.region.clone())
+        } else {
+            None
+        }
     }
 
-    // Retrieve cache entry by RegionId. If there's no entry, query PD and update cache.
+    // Retrieve cache entry by RegionId. If there's no entry or its idle TTL expired, query PD and
+    // update cache.
+    // go: client-go locate.RegionCache.LocateRegionByID L2
     pub async fn get_region_by_id(&self, id: RegionId) -> Result<RegionWithLeader> {
         for _ in 0..=MAX_RETRY_WAITING_CONCURRENT_REQUEST {
-            let region_cache_guard = self.region_cache.read().await;
+            let region_cache_guard = self.core.region_cache.read().await;
 
             // check cache
-            let ver_id = region_cache_guard.id_to_ver_id.get(&id);
-            if let Some(ver_id) = ver_id {
-                let region = region_cache_guard.ver_id_to_region.get(ver_id).unwrap();
-                return Ok(region.clone());
+            if let Some(ver_id) = region_cache_guard.id_to_ver_id.get(&id) {
+                if let Some(entry) = region_cache_guard.ver_id_to_region.get(ver_id) {
+                    if self.core.check_entry_ttl(entry) {
+                        return Ok(entry.region.clone());
+                    }
+                }
             }
 
             // check concurrent requests
@@ -338,6 +692,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     /// Force read through (query from PD) and update cache
+    // go: client-go locate.RegionCache.findRegionByKey L2
     pub async fn read_through_region_by_key(&self, key: Key) -> Result<RegionWithLeader> {
         let region = timed_load(
             RegionCacheOp::GetRegionWhenMiss,
@@ -354,6 +709,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     /// Force read through by end key from PD and update the cache.
+    // go: client-go locate.RegionCache.LocateEndKey L2
     pub async fn read_through_region_by_end_key(&self, key: Key) -> Result<RegionWithLeader> {
         // go-exception: client-go `LocateEndKey(nil)` makes a single `GetRegion(nil)` PD call and
         // returns the first region (a latent quirk TiDB never hits because it supplies a non-empty
@@ -362,13 +718,15 @@ impl<C: RetryClientTrait> RegionCache<C> {
         // (`end_key.is_empty()`).
         if key.is_empty() {
             let mut cursor: Vec<u8> = {
-                let guard = self.region_cache.read().await;
+                let guard = self.core.region_cache.read().await;
+                let now_ms = self.core.now_ms();
                 guard
                     .key_to_ver_id
                     .iter()
                     .next_back()
                     .and_then(|(_, ver_id)| guard.ver_id_to_region.get(ver_id))
-                    .map(|region| region.region.end_key.clone())
+                    .filter(|entry| !entry.is_ttl_expired(now_ms))
+                    .map(|entry| entry.region.region.end_key.clone())
                     .unwrap_or_default()
             };
             loop {
@@ -421,11 +779,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     /// Force read through (query from PD) and update cache
+    // go: client-go locate.RegionCache.loadRegionByID L2
     async fn read_through_region_by_id(&self, id: RegionId) -> Result<RegionWithLeader> {
         // put a notify to let others know the region id is being queried
         let notify = Arc::new(Notify::new());
         {
-            let mut region_cache_guard = self.region_cache.write().await;
+            let mut region_cache_guard = self.core.region_cache.write().await;
             region_cache_guard.on_my_way_id.insert(id, notify.clone());
         }
 
@@ -447,7 +806,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         // `get_region_by_id(id)` wait for a notification that never comes (tidb-rs
         // `client-go-parity.md` §2). Waiters then retry and query PD themselves.
         {
-            let mut region_cache_guard = self.region_cache.write().await;
+            let mut region_cache_guard = self.core.region_cache.write().await;
             notify.notify_waiters();
             region_cache_guard.on_my_way_id.remove(&id);
         }
@@ -465,37 +824,47 @@ impl<C: RetryClientTrait> RegionCache<C> {
         Ok(store)
     }
 
+    // go: client-go locate.RegionCache.insertRegionToCache L2
     pub async fn add_region(&self, region: RegionWithLeader) {
-        let mut cache = self.region_cache.write().await;
-        let _ = cache.insert_region(region, false);
+        let ttl_ms = self.core.next_ttl_ms(self.core.now_ms());
+        let mut cache = self.core.region_cache.write().await;
+        cache.insert_region(region, false, ttl_ms);
     }
 
+    // go: client-go locate.RegionCache.UpdateLeader L2
     pub async fn update_leader(
         &self,
         ver_id: crate::region::RegionVerId,
         leader: metapb::Peer,
     ) -> Result<()> {
-        let mut cache = self.region_cache.write().await;
+        let mut cache = self.core.region_cache.write().await;
         let region_entry = cache.ver_id_to_region.get_mut(&ver_id);
-        if let Some(region) = region_entry {
-            region.leader = Some(leader);
+        if let Some(entry) = region_entry {
+            entry.region.leader = Some(leader);
             debug!(region:? = ver_id; "updated cached region leader");
         }
 
         Ok(())
     }
 
+    // go: client-go locate.RegionCache.InvalidateCachedRegion L2
     pub async fn invalidate_region_cache(&self, ver_id: crate::region::RegionVerId) {
-        let mut cache = self.region_cache.write().await;
+        let mut cache = self.core.region_cache.write().await;
         cache.invalidate_region(&ver_id);
     }
 
     /// Update the cache directly from TiKV's `EpochNotMatch.current_regions` payload without a PD
     /// round-trip, mirroring client-go `RegionCache.OnRegionEpochNotMatch`.
+    ///
+    /// Callers pass `leader_hint_store_id` from the cached leader (`region_with_leader.leader`),
+    /// rather than the responding peer's store as `client-go` passes `ctx.Store.storeID`. Those
+    /// agree for leader reads and avoid installing a follower store as the initial leader of
+    /// newly inserted regions after follower/mixed replica reads.
+    // go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
     pub(crate) async fn on_region_epoch_not_match(
         &self,
         ver_id: RegionVerId,
-        responding_store_id: Option<StoreId>,
+        leader_hint_store_id: Option<StoreId>,
         current_regions: Vec<metapb::Region>,
     ) -> EpochNotMatchOutcome {
         if current_regions.is_empty() {
@@ -506,7 +875,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         if is_tikv_behind(&ver_id, &current_regions) {
             info!(
                 region:? = ver_id,
-                responding_store_id:? = responding_store_id,
+                leader_hint_store_id:? = leader_hint_store_id,
                 current_regions_len = current_regions.len();
                 "region epoch is ahead of tikv"
             );
@@ -523,7 +892,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 self.invalidate_region_cache(ver_id).await;
                 return EpochNotMatchOutcome::Invalidated;
             }
-            let Some(leader) = select_initial_leader_peer(&meta.peers, responding_store_id) else {
+            let Some(leader) = select_initial_leader_peer(&meta.peers, leader_hint_store_id) else {
                 self.invalidate_region_cache(ver_id).await;
                 return EpochNotMatchOutcome::Invalidated;
             };
@@ -541,10 +910,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
             return EpochNotMatchOutcome::Invalidated;
         }
 
-        let mut cache = self.region_cache.write().await;
+        let now_ms = self.core.now_ms();
+        let mut cache = self.core.region_cache.write().await;
         cache.invalidate_region(&ver_id);
         for region in new_regions {
-            let _ = cache.insert_region(region, true);
+            let ttl_ms = self.core.next_ttl_ms(now_ms);
+            cache.insert_region(region, true, ttl_ms);
         }
         EpochNotMatchOutcome::Updated
     }
@@ -1178,8 +1549,12 @@ mod test {
         cache: &RegionCache<MockRetryClient>,
         expected_cache: &BTreeMap<Key, RegionWithLeader>,
     ) {
-        let guard = cache.region_cache.read().await;
-        let mut actual_keys = guard.ver_id_to_region.values().collect::<Vec<_>>();
+        let guard = cache.core.region_cache.read().await;
+        let mut actual_keys = guard
+            .ver_id_to_region
+            .values()
+            .map(|entry| &entry.region)
+            .collect::<Vec<_>>();
         let mut expected_keys = expected_cache.values().collect::<Vec<_>>();
         actual_keys.sort_by_cached_key(|r| r.id());
         expected_keys.sort_by_cached_key(|r| r.id());
@@ -1465,7 +1840,7 @@ mod test {
         assert!(cache.get_cached_region_by_ver_id(&m12_ver).await.is_none());
         assert!(cache.get_cached_region_by_ver_id(&r3_ver).await.is_none());
         {
-            let guard = cache.region_cache.read().await;
+            let guard = cache.core.region_cache.read().await;
             assert_eq!(guard.ver_id_to_region.len(), 1);
             assert_eq!(guard.key_to_ver_id.len(), 1);
             assert_eq!(guard.id_to_ver_id.len(), 1);
@@ -1657,5 +2032,357 @@ mod test {
             assert_eq!(outcome, EpochNotMatchOutcome::Invalidated);
             assert!(cache.get_cached_region_by_ver_id(&ver_id).await.is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_region_cache_ttl_jitter_sliding_and_miss_reloads_all_lookup_paths() -> Result<()>
+    {
+        let default_cfg = super::RegionCacheConfig::default();
+        assert_eq!(default_cfg.ttl, std::time::Duration::from_secs(600));
+        assert_eq!(default_cfg.jitter, std::time::Duration::from_secs(60));
+        assert_eq!(default_cfg.gc_interval, std::time::Duration::from_secs(1));
+        assert_eq!(default_cfg.gc_limit, 50);
+
+        // 1. Default config assigns TTL in [600s, 660s) with random jitter spread.
+        let retry_client = Arc::new(MockRetryClient::default());
+        let default_cache = RegionCache::with_config(
+            retry_client.clone(),
+            super::RegionCacheConfig {
+                gc_interval: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let mut observed_ttls = Vec::new();
+        for i in 0..32u64 {
+            let start = vec![(i * 2) as u8];
+            let end = vec![(i * 2 + 1) as u8];
+            default_cache.add_region(region(i + 1, start, end)).await;
+        }
+        {
+            let guard = default_cache.core.region_cache.read().await;
+            for entry in guard.ver_id_to_region.values() {
+                let ttl = entry.ttl_ms.load(std::sync::atomic::Ordering::Acquire);
+                assert!(
+                    (600_000..660_000).contains(&ttl),
+                    "ttl {ttl} outside [600_000, 660_000)"
+                );
+                observed_ttls.push(ttl);
+            }
+        }
+        let distinct_ttls: HashSet<i64> = observed_ttls.into_iter().collect();
+        assert!(
+            distinct_ttls.len() > 1,
+            "expected random jitter to produce varying TTLs"
+        );
+
+        // 2. Verify sliding TTL skip inside jitter window, CAS refresh after jitter window,
+        // and expiry miss + clean PD reload across all 4 lookup methods.
+        let r1 = region(1, vec![], vec![10]);
+        let r2 = region(2, vec![10], vec![20]);
+        let r3 = region(3, vec![20], vec![]);
+        {
+            let mut regions = retry_client.regions.lock().await;
+            regions.insert(1, r1.clone());
+            regions.insert(2, r2.clone());
+            regions.insert(3, r3.clone());
+        }
+        let cache = RegionCache::with_config(
+            retry_client.clone(),
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_secs(600),
+                jitter: std::time::Duration::from_secs(60),
+                // Disable background GC in this test so expiry on lookup itself is isolated.
+                gc_interval: std::time::Duration::ZERO,
+                gc_limit: 50,
+            },
+        );
+
+        cache.add_region(r1.clone()).await;
+        cache.add_region(r2.clone()).await;
+        cache.add_region(r3.clone()).await;
+        let initial_r1_ttl = {
+            let guard = cache.core.region_cache.read().await;
+            guard
+                .ver_id_to_region
+                .get(&r1.ver_id())
+                .unwrap()
+                .ttl_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        assert!((600_000..660_000).contains(&initial_r1_ttl));
+
+        // Hit within jitter headroom (`ttl > now + base`): TTL is NOT overwritten if headroom > 0.
+        if initial_r1_ttl > 600_000 {
+            assert_eq!(cache.get_region_by_key(&vec![5].into()).await?, r1);
+            let after_early_hit = {
+                let guard = cache.core.region_cache.read().await;
+                guard
+                    .ver_id_to_region
+                    .get(&r1.ver_id())
+                    .unwrap()
+                    .ttl_ms
+                    .load(std::sync::atomic::Ordering::Acquire)
+            };
+            assert_eq!(after_early_hit, initial_r1_ttl);
+        }
+
+        // Advance past jitter window (500s < 600s, so still live, but 500 + 600 > initial_r1_ttl).
+        // Lookup slides r1's TTL forward past [1100s, 1160s), while r2 and r3 remain unaccessed.
+        tokio::time::advance(std::time::Duration::from_secs(500)).await;
+        assert_eq!(cache.get_region_by_key(&vec![5].into()).await?, r1);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        let slid_r1_ttl = {
+            let guard = cache.core.region_cache.read().await;
+            guard
+                .ver_id_to_region
+                .get(&r1.ver_id())
+                .unwrap()
+                .ttl_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        assert!(
+            (1_100_000..1_160_000).contains(&slid_r1_ttl),
+            "slid ttl {slid_r1_ttl} must be in [1_100_000, 1_160_000)"
+        );
+
+        // Advance another 200s (t = 700s): r1 is STILL valid (sliding TTL!), while r2 & r3 expired.
+        tokio::time::advance(std::time::Duration::from_secs(200)).await;
+        assert_eq!(cache.get_region_by_key(&vec![5].into()).await?, r1);
+        assert_eq!(
+            cache.get_cached_region_by_ver_id(&r1.ver_id()).await,
+            Some(r1.clone())
+        );
+        assert!(cache
+            .get_cached_region_by_ver_id(&r2.ver_id())
+            .await
+            .is_none());
+        assert!(cache
+            .get_cached_region_by_ver_id(&r3.ver_id())
+            .await
+            .is_none());
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+
+        // Expired entries miss cache and reload cleanly via get_region_by_key, get_region_by_id,
+        // and get_region_by_end_key (including empty tail end key).
+        assert_eq!(cache.get_region_by_key(&vec![15].into()).await?, r2);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 1);
+        assert_eq!(cache.get_region_by_key(&vec![15].into()).await?, r2);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 1);
+
+        // Now r3 is still expired; get_region_by_id(3) must reload from PD and refresh TTL.
+        assert_eq!(cache.get_region_by_id(3).await?, r3);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 2);
+        assert_eq!(cache.get_region_by_id(3).await?, r3);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 2);
+
+        // Advance another 800s (t = 1500s): r2 and r3 expire again (sliding r1 expired too now);
+        // get_region_by_end_key(&Key::EMPTY) must not trust expired tail cursor and reloads tail.
+        tokio::time::advance(std::time::Duration::from_secs(800)).await;
+        assert!(cache
+            .get_cached_region_by_ver_id(&r1.ver_id())
+            .await
+            .is_none());
+        assert_eq!(cache.get_region_by_end_key(&Key::EMPTY).await?, r3);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 5);
+
+        // Make [20] boundary lookup hit expired r1/r2 by expiry time: test get_region_by_end_key
+        // for a non-empty expired boundary key.
+        tokio::time::advance(std::time::Duration::from_secs(800)).await;
+        assert_eq!(cache.get_region_by_end_key(&vec![10].into()).await?, r1);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 6);
+        assert_eq!(retry_client.get_prev_region_count.load(SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_region_cache_bg_gc_evicts_expired_with_rotating_cursor_at_50_per_tick() {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::with_config(
+            retry_client,
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_secs(10),
+                jitter: std::time::Duration::ZERO,
+                gc_interval: std::time::Duration::from_secs(1),
+                gc_limit: 50,
+            },
+        );
+        // Let the background GC loop start and arm its first 1s timer at t = 0.
+        tokio::task::yield_now().await;
+
+        let mut regions = Vec::with_capacity(120);
+        for i in 0..120u64 {
+            let start = i.to_be_bytes().to_vec();
+            let end = (i + 1).to_be_bytes().to_vec();
+            let reg = region(i + 1, start, end);
+            cache.add_region(reg.clone()).await;
+            regions.push(reg);
+        }
+        assert_eq!(
+            cache.core.region_cache.read().await.ver_id_to_region.len(),
+            120
+        );
+
+        // Before TTL expires (t = 5s): background GC ticks scan 50/sec without evicting anything.
+        for _ in 0..5 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            cache.core.region_cache.read().await.ver_id_to_region.len(),
+            120
+        );
+
+        // Keep region #25 (idx 24) and region #115 (idx 114) warm at t = 6s so they outlive 10s.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        let keep_25 = regions[24].clone();
+        let keep_115 = regions[114].clone();
+        assert_eq!(
+            cache.get_region_by_key(&keep_25.start_key()).await.unwrap(),
+            keep_25
+        );
+        assert_eq!(
+            cache
+                .get_region_by_key(&keep_115.start_key())
+                .await
+                .unwrap(),
+            keep_115
+        );
+
+        // Advance to t = 10s (`now_ms == ttl_ms` is not yet expired because check is `now > ttl`).
+        for _ in 0..4 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            cache.core.region_cache.read().await.ver_id_to_region.len(),
+            120
+        );
+
+        // One 1s tick past expiry (t = 11s) evicts at most 50 regions (`>= 70` remain, `< 120`).
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        let len_after_one_expired_tick =
+            cache.core.region_cache.read().await.ver_id_to_region.len();
+        assert!(
+            (70..120).contains(&len_after_one_expired_tick),
+            "expected <= 50 evictions in one 1s tick, remaining={len_after_one_expired_tick}"
+        );
+
+        // Three more 1s ticks complete the 120-region cursor rotation (4 * 50 = 200 > 120), leaving
+        // only the 2 kept regions.
+        for _ in 0..3 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+
+        let guard = cache.core.region_cache.read().await;
+        assert_eq!(guard.ver_id_to_region.len(), 2);
+        assert_eq!(guard.key_to_ver_id.len(), 2);
+        assert_eq!(guard.id_to_ver_id.len(), 2);
+        assert!(guard.ver_id_to_region.contains_key(&keep_25.ver_id()));
+        assert!(guard.ver_id_to_region.contains_key(&keep_115.ver_id()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_region_cache_gc_round_bounds_per_round_and_rechecks_concurrent_refresh() {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::with_config(
+            retry_client,
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_secs(10),
+                jitter: std::time::Duration::ZERO,
+                // Drive rounds deterministically in this unit test.
+                gc_interval: std::time::Duration::ZERO,
+                gc_limit: 50,
+            },
+        );
+
+        let mut regions = Vec::with_capacity(120);
+        for i in 0..120u64 {
+            let start = i.to_be_bytes().to_vec();
+            let end = (i + 1).to_be_bytes().to_vec();
+            let reg = region(i + 1, start, end);
+            cache.add_region(reg.clone()).await;
+            regions.push(reg);
+        }
+
+        // Advance past TTL, then immediately refresh region 0 BEFORE gc_round runs.
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        cache.add_region(regions[0].clone()).await;
+
+        let mut cursor = Key::EMPTY;
+        // Round 1 scans [0..50): idx 0 is fresh (not evicted), idx 1..50 are evicted -> 49.
+        let evicted_1 = cache.run_gc_round_for_test(&mut cursor, 50).await;
+        assert_eq!(evicted_1, 49);
+        assert_eq!(cursor, regions[50].start_key());
+        assert_eq!(
+            cache.core.region_cache.read().await.ver_id_to_region.len(),
+            71
+        );
+
+        // Refresh idx 70 before round 2 scans it, and remove idx 50 (the cursor key!) to ensure
+        // cursor advance cleanly tolerates missing keys.
+        cache.invalidate_region_cache(regions[50].ver_id()).await;
+        cache.add_region(regions[70].clone()).await;
+
+        // Round 2 starts at regions[50].start_key() (now absent), scans 51..100 (50 items),
+        // evicts 49 (idx 70 preserved), advances cursor to idx 101.
+        let evicted_2 = cache.run_gc_round_for_test(&mut cursor, 50).await;
+        assert_eq!(evicted_2, 49);
+        assert_eq!(cursor, regions[101].start_key());
+
+        // Round 3 scans remaining idx 101..120 (19 items), evicts 19, wraps cursor to EMPTY.
+        let evicted_3 = cache.run_gc_round_for_test(&mut cursor, 50).await;
+        assert_eq!(evicted_3, 19);
+        assert_eq!(cursor, Key::EMPTY);
+
+        let guard = cache.core.region_cache.read().await;
+        assert_eq!(guard.ver_id_to_region.len(), 2);
+        assert_eq!(guard.key_to_ver_id.len(), 2);
+        assert_eq!(guard.id_to_ver_id.len(), 2);
+        assert!(guard.ver_id_to_region.contains_key(&regions[0].ver_id()));
+        assert!(guard.ver_id_to_region.contains_key(&regions[70].ver_id()));
+    }
+
+    #[test]
+    fn test_region_cache_sync_construction_outside_tokio_runtime_does_not_panic() {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(retry_client);
+        drop(cache);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_region_cache_drop_and_set_runtime_stop_background_gc_without_leaks() {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cfg = super::RegionCacheConfig {
+            ttl: std::time::Duration::from_millis(50),
+            jitter: std::time::Duration::ZERO,
+            gc_interval: std::time::Duration::from_millis(20),
+            gc_limit: 50,
+        };
+        let cache = RegionCache::with_config(retry_client, cfg);
+        let weak_core = Arc::downgrade(&cache.core);
+
+        // Move GC loop onto current runtime handle cleanly (cancels prior generation),
+        // confirm GC evicts expired entry, then drop `cache` and confirm zero strong refs remain.
+        cache.set_runtime(tokio::runtime::Handle::current());
+        tokio::task::yield_now().await;
+        cache.add_region(region(1, vec![], vec![10])).await;
+        for _ in 0..4 {
+            tokio::time::advance(std::time::Duration::from_millis(25)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            cache.core.region_cache.read().await.ver_id_to_region.len(),
+            0
+        );
+
+        drop(cache);
+        tokio::task::yield_now().await;
+        assert!(
+            weak_core.upgrade().is_none(),
+            "background GC task must not hold strong refs or outlive RegionCache"
+        );
     }
 }
