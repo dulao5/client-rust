@@ -31,6 +31,13 @@ pub struct Config {
     /// Number of gRPC connections opened to each TiKV store; requests are spread over them
     /// round-robin (client-go's `grpc-connection-count`, default 4 there).
     pub grpc_connection_count: usize,
+    /// Interval after which an idle HTTP/2 connection sends a keepalive ping to TiKV or PD
+    /// (`Duration::ZERO` disables HTTP/2 keepalive; client-go's `grpc-keepalive-time`,
+    /// default 10 s).
+    pub grpc_keepalive_time: Duration,
+    /// How long the client waits for an HTTP/2 keepalive ping acknowledgement before closing
+    /// the connection (client-go's `grpc-keepalive-timeout`, default 3 s).
+    pub grpc_keepalive_timeout: Duration,
     /// How TiKV requests are batched over `BatchCommands` streams (client-go's
     /// `max-batch-size`, `batch-policy`, `max-batch-wait-time`, `batch-wait-size`,
     /// `overload-threshold`, `max-concurrency-request-limit`, with client-go's defaults:
@@ -45,6 +52,16 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// (`specs/D07.1-store/client-go-parity.md` P0-3 in tidb-rs).
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = usize::MAX;
 const DEFAULT_GRPC_CONNECTION_COUNT: usize = 1;
+pub(crate) const DEFAULT_GRPC_KEEPALIVE_TIME: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn non_empty_path(path: PathBuf) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -56,6 +73,8 @@ impl Default for Config {
             grpc_max_decoding_message_size: DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE,
             keyspace: None,
             grpc_connection_count: DEFAULT_GRPC_CONNECTION_COUNT,
+            grpc_keepalive_time: DEFAULT_GRPC_KEEPALIVE_TIME,
+            grpc_keepalive_timeout: DEFAULT_GRPC_KEEPALIVE_TIMEOUT,
             batch: BatchConfig::default(),
         }
     }
@@ -64,12 +83,13 @@ impl Default for Config {
 impl Config {
     /// Set the certificate authority, certificate, and key locations for clients.
     ///
-    /// By default, this client will use an insecure connection over instead of one protected by
+    /// By default, this client will use an insecure connection instead of one protected by
     /// Transport Layer Security (TLS). Your deployment may have chosen to rely on security measures
     /// such as a private network, or a VPN layer to provide secure transmission.
     ///
-    /// To use a TLS secured connection, use the `with_security` function to set the required
-    /// parameters.
+    /// To use a TLS secured connection, use `with_security` to set the CA certificate and
+    /// optional client certificate and private key (pass empty paths for `cert_path` and
+    /// `key_path`, or use [`Config::with_ca`], for CA-only server verification without mTLS).
     ///
     /// TiKV does not currently offer encrypted storage (or encryption-at-rest).
     ///
@@ -85,9 +105,26 @@ impl Config {
         cert_path: impl Into<PathBuf>,
         key_path: impl Into<PathBuf>,
     ) -> Self {
-        self.ca_path = Some(ca_path.into());
-        self.cert_path = Some(cert_path.into());
-        self.key_path = Some(key_path.into());
+        self.ca_path = non_empty_path(ca_path.into());
+        self.cert_path = non_empty_path(cert_path.into());
+        self.key_path = non_empty_path(key_path.into());
+        self
+    }
+
+    /// Set the certificate authority location to verify server TLS certificates without
+    /// presenting a client certificate (CA-only TLS).
+    ///
+    /// To configure mutual TLS (mTLS) with a client certificate and private key, use
+    /// [`Config::with_security`].
+    ///
+    /// # Examples
+    /// ```rust
+    /// # use tikv_client::Config;
+    /// let config = Config::default().with_ca("root.ca");
+    /// ```
+    #[must_use]
+    pub fn with_ca(mut self, ca_path: impl Into<PathBuf>) -> Self {
+        self.ca_path = non_empty_path(ca_path.into());
         self
     }
 
@@ -132,6 +169,26 @@ impl Config {
         self
     }
 
+    /// Set the HTTP/2 keepalive ping interval and acknowledgement timeout for gRPC connections
+    /// to TiKV and PD (client-go's `grpc-keepalive-time` and `grpc-keepalive-timeout`, defaults
+    /// 10 s and 3 s).
+    ///
+    /// Setting `time` to [`Duration::ZERO`] disables HTTP/2 keepalive pings.
+    ///
+    /// # Examples
+    /// ```rust
+    /// # use std::time::Duration;
+    /// # use tikv_client::Config;
+    /// let config = Config::default()
+    ///     .with_grpc_keepalive(Duration::from_secs(10), Duration::from_secs(3));
+    /// ```
+    #[must_use]
+    pub fn with_grpc_keepalive(mut self, time: Duration, timeout: Duration) -> Self {
+        self.grpc_keepalive_time = time;
+        self.grpc_keepalive_timeout = timeout;
+        self
+    }
+
     /// Set how TiKV requests are batched (see [`BatchConfig`]); `max_batch_size = 0` sends
     /// every request as a unary RPC.
     #[must_use]
@@ -152,5 +209,71 @@ impl Config {
     pub fn with_keyspace(mut self, keyspace: &str) -> Self {
         self.keyspace = Some(keyspace.to_owned());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_matches_client_go_keepalive_and_plaintext() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ca_path, None);
+        assert_eq!(cfg.cert_path, None);
+        assert_eq!(cfg.key_path, None);
+        assert_eq!(cfg.grpc_keepalive_time, Duration::from_secs(10));
+        assert_eq!(cfg.grpc_keepalive_timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn with_grpc_keepalive_overrides_and_allows_disabling() {
+        let custom =
+            Config::default().with_grpc_keepalive(Duration::from_secs(20), Duration::from_secs(5));
+        assert_eq!(custom.grpc_keepalive_time, Duration::from_secs(20));
+        assert_eq!(custom.grpc_keepalive_timeout, Duration::from_secs(5));
+
+        let disabled =
+            Config::default().with_grpc_keepalive(Duration::ZERO, Duration::from_secs(3));
+        assert_eq!(disabled.grpc_keepalive_time, Duration::ZERO);
+        assert_eq!(disabled.grpc_keepalive_timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn with_ca_and_with_security_normalize_empty_paths() {
+        let ca_only = Config::default().with_ca("root.ca");
+        assert_eq!(ca_only.ca_path, Some(PathBuf::from("root.ca")));
+        assert_eq!(ca_only.cert_path, None);
+        assert_eq!(ca_only.key_path, None);
+
+        let via_security = Config::default().with_security("root.ca", "", "");
+        assert_eq!(via_security, ca_only);
+
+        let empty_ca = Config::default().with_ca("");
+        assert_eq!(empty_ca.ca_path, None);
+
+        let plaintext = Config::default().with_security("", "", "");
+        assert_eq!(plaintext, Config::default());
+
+        let mtls = Config::default().with_security("root.ca", "client.cert", "client.key");
+        assert_eq!(mtls.ca_path, Some(PathBuf::from("root.ca")));
+        assert_eq!(mtls.cert_path, Some(PathBuf::from("client.cert")));
+        assert_eq!(mtls.key_path, Some(PathBuf::from("client.key")));
+    }
+
+    #[test]
+    fn serde_defaults_and_roundtrip_preserve_keepalive() {
+        let from_empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.grpc_keepalive_time, Duration::from_secs(10));
+        assert_eq!(from_empty.grpc_keepalive_timeout, Duration::from_secs(3));
+
+        let custom = Config::default()
+            .with_ca("ca.pem")
+            .with_grpc_keepalive(Duration::from_secs(15), Duration::from_secs(4));
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("grpc-keepalive-time"));
+        assert!(json.contains("grpc-keepalive-timeout"));
+        let decoded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, custom);
     }
 }
