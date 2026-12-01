@@ -439,14 +439,6 @@ mod test {
 
         impl FlakyStoreMappingPdClient {
             fn region() -> RegionWithLeader {
-                let mut region = RegionWithLeader::default();
-                region.region.id = 1;
-                region.region.start_key = vec![];
-                region.region.end_key = vec![];
-                region.region.region_epoch = Some(RegionEpoch {
-                    conf_ver: 0,
-                    version: 0,
-                });
                 let leader = metapb::Peer {
                     id: 1,
                     store_id: 41,
@@ -462,9 +454,20 @@ mod test {
                     store_id: 43,
                     ..Default::default()
                 };
-                region.region.peers = vec![leader.clone(), follower, second_follower];
-                region.leader = Some(leader);
-                region
+                RegionWithLeader::new(
+                    metapb::Region {
+                        id: 1,
+                        start_key: vec![],
+                        end_key: vec![],
+                        region_epoch: Some(RegionEpoch {
+                            conf_ver: 0,
+                            version: 0,
+                        }),
+                        peers: vec![leader.clone(), follower, second_follower],
+                        ..Default::default()
+                    },
+                    Some(leader),
+                )
             }
         }
 
@@ -644,7 +647,7 @@ mod test {
             store_id: 45,
             ..Default::default()
         };
-        new_region.region.peers = vec![new_leader.clone()];
+        Arc::make_mut(&mut new_region.region).peers = vec![new_leader.clone()];
         new_region.leader = Some(new_leader);
 
         let region_invalidated = Arc::new(AtomicBool::new(false));
@@ -748,19 +751,22 @@ mod test {
 
         impl InvalidationTrackingPdClient {
             fn region() -> RegionWithLeader {
-                let mut region = RegionWithLeader::default();
-                region.region.id = 1;
-                region.region.start_key = vec![];
-                region.region.end_key = vec![];
-                region.region.region_epoch = Some(RegionEpoch {
-                    conf_ver: 0,
-                    version: 0,
-                });
-                region.leader = Some(metapb::Peer {
-                    store_id: 41,
-                    ..Default::default()
-                });
-                region
+                RegionWithLeader::new(
+                    metapb::Region {
+                        id: 1,
+                        start_key: vec![],
+                        end_key: vec![],
+                        region_epoch: Some(RegionEpoch {
+                            conf_ver: 0,
+                            version: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    Some(metapb::Peer {
+                        store_id: 41,
+                        ..Default::default()
+                    }),
+                )
             }
         }
 
@@ -900,12 +906,6 @@ mod test {
 
     #[tokio::test]
     async fn test_unreachable_leader_falls_back_to_voter_without_replica_read() {
-        let mut region = RegionWithLeader::default();
-        region.region.id = 1;
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 1,
-            version: 1,
-        });
         let leader = metapb::Peer {
             id: 1,
             store_id: 41,
@@ -928,8 +928,18 @@ mod test {
             store_id: 44,
             ..Default::default()
         };
-        region.region.peers = vec![leader.clone(), learner, witness, follower.clone()];
-        region.leader = Some(leader);
+        let region = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![leader.clone(), learner, witness, follower.clone()],
+                ..Default::default()
+            },
+            Some(leader),
+        );
 
         let accesses = Arc::new(std::sync::Mutex::new(Vec::new()));
         let dispatch_accesses = accesses.clone();
@@ -972,33 +982,35 @@ mod test {
     }
 
     fn fallback_region(follower_store_ids: &[StoreId]) -> RegionWithLeader {
-        let mut region = RegionWithLeader::default();
-        region.region.id = 1;
-        region.region.region_epoch = Some(RegionEpoch {
-            conf_ver: 1,
-            version: 1,
-        });
         let leader = metapb::Peer {
             id: 1,
             store_id: 41,
             ..Default::default()
         };
-        region.region.peers.push(leader.clone());
-        region
-            .region
-            .peers
-            .extend(
-                follower_store_ids
-                    .iter()
-                    .enumerate()
-                    .map(|(index, store_id)| metapb::Peer {
-                        id: index as u64 + 2,
-                        store_id: *store_id,
-                        ..Default::default()
-                    }),
-            );
-        region.leader = Some(leader);
-        region
+        let mut peers = Vec::with_capacity(1 + follower_store_ids.len());
+        peers.push(leader.clone());
+        peers.extend(
+            follower_store_ids
+                .iter()
+                .enumerate()
+                .map(|(index, store_id)| metapb::Peer {
+                    id: index as u64 + 2,
+                    store_id: *store_id,
+                    ..Default::default()
+                }),
+        );
+        RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers,
+                ..Default::default()
+            },
+            Some(leader),
+        )
     }
 
     fn fallback_get_context(request: &dyn Any) -> &kvrpcpb::Context {

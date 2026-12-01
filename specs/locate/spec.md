@@ -168,7 +168,7 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 ### 5.3 Known differences
 
 1. **Default `need_leader = false` on range lookups**: `BatchLoadOptions::default()` sets `need_leader = false` (whereas `client-go`'s `LocateKeyRange` passes `WithNeedRegionHasLeaderPeer()`). This matches `client-rust`'s `RegionCache::get_region_by_key` / `RegionWithLeader` handling where replica selection and leader resolution occur per RPC rather than failing region location when PD reports a transiently empty leader. `BatchLoadOptions { need_leader: true, .. }` remains available when callers require leader-filtered regions.
-2. **Codec translation boundary (`PdRpcClient` vs `RegionCache`)**: In `client-go`, `CodecPDClient` decodes PD responses before entering `RegionCache`. In `client-rust`, `RegionCache` stores PD-encoded keys when `enable_codec = true` (`TransactionClient`, or `RawClient` with keyspace), so `PdRpcClient` translates keys/ranges at the `PdClient` boundary and passes raw decoded bounds through in cache-backed test clients where `enable_codec = false`.
+2. **Codec translation boundary (`PdRpcClient` / `CodecRetryClient` vs `RegionCache`)**: Aligned with `client-go` (`CodecPDClient`): `CodecRetryClient` (`src/pd/client.rs`) encodes outgoing PD query keys/ranges and decodes incoming PD region bounds before storing decoded `Arc<metapb::Region>` entries in `RegionCache`, eliminating per-hit key encodings and region clones when `enable_codec = true` (`TransactionClient` / keyspace `RawClient`). See Section 7.
 3. **Protocol corruption guards & default internal range backoff**: `scan_regions` / `batch_scan_regions` match `client-go` by retrying gaps, empty results, all-leaderless responses (`need_leader = true`), and transient PD RPC errors under `BackoffType::PdRpc` until the caller's `Backoff` budget is exhausted. Non-monotonic bounds (`start >= end`, region after empty `+inf` tail, backwards `end_key`) or missing `region_epoch` immediately return an error without retrying, and `PdRpcClient` methods without an explicit caller `Backoff` (`regions_for_range`, `group_ranges_by_region` prewarm, `batch_locate_key_ranges`) use `DEFAULT_REGION_BACKOFF` (`2ms..500ms`, `10` attempts) instead of a multi-second `time_budget` so persistent failures in tests stay bounded.
 4. **Tail cached region preservation in `BatchLocateRangesMerger`**: `client-go` (`region_cache.go:1470, 1486`) compares `*m.lastEndKey >= m.cachedRegions[m.cachedIdx].EndKey()`, which treats an empty cached `EndKey` (`+inf`) as `<= lastEndKey` and drops the cached tail region. `client-rust`'s `BatchLocateRangesMerger` guards `!cached_end.is_empty()` so unbounded cached tail regions are preserved after earlier uncached sub-ranges.
 5. **Buckets metadata**: `BatchScanRegionsRequest::need_buckets` is plumbed end-to-end on the wire, while `RegionWithLeader` / `RegionLocation` do not yet store or expose region bucket boundaries.
@@ -210,13 +210,35 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 
 ### 6.3 Known differences
 
-1. **Single `10s` `get_all_stores()` loop vs separate `10s` list + `15s` `GetStore` poll**: Because PD `GetAllStores(exclude_tombstone_stores=false)` returns all `Up`, `Offline`, and `Tombstone` stores in one RPC, `client-rust` refreshes labels, addresses, states, and tombstones in that single `10s` pass and only issues individual `get_store(id)` RPCs for cached non-tombstone stores absent from `get_all_stores()` (`O(1)` PD load per 10 s in healthy clusters).
+1. **Single `10s` `get_all_stores()` loop vs separate `10s` insert-missing tick + `15s` `GetStore` poll**: In `client-go`, `storeCacheUpdater.tick` (`store_cache.go:1142-1172`) only inserts missing stores via `insertMissingStores`, leaving updates to existing stores to `checkAndResolve`/`reResolve` (`15s` / event-driven `GetStore`). Because PD `GetAllStores(exclude_tombstone_stores=false)` returns all `Up`, `Offline`, and `Tombstone` stores in one RPC, `client-rust`'s `store_refresh_round` refreshes existing stores' labels, addresses, states, and tombstones in that single `10s` pass (bumping `StoreTrack::epoch` on address/state changes) and only issues individual `get_store(id)` RPCs for cached non-tombstone stores absent from `get_all_stores()` (`O(1)` PD load per 10 s in healthy clusters).
 2. **`Up <-> Offline` and address changes also set `StoreTrack::epoch` / `needExpireAfterTTL`**: In `client-go`, `reResolve` only bumps `store.epoch` on `Tombstone` / removed stores (updating `addr` in place without invalidating cached regions). In `client-rust`, address changes and `Up <-> Offline` transitions also bump `StoreTrack::epoch` and stamp `NEED_EXPIRE_AFTER_TTL` so cached regions referencing draining or replaced stores stop renewing TTL indefinitely, while `map_region_to_store` still routes to `Offline` or updated-address stores without interruption until `Tombstone` or TTL expiry.
-3. **`DownPeers` and `needDelayedReload*` omitted**: `RegionWithLeader` does not track `DownPeers`, and `needDelayedReloadPending/Ready` plus `RegionCache::on_send_fail` remain outside A4 (`ReplicaSelector` handles in-round failover, and `StoreLiveness` / store refresh freeze TTL).
+3. **`DownPeers` `needExpireAfterTTL` and `needDelayedReload*` omitted**: In `client-go`, `newRegion` (`region_cache.go:425-428`) also sets `needExpireAfterTTL` whenever PD reports non-empty `DownPeers`. `client-rust`'s `RegionWithLeader` does not yet store `DownPeers`, and `needDelayedReloadPending/Ready` plus `RegionCache::on_send_fail` remain deferred (`ReplicaSelector` handles in-round failover, and `StoreLiveness` / store refresh freeze TTL).
 
 ---
 
-## 7. Known Go Gaps (Remaining from `#44` / A2)
+## 7. Shared `Arc<metapb::Region>` / `Arc<metapb::Store>` & Codec Boundary
+
+### 7.1 `client-go` behavior
+
+- `internal/locate/region_cache.go`: `RegionCache` indexes and returns shared `*Region` pointers (`meta *metapb.Region`, `sync.Mutex` / atomic store/leader state) rather than copying `metapb.Region` (`StartKey`, `EndKey`, `Peers`) on cache hits. `switchWorkLeaderToPeer` updates only the leader index without reallocating `metapb.Region`.
+- `internal/locate/store_cache.go`: `Store` entries are shared by pointer across lookups rather than deep-copying store metadata (`Address`, `Labels`, build/version strings) per request.
+- `internal/locate/pd_codec.go` (`CodecPDClient`): translates keys and decodes `metapb.Region` ranges in place once at the PD boundary before entries are inserted into `RegionCache`, so cache hits compare decoded keys with zero per-lookup encoding or cloning.
+
+### 7.2 `client-rust` implementation
+
+- **`Arc<metapb::Region>` sharing (`src/region.rs`, `src/region_cache.rs`)**:
+  - `RegionWithLeader` stores `pub region: Arc<metapb::Region>` alongside `pub leader: Option<metapb::Peer>` (`metapb::Peer` contains only fixed-width scalar fields and no heap allocations), with `RegionWithLeader::new(impl Into<Arc<metapb::Region>>, Option<metapb::Peer>)` and `switch_peer(&mut self, Option<metapb::Peer>)`.
+  - Borrowed-slice helpers (`start_key_bytes`, `end_key_bytes`, `contains_bytes`, `contains_by_end_bytes`) and `BTreeMap::range::<[u8], _>` lookups allow `get_region_by_key`, `get_region_by_end_key`, `get_cached_region_by_ver_id`, `get_region_by_id`, `try_find_cached_region_by_key`, `scan_regions_from_cache`, `locate_key_range_batch`, `batch_locate_key_ranges`, `insert_region`, `remove_region_entry`, and `update_leader` to hit the cache without deep-cloning `metapb::Region` or allocating temporary `Key` buffers.
+- **`Arc<metapb::Store>` & `Arc<KvClient>` sharing (`src/region_cache.rs`, `src/pd/client.rs`, `src/store/mod.rs`)**:
+  - `RegionCache::store_cache` caches `Arc<metapb::Store>`, `PdRpcClient::kv_client_cache` caches `Arc<KvC::KvClient>`, and `RegionStore` holds `pub store: Option<Arc<metapb::Store>>` with `store_address(&self) -> &str`, avoiding `metapb::Store` (`labels`, `address`, `version`, etc.) and `KvClient` clones on `map_region_to_store`.
+- **`CodecRetryClient` boundary (`src/pd/client.rs`)**:
+  - `CodecRetryClient<C>` wraps `RetryClient` below `RegionCache`, encoding outgoing PD query keys/ranges (`encode_region_key`, `encode_region_range`) and decoding incoming `RegionWithLeader` bounds (`decode_region_with_codec` via `Arc::make_mut` once at insertion) when `enable_codec = true`. `on_region_epoch_not_match_with_codec` validates encoded ranges and decodes `current_regions` in place before insertion into `RegionCache`.
+- **Lazy `ReplicaSelector` (`src/request/replica.rs`)**:
+  - `ReplicaSelector::new_with_mode` defers allocating `Vec<Replica>` until `Leader`-mode fallback/retry/error state is needed (initializing eagerly only for follower-read modes), so happy-path `Leader` point-gets execute with zero `Vec<Replica>` heap allocations regardless of peer count.
+
+---
+
+## 8. Known Go Gaps (Remaining from `#44` / A2)
 
 The following `client-go` parity gaps remain open from A2 (`#44`) and are tracked for subsequent slots:
 
@@ -225,7 +247,7 @@ The following `client-go` parity gaps remain open from A2 (`#44`) and are tracke
 
 ---
 
-## 8. Traceability Matrix (A1 + A2 + A3 + A4 Touched Functions)
+## 9. Traceability Matrix (A1 + A2 + A3 + A4 + B3 Touched Functions)
 
 | `client-go` (`c3b50791b9fb`) | Go location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
@@ -273,3 +295,6 @@ The following `client-go` parity gaps remain open from A2 (`#44`) and are tracke
 | `locate.{newBatchLocateRegionMerger,batchLocateRangesMerger}` | `region_cache.go:1423-1493` | `src/region_cache.rs` `BatchLocateRangesMerger` | L2 | Preserves cached empty `+inf` tail (`!cached_end.is_empty()` guard) |
 | `locate.rangesAfterKey` | `region_cache.go:1498-1522` | `src/region_cache.rs` `ranges_after_key` | L1 | Advances/slices uncovered sub-ranges past `split_key` |
 | `locate.RegionCache.LocateKeyRange` | `region_cache.go:1266-1304` | `src/pd/client.rs` `PdClient::regions_for_range`, `locate_regions_in_range_batch` | L2 | Lazy 128-region batched streaming with `DEFAULT_REGION_BACKOFF` recovery |
+| `locate.Region` | `region_cache.go:404-439` | `src/region.rs` `RegionWithLeader` | L2 | Shares immutable `Arc<metapb::Region>` across hits and leader updates |
+| `locate.Region.{Contains,ContainsByEnd,StartKey,EndKey}` | `region_cache.go:494-525` | `src/region.rs` `contains_bytes`, `contains_by_end_bytes`, `start_key_bytes`, `end_key_bytes` | L1 | Zero-allocation slice comparisons on cached bounds |
+| `locate.CodecPDClient` | `pd_codec.go:52-204` | `src/pd/client.rs` `CodecRetryClient`, `decode_region_with_codec` | L2 | Encodes PD queries and decodes PD regions in place before `RegionCache` |

@@ -576,7 +576,7 @@ impl Shardable for RawCoprocessorRequest {
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.set_leader(&store.region_with_leader)?;
         self.inner.data = (self.data_builder)(
-            store.region_with_leader.region.clone(),
+            (*store.region_with_leader.region).clone(),
             self.inner.ranges.clone(),
         );
         Ok(())

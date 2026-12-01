@@ -570,14 +570,18 @@ mod tests {
             key: b"mvcc-k".to_vec(),
             ..Default::default()
         };
-        let mut region = crate::region::RegionWithLeader::default();
-        region.region.id = 99;
-        region.region.region_epoch = Some(Default::default());
-        region.leader = Some(metapb::Peer {
-            id: 7,
-            store_id: 4242,
-            ..Default::default()
-        });
+        let region = crate::region::RegionWithLeader::new(
+            metapb::Region {
+                id: 99,
+                region_epoch: Some(Default::default()),
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 7,
+                store_id: 4242,
+                ..Default::default()
+            }),
+        );
         req.set_leader(&region).unwrap();
 
         let resp = client.dispatch(&req).await.unwrap();

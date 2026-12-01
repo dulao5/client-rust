@@ -35,6 +35,7 @@ pub use self::request::Request;
 pub(crate) use self::request::READ_TIMEOUT_SHORT;
 use crate::pd::PdClient;
 use crate::proto::kvrpcpb;
+use crate::proto::metapb;
 use crate::region::RegionWithLeader;
 use crate::BoundRange;
 use crate::Key;
@@ -45,13 +46,26 @@ pub struct RegionStore {
     pub region_with_leader: RegionWithLeader,
     pub client: Arc<dyn KvClient + Send + Sync>,
     #[new(default)]
+    pub store: Option<Arc<metapb::Store>>,
+    #[new(default)]
     pub store_address: String,
 }
 
 impl RegionStore {
+    pub fn with_store(mut self, store: Arc<metapb::Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     pub fn with_store_address(mut self, store_address: String) -> Self {
         self.store_address = store_address;
         self
+    }
+
+    pub fn store_address(&self) -> &str {
+        self.store
+            .as_deref()
+            .map_or(self.store_address.as_str(), |s| s.address.as_str())
     }
 }
 
