@@ -9,6 +9,8 @@ use super::Keyspace;
 use crate::backoff::Backoff;
 use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::pd::PdClient;
+use crate::proto::metapb;
+use crate::region::RegionWithLeader;
 use crate::request::plan::{CleanupLocks, RetryableAllStores};
 use crate::request::shard::HasNextBatch;
 use crate::request::Dispatch;
@@ -53,6 +55,9 @@ impl PlanBuilderPhase for Targetted {}
 impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     pub fn new(pd_client: Arc<PdC>, keyspace: Keyspace, mut request: Req) -> Self {
         request.set_api_version(keyspace.api_version());
+        if !request.is_read_req() {
+            request.clear_replica_read();
+        }
         PlanBuilder {
             pd_client,
             plan: Dispatch {
@@ -338,6 +343,26 @@ impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
         store: RegionStore,
     ) -> Result<PlanBuilder<PdC, Dispatch<R>, Targetted>> {
         set_single_region_store(self.plan, store, self.pd_client)
+    }
+
+    /// Target the request at a specific peer of `region` with explicit `replica_read` routing.
+    ///
+    /// Defense-in-depth: `replica_read` is forced to `false` when `!request.is_read_req()`.
+    pub(crate) fn single_region_with_target(
+        mut self,
+        store: RegionStore,
+        region: &RegionWithLeader,
+        peer: &metapb::Peer,
+        replica_read: bool,
+    ) -> PlanBuilder<PdC, Dispatch<R>, Targetted> {
+        let replica_read = replica_read && self.plan.request.is_read_req();
+        self.plan.request.set_target(region, peer, replica_read);
+        self.plan.kv_client = Some(store.client);
+        PlanBuilder {
+            plan: self.plan,
+            pd_client: self.pd_client,
+            phantom: PhantomData,
+        }
     }
 }
 

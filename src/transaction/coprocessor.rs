@@ -17,6 +17,7 @@ use tonic::IntoRequest;
 
 use crate::proto::coprocessor;
 use crate::proto::kvrpcpb;
+use crate::proto::metapb;
 use crate::proto::tikvpb::tikv_client::TikvClient;
 use crate::region::RegionWithLeader;
 use crate::store::BatchCmd;
@@ -79,18 +80,29 @@ impl Request for CoprocessorRpc {
         &self.inner
     }
 
-    fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
-        let ctx = self
-            .inner
-            .context
-            .get_or_insert(kvrpcpb::Context::default());
-        let leader_peer = leader.leader.as_ref().ok_or(Error::LeaderNotFound {
-            region: leader.ver_id(),
-        })?;
-        ctx.region_id = leader.region.id;
-        ctx.region_epoch = leader.region.region_epoch.clone();
-        ctx.peer = Some(leader_peer.clone());
-        Ok(())
+    fn is_read_req(&self) -> bool {
+        true
+    }
+
+    fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
+        let is_read_req = self.is_read_req();
+        crate::store::apply_target_to_context(
+            &mut self.inner.context,
+            region,
+            peer,
+            replica_read,
+            is_read_req,
+        );
+    }
+
+    fn has_replica_read(&self) -> bool {
+        self.inner.context.as_ref().is_some_and(|c| c.replica_read)
+    }
+
+    fn clear_replica_read(&mut self) {
+        if let Some(ctx) = self.inner.context.as_mut() {
+            ctx.replica_read = false;
+        }
     }
 
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
