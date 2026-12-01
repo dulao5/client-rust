@@ -1439,7 +1439,7 @@ mod tests {
         }
 
         async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
-            unimplemented!()
+            Ok(Vec::new())
         }
 
         async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
@@ -1480,6 +1480,7 @@ mod tests {
         }
 
         fn with_store_liveness(mut self, store_liveness: crate::store::StoreLiveness) -> Self {
+            self.cache.set_store_liveness(store_liveness.checker());
             self.store_liveness = Some(store_liveness);
             self
         }
@@ -1578,9 +1579,10 @@ mod tests {
             &self,
             ranges: &[(Vec<u8>, Vec<u8>)],
         ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            let mut bo = crate::backoff::DEFAULT_REGION_BACKOFF;
             self.cache
                 .batch_locate_key_ranges(
-                    None,
+                    Some(&mut bo),
                     ranges,
                     crate::region_cache::BatchLoadOptions::default(),
                 )
@@ -1608,8 +1610,10 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<crate::region::RegionWithLeader>> {
             let end_bytes: &[u8] = end_key.map_or(&[], Into::into);
+            let mut bo = crate::backoff::DEFAULT_REGION_BACKOFF;
             self.cache
                 .locate_key_range_batch(
+                    Some(&mut bo),
                     start_key.as_ref(),
                     end_bytes,
                     limit.min(i32::MAX as usize) as i32,

@@ -463,14 +463,18 @@ pub enum BackoffType {
     TxnNotFound,
     /// `BoMaxRegionNotInitialized`, whose metric is client-go's `BackoffHistogramEmpty` (label `""`).
     RegionNotInitialized,
+    /// `BoPDRPC` (label `pdRPC`): PD RPC failures or incomplete/leaderless region scans.
+    // go: client-go retry.BoPDRPC L1
+    PdRpc,
 }
 
-pub(crate) const BACKOFF_COUNT: usize = BackoffType::RegionNotInitialized as usize + 1;
+pub(crate) const BACKOFF_COUNT: usize = BackoffType::PdRpc as usize + 1;
 
 impl BackoffType {
     /// client-go's config name (`config/retry/config.go:122-140`), which TiDB maps to an error:
-    /// `tikvRPC` → `ErrTiKVServerTimeout`, `regionMiss` / `regionScheduling` →
-    /// `ErrRegionUnavailable`, `regionNotInitialized` → `ErrRegionNotInitialized`,
+    /// `tikvRPC` → `ErrTiKVServerTimeout`, `pdRPC` → `ErrPDServerTimeout`,
+    /// `regionMiss` / `regionScheduling` → `ErrRegionUnavailable`,
+    /// `regionNotInitialized` → `ErrRegionNotInitialized`,
     /// `tikvServerBusy` → `ErrTiKVServerBusy`, `staleCommand` → `ErrTiKVStaleCommand`,
     /// `txnLockFast` / `txnNotFound` → `ErrResolveLockTimeout`.
     pub fn go_config(self) -> &'static str {
@@ -483,6 +487,7 @@ impl BackoffType {
             BackoffType::StaleCommand => "staleCommand",
             BackoffType::TxnNotFound => "txnNotFound",
             BackoffType::RegionNotInitialized => "regionNotInitialized",
+            BackoffType::PdRpc => "pdRPC",
         }
     }
 
@@ -495,6 +500,7 @@ impl BackoffType {
         BackoffType::StaleCommand,
         BackoffType::TxnNotFound,
         BackoffType::RegionNotInitialized,
+        BackoffType::PdRpc,
     ];
 }
 const BACKOFF_LABELS: [&str; BACKOFF_COUNT] = [
@@ -506,6 +512,7 @@ const BACKOFF_LABELS: [&str; BACKOFF_COUNT] = [
     "staleCommand",
     "",
     "",
+    "pdRPC",
 ];
 
 static BACKOFF: LazyLock<HistogramVec> = LazyLock::new(|| {
@@ -1084,8 +1091,10 @@ mod tests {
         load_region(RegionCacheOp::ScanRegions, Duration::from_micros(120));
         load_region(RegionCacheOp::BatchScanRegions, Duration::from_micros(130));
         tso_wait(Duration::ZERO, Duration::from_micros(100));
+        assert_eq!(BackoffType::PdRpc.go_config(), "pdRPC");
         backoff(BackoffType::RegionScheduling, Duration::from_millis(2));
         backoff(BackoffType::RegionNotInitialized, Duration::from_millis(4));
+        backoff(BackoffType::PdRpc, Duration::from_millis(250));
         let families = prometheus::gather();
         let find = |name: &str| families.iter().find(|f| f.get_name() == name);
         for name in [
@@ -1148,6 +1157,7 @@ mod tests {
             })
         };
         assert!(has_bo_label("regionScheduling"));
+        assert!(has_bo_label("pdRPC"));
         assert!(has_bo_label(""));
     }
 }

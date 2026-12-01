@@ -2,7 +2,7 @@
 
 Baseline reference: `client-go` commit `c3b50791b9fb` (as pinned by TiDB v8.5.8).
 
-This document records the behavior of `client-go` (`internal/locate/`), the corresponding `client-rust` implementation, and any known differences for the region-cache and region-error features covered in PRs A1/A2/A3 (`#42` + `#43` follow-up + `#44` + PR A3).
+This document records the behavior of `client-go` (`internal/locate/`), the corresponding `client-rust` implementation, and any known differences for the region-cache and region-error features covered in PRs A1/A2/A3/A4 (`#42`, `#44`, `#45`, and store-refresh / `#45` follow-up).
 
 ---
 
@@ -39,7 +39,7 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 ### 1.3 Known differences
 
 1. **Monotonic milliseconds vs wall-clock Unix seconds**: `client-rust` measures elapsed monotonic milliseconds (`tokio::time::Instant`) from cache construction instead of wall-clock `time.Now().Unix()` seconds. This avoids wall-clock NTP step sensitivity and supports deterministic `tokio::time::pause()`/`advance()` tests, while preserving `[600s, 660s)` semantics.
-2. **`needExpireAfterTTL` / `DownPeers` / store liveness freeze**: `client-go` sets `needExpireAfterTTL` when `DownPeers` are present or a backing store has stale epoch / non-reachable liveness (`region_cache.go:426-428, 2877-2886`) so those regions expire after 600s even while active. `RegionWithLeader` in `client-rust` does not track `DownPeers` or store epochs yet (store 10s background refresh is deferred to A4).
+2. **`DownPeers` flag vs store epoch / liveness freeze**: `client-go` sets `needExpireAfterTTL` when `DownPeers` are present or a backing store has stale epoch / non-reachable liveness (`region_cache.go:426-428, 2877-2886`) so those regions expire after 600s even while active. `client-rust` tracks store epochs, `Tombstone` state, and `StoreLiveness` (`LivenessChecker`) in `check_entry_ttl` and `gc_round` to set `needExpireAfterTTL`, while `RegionWithLeader` does not yet carry `DownPeers`.
 3. **`get_region_by_key` / `get_region_by_id` no pre-delete on lookup expiry**: Matches `client-go` (`searchCachedRegionByKey` / `searchCachedRegionByID` only flag `expired = true` without mutating the map on read lock); `insert_region` overwrites once PD answers (even for the same `RegionVerId` since `preserve_existing_leader` is `false` on `add_region`), and background GC sweeps unaccessed expired entries.
 
 ---
@@ -66,7 +66,7 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 ### 2.3 Known differences
 
 1. **Re-check under write lock**: `client-rust` re-verifies `is_ttl_expired(now_ms)` under the write lock in `gc_round` before removing `ver_id`, closing a race where a concurrent PD reload inserts a fresh `CachedRegion` with the same `RegionVerId` between read-lock scan and write-lock deletion. (`client-go` calls `b.Delete(item)` unconditionally under `mu.Lock()`.)
-2. **GC-phase sync flags (`needDelayedReload*`, `needExpireAfterTTL`)**: `client-go` also updates `needDelayedReloadPending` -> `needDelayedReloadReady` and store-epoch `needExpireAfterTTL` in `gcRoundFunc` (`region_cache.go:2866-2886`); omitted in `client-rust` alongside A4 store tracking.
+2. **GC-phase `needDelayedReload*` sync flags**: `client-go` also promotes `needDelayedReloadPending` -> `needDelayedReloadReady` alongside store-epoch `needExpireAfterTTL` in `gcRoundFunc` (`region_cache.go:2866-2886`). `client-rust` updates `needExpireAfterTTL` in `gc_round` and `check_entry_ttl`; `needDelayedReload*` flags remain omitted.
 
 ---
 
@@ -153,77 +153,123 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
   - Added `Cluster::scan_regions` (`pdpb::ScanRegionsRequest`), `Cluster::batch_scan_regions` (`pdpb::BatchScanRegionsRequest` with `key_ranges`, `limit`, `contain_all_key_range`, `need_buckets`), and corresponding `PdMessage` / `PdResponse` impls (changing `PdResponse::header` to `Option<&pdpb::ResponseHeader>`).
   - Added `RetryClientTrait::scan_regions` and `RetryClientTrait::batch_scan_regions` (with backwards-compatible `Err(Error::Unimplemented)` defaults) and `RetryClient<Cluster>` implementations. `RetryClient::batch_scan_regions` short-circuits immediately on `is_unimplemented_error` (`Error::Unimplemented` or `tonic::Code::Unimplemented`) without sleeping or reconnecting; `regions_from_scan_response` handles both `resp.regions` and legacy `resp.region_metas` + `resp.leaders`, normalizing zeroed `Peer { id: 0, store_id: 0 }` leaders to `None`.
 - **`RegionCache` batch loading** (`src/region_cache.rs`):
-  - Constants & options: `DEFAULT_REGIONS_PER_BATCH = 128`, `MAX_RANGES_PER_BATCH = 16 * 128`, `MAX_SCAN_GAP_RETRIES = 3`, `BatchLoadOptions { need_leader, need_buckets, contain_all_key_range }`.
-  - Implemented `scan_regions`, `batch_scan_regions`, `batch_scan_regions_fallback`, `batch_load_regions_with_key_range`, `batch_load_regions_with_key_ranges`, `load_regions_in_key_range`, `batch_load_regions_from_key`, `locate_key_range_batch`, `batch_locate_key_ranges`, `BatchLocateRangesMerger`, `regions_have_gap_in_ranges`, `ranges_after_key`, `handle_region_infos`, and `insert_regions_batch` (one write-lock acquisition with fresh `next_ttl_ms`, `#42` overlap eviction, and preservation of an existing `Some(leader)` if incoming `leader` is `None` for the exact same `RegionVerId`).
-  - Non-advancing / empty / out-of-order PD responses are rejected via `validate_monotonic_region_bounds` and cursor progress guards to prevent infinite pagination loops.
+  - Constants & options: `DEFAULT_REGIONS_PER_BATCH = 128`, `MAX_RANGES_PER_BATCH = 16 * 128`, `BatchLoadOptions { need_leader, need_buckets, contain_all_key_range }`.
+  - Implemented `scan_regions`, `batch_scan_regions`, `batch_scan_regions_fallback` (logging at `warn!` level matching `client-go`), `batch_load_regions_with_key_range`, `batch_load_regions_with_key_ranges`, `load_regions_in_key_range`, `batch_load_regions_from_key`, `locate_key_range_batch`, `batch_locate_key_ranges`, `BatchLocateRangesMerger`, `regions_have_gap_in_ranges`, `ranges_after_key`, `handle_region_infos`, and `insert_regions_batch` (one write-lock acquisition with fresh `next_ttl_ms`, `#42` overlap eviction, and preservation of an existing `Some(leader)` if incoming `leader` is `None` for the exact same `RegionVerId`).
+  - Retry parity & guards: `scan_regions` and `batch_scan_regions` retry all four recoverable failure conditions — transient non-`Unimplemented` PD RPC errors, empty results, uncovered gaps (`regions_have_gap_in_ranges`), and all-leaderless results when `need_leader = true` — using `BackoffType::PdRpc` (`"pdRPC"`, `500ms..3000ms` `EqualJitter`, matching `client-go` `config/retry/config.go:125`) driven by the caller's `Backoff` budget without a hardcoded attempt cap. `Unimplemented` errors short-circuit immediately into `batch_scan_regions_fallback`, `bo = None` fails after 1 attempt, and corrupted/non-monotonic bounds (`validate_monotonic_region_bounds`) plus cursor non-progress immediately fail without retrying.
 - **Hot-path wiring & codec handling** (`src/pd/client.rs`, `src/transaction/copr_sender.rs`, `src/store/mod.rs`):
   - `PdClient` exposes `scan_regions`, `batch_scan_regions`, `batch_locate_key_ranges`, `batch_locate_key_ranges_with_backoff`, `locate_regions_in_range_batch`, and `prewarm_key_ranges` (with backwards-compatible defaults for mock/test `PdClient`s).
-  - `PdRpcClient` implements all six methods against `RegionCache`, encoding input keys/ranges (`encode_region_key`, `encode_region_range`) and decoding returned `RegionWithLeader` bounds (`decode_region_with_codec`) when `enable_codec` is active.
+  - `PdRpcClient` implements all six methods against `RegionCache`, encoding input keys/ranges (`encode_region_key`, `encode_region_range`) and decoding returned `RegionWithLeader` bounds (`decode_region_with_codec`) when `enable_codec` is active. `PdRpcClient::{batch_locate_key_ranges, locate_regions_in_range_batch}` (and `prewarm_key_ranges`, backing `regions_for_range` and `group_ranges_by_region`) supply `DEFAULT_REGION_BACKOFF` (`Backoff::no_jitter_backoff(2, 500, 10)` recording `BackoffType::PdRpc`) so transient scan gaps recover automatically while bounded unit tests remain fast.
   - `PdClient::regions_for_range` paginates lazily in batches of `DEFAULT_REGIONS_PER_BATCH` via `locate_regions_in_range_batch` buffered in a `VecDeque`.
   - `PdClient::group_ranges_by_region` coalesces input ranges (`coalesce_key_ranges`) and calls `prewarm_key_ranges` once before grouping.
   - `CopSender::locate_key_ranges` (`src/transaction/copr_sender.rs`) delegates to `pd_client.batch_locate_key_ranges_with_backoff(bo, ranges)` while preserving its public signature for external callers (`tidb-rs`).
 - **Metrics** (`src/metrics.rs`):
-  - Registered `PdCmd::ScanRegions` (`"scan_regions"`), `PdCmd::BatchScanRegions` (`"batch_scan_regions"`), and `RegionCacheOp::{ScanRegions, BatchScanRegions}` across `pd_client_cmd_handle_*`, `tidb_tikvclient_region_cache_operations_total`, and `tidb_tikvclient_load_region_cache_seconds`.
+  - Registered `BackoffType::PdRpc` (`"pdRPC"`, matching `metrics/shortcuts.go:233`), `PdCmd::ScanRegions` (`"scan_regions"`), `PdCmd::BatchScanRegions` (`"batch_scan_regions"`), and `RegionCacheOp::{ScanRegions, BatchScanRegions}` across `tidb_tikvclient_backoff_seconds`, `pd_client_cmd_handle_*`, `tidb_tikvclient_region_cache_operations_total`, and `tidb_tikvclient_load_region_cache_seconds`.
 
 ### 5.3 Known differences
 
 1. **Default `need_leader = false` on range lookups**: `BatchLoadOptions::default()` sets `need_leader = false` (whereas `client-go`'s `LocateKeyRange` passes `WithNeedRegionHasLeaderPeer()`). This matches `client-rust`'s `RegionCache::get_region_by_key` / `RegionWithLeader` handling where replica selection and leader resolution occur per RPC rather than failing region location when PD reports a transiently empty leader. `BatchLoadOptions { need_leader: true, .. }` remains available when callers require leader-filtered regions.
 2. **Codec translation boundary (`PdRpcClient` vs `RegionCache`)**: In `client-go`, `CodecPDClient` decodes PD responses before entering `RegionCache`. In `client-rust`, `RegionCache` stores PD-encoded keys when `enable_codec = true` (`TransactionClient`, or `RawClient` with keyspace), so `PdRpcClient` translates keys/ranges at the `PdClient` boundary and passes raw decoded bounds through in cache-backed test clients where `enable_codec = false`.
-3. **Bounded gap / no-leader retry & non-advancing guards**: When PD returns gaps (`regions_have_gap_in_ranges`) or only leaderless regions (when `need_leader = true`), `scan_regions` / `batch_scan_regions` retry with `BackoffType::RegionMiss` at most `MAX_SCAN_GAP_RETRIES = 3` times if a `&mut Backoff` is provided (and return an error immediately if `bo` is `None`), whereas `client-go` retries with `BoPDRPC` until the backoffer is exhausted. Empty PD results or non-monotonic bounds (`start >= end`, region after empty `+inf` tail, backwards `end_key`) immediately return an error instead of looping.
+3. **Protocol corruption guards & default internal range backoff**: `scan_regions` / `batch_scan_regions` match `client-go` by retrying gaps, empty results, all-leaderless responses (`need_leader = true`), and transient PD RPC errors under `BackoffType::PdRpc` until the caller's `Backoff` budget is exhausted. Non-monotonic bounds (`start >= end`, region after empty `+inf` tail, backwards `end_key`) or missing `region_epoch` immediately return an error without retrying, and `PdRpcClient` methods without an explicit caller `Backoff` (`regions_for_range`, `group_ranges_by_region` prewarm, `batch_locate_key_ranges`) use `DEFAULT_REGION_BACKOFF` (`2ms..500ms`, `10` attempts) instead of a multi-second `time_budget` so persistent failures in tests stay bounded.
 4. **Tail cached region preservation in `BatchLocateRangesMerger`**: `client-go` (`region_cache.go:1470, 1486`) compares `*m.lastEndKey >= m.cachedRegions[m.cachedIdx].EndKey()`, which treats an empty cached `EndKey` (`+inf`) as `<= lastEndKey` and drops the cached tail region. `client-rust`'s `BatchLocateRangesMerger` guards `!cached_end.is_empty()` so unbounded cached tail regions are preserved after earlier uncached sub-ranges.
 5. **Buckets metadata**: `BatchScanRegionsRequest::need_buckets` is plumbed end-to-end on the wire, while `RegionWithLeader` / `RegionLocation` do not yet store or expose region bucket boundaries.
 6. **`group_keys_by_region` unchanged**: Point-key batching (`BatchGet` / `Prewrite` / `Commit`) continues to use `region_for_key` (matching `client-go`'s `GroupKeysByRegion` / `LocateKey`); batch scan optimization targets multi-region range operations (`CopSender::locate_key_ranges`, `regions_for_range`, `group_ranges_by_region`).
 
 ---
 
-## 6. Known Go Gaps (Deferred from `#44` / A2)
+## 6. Store 10 s Background Refresh & `needExpireAfterTTL`
+
+### 6.1 `client-go` behavior
+
+- `internal/locate/region_cache.go:754-787, 815-833, 2803`:
+  - `refreshStoreListInterval = 10 * time.Second`; `NewRegionCache` schedules `storeCacheUpdater.tick` at `10s` (`region_cache.go:785-786`) alongside `checkAndResolve` at `StoresRefreshInterval/4` (`60s / 4 = 15s`, `config/config.go:56`) and on `CheckStoreEvent` triggers (`store_cache.go:202-209`).
+- `internal/locate/store_cache.go:225, 265-273, 485-540, 1135-1213`:
+  - `storeCacheUpdater.tick` (`:1142-1172`) calls `fetchAllStores` (`GetAllStores` with `WithExcludeTombstone()`) every 10 s to discover missing `Up`/`Offline` stores (`insertMissingStores`) and periodically cleans up stale store metrics every 60 s.
+  - `Store.reResolve` (`:485-534`) calls `fetchStore` (`GetStore(id)`): if `isStoreNotFoundError(err)` (`:538-540`) or `store == nil || store.GetState() == StoreState_Tombstone`, increments `store.epoch` (`atomic.AddUint32(&s.epoch, 1)`) and marks the store `tombstone` (`:503-511`); otherwise refreshes `addr`, `peerAddr`, `saddr`, `storeType`, and `labels` (`updateMetadataFrom`, `:265-273, 518-531`, rejecting empty addresses at `:514`).
+- `needExpireAfterTTL` and invalidation (`internal/locate/region_cache.go:192, 368, 414, 465-469, 955-968, 2877-2886`):
+  - `newRegion` records `storeEpochs[i] = atomic.LoadUint32(&store.epoch)` per peer store (`:414`).
+  - `gcRoundFunc` (`:2877-2886`) sets `needExpireAfterTTL` on cached regions whenever any backing store's `epoch != storeEpochs[i]` or `store.getLivenessState() != reachable`.
+  - `checkRegionCacheTTL` (`:467`) skips sliding TTL forward once `needExpireAfterTTL` is set, so active regions expire after their remaining TTL instead of renewing indefinitely.
+  - `GetTiKVRPCContext` (`:955-968`) invalidates cached regions referencing a `tombstone` store (empty resolved `addr`) or stale `store.epoch` and returns `nil` so callers reload from PD.
+
+### 6.2 `client-rust` implementation
+
+- **Periodic 10 s store refresh lifecycle** (`src/region_cache.rs`):
+  - `DEFAULT_STORE_REFRESH_INTERVAL = 10s` (`RegionCacheConfig::store_refresh_interval`).
+  - `RegionCacheCore::run_store_refresh_loop` shares the `BgControl` (`watch`) and `Weak<RegionCacheCore>` + `WeakStoreFetcher` lifecycle with `run_gc_loop`: starts automatically inside a Tokio runtime, relocates via `RegionCache::set_runtime`, and exits immediately on `shutdown` / `Drop` with zero reference cycles.
+  - `RegionCacheCore::store_refresh_round`:
+    - Queries `get_all_stores()` (`Cluster::get_all_stores` keeps `exclude_tombstone_stores = false`, returning `Up`, `Offline`, and `Tombstone` stores in one RPC). On PD error, logs at `warn!` and leaves cache state intact for the next tick.
+    - Updates `store_cache` addresses, labels (`zone`, etc.), and store states (`Up`, `Offline`, `Tombstone`) while ignoring non-tombstone updates with empty addresses.
+    - For any cached non-tombstone store ID absent from `get_all_stores()`, confirms via `get_store(id)`: updates if present, or marks `Tombstone` + bumps store epoch when `is_store_not_found_error` holds (`"invalid store ID" && "not found"`, `"not found in response"`, gRPC `NotFound`, or mock `"store ... not found"`), tolerating transient PD errors.
+    - Bumps `StoreTrack::epoch` (and sets `tombstone` on `Tombstone`) whenever a cached store changes address, changes `StoreState`, or becomes `Tombstone`, proactively marks `NEED_EXPIRE_AFTER_TTL` on cached regions referencing those stores, and invokes `stale_addr_invalidator` so `PdRpcClient::kv_client_cache` drops superseded or tombstoned endpoints.
+- **`needExpireAfterTTL`, `StoreLiveness` & `map_region_to_store`** (`src/region_cache.rs`, `src/pd/client.rs`, `src/store/liveness.rs`):
+  - `CachedRegion` snapshots `(store_id, Arc<StoreTrack>, epoch)` at cache insertion (`CachedRegion::new`, plus `track_store` in `update_leader`) and stores `sync_flags: AtomicU32` (`NEED_EXPIRE_AFTER_TTL`).
+  - `StoreLiveness::checker()` (`LivenessChecker`, holding `Weak<liveness::Inner>`) is wired via `RegionCache::set_store_liveness` when `PdRpcClient::store_liveness` initializes (keeping `Weak<RegionCache>` inside the liveness probe to avoid cycles).
+  - `RegionCacheCore::check_entry_ttl`: skips sliding TTL when `entry.need_expire_after_ttl()` is set, or freezes (`set_need_expire_after_ttl()`) immediately before sliding TTL if `should_freeze_entry_ttl` sees a bumped store epoch, `tombstone` store, or `LivenessChecker::get != Liveness::Reachable`. Hot-path reads inside the jitter window remain lock-free atomics.
+  - `RegionCacheCore::gc_round` checks `!entry.need_expire_after_ttl() && should_freeze_entry_ttl(entry)` during its 50/s read scan and sets `NEED_EXPIRE_AFTER_TTL`, evicting entries once `now_ms > ttl_ms`.
+  - `PdRpcClient::map_region_to_store` rejects `Tombstone` or empty-address stores by invalidating the cached region and returning `Err(Error::LeaderNotFound { region })`.
+
+### 6.3 Known differences
+
+1. **Single `10s` `get_all_stores()` loop vs separate `10s` list + `15s` `GetStore` poll**: Because PD `GetAllStores(exclude_tombstone_stores=false)` returns all `Up`, `Offline`, and `Tombstone` stores in one RPC, `client-rust` refreshes labels, addresses, states, and tombstones in that single `10s` pass and only issues individual `get_store(id)` RPCs for cached non-tombstone stores absent from `get_all_stores()` (`O(1)` PD load per 10 s in healthy clusters).
+2. **`Up <-> Offline` and address changes also set `StoreTrack::epoch` / `needExpireAfterTTL`**: In `client-go`, `reResolve` only bumps `store.epoch` on `Tombstone` / removed stores (updating `addr` in place without invalidating cached regions). In `client-rust`, address changes and `Up <-> Offline` transitions also bump `StoreTrack::epoch` and stamp `NEED_EXPIRE_AFTER_TTL` so cached regions referencing draining or replaced stores stop renewing TTL indefinitely, while `map_region_to_store` still routes to `Offline` or updated-address stores without interruption until `Tombstone` or TTL expiry.
+3. **`DownPeers` and `needDelayedReload*` omitted**: `RegionWithLeader` does not track `DownPeers`, and `needDelayedReloadPending/Ready` plus `RegionCache::on_send_fail` remain outside A4 (`ReplicaSelector` handles in-round failover, and `StoreLiveness` / store refresh freeze TTL).
+
+---
+
+## 7. Known Go Gaps (Remaining from `#44` / A2)
 
 The following `client-go` parity gaps remain open from A2 (`#44`) and are tracked for subsequent slots:
 
 1. **KV `StaleCommand` backoff routing**: KV paths (`Get`, `BatchGet`, `KVScanner`) still apply `BoStaleCmd` (base 2 ms) backoff on `StaleCommand` instead of routing through `ReplicaSelector::on_stale_command`.
 2. **50 s `maxReplicaAttemptTime` cap in `ReplicaSelector::on_stale_command`**: `ReplicaSelector::on_stale_command` (`src/request/replica.rs`) caps leader attempts at `MAX_REPLICA_ATTEMPT = 10` without enforcing `client-go`'s 50 s `maxReplicaAttemptTime` elapsed-time cap (`isExhausted`, `region_request.go:620-628, 713`).
-3. **GC sync flags (`needExpireAfterTTL` / `needDelayedReload`)**: Region cache GC in `RegionCacheCore::gc_round` omits `needExpireAfterTTL` and `needDelayedReload*` handling (deferred to store liveness background refresh / A4).
 
 ---
 
-## 7. Traceability Matrix (A1 + A2 + A3 Touched Functions)
+## 8. Traceability Matrix (A1 + A2 + A3 + A4 Touched Functions)
 
 | `client-go` (`c3b50791b9fb`) | Go location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
-| `locate.NewRegionCache` | `region_cache.go:718-788` | `src/region_cache.rs` `RegionCache::with_config` | L2 | Starts background GC when Tokio runtime is active |
+| `locate.NewRegionCache` | `region_cache.go:718-788` | `src/region_cache.rs` `RegionCache::with_config` | L2 | Starts background GC + 10 s store refresh when Tokio runtime is active |
 | `locate.nextTTL` | `region_cache.go:159-165` | `src/region_cache.rs` `RegionCacheCore::next_ttl_ms` | L1 | Monotonic ms vs Unix secs |
 | `locate.Region.isCacheTTLExpired` | `region_cache.go:448-450` | `src/region_cache.rs` `CachedRegion::is_ttl_expired` | L1 | `now_ms > ttl_ms` |
-| `locate.Region.checkRegionCacheTTL` | `region_cache.go:453-478` | `src/region_cache.rs` `RegionCacheCore::check_entry_ttl` | L2 | Without `needExpireAfterTTL` / failpoint |
-| `locate.RegionCache.gcRoundFunc` | `region_cache.go:2814-2889` | `src/region_cache.rs` `RegionCacheCore::gc_round`, `run_gc_loop`, `evict_expired_region` | L2 | Re-checks expiry under write lock; no A4 store check |
-| `locate.RegionCache.Close` | `region_cache.go:811-813` | `src/region_cache.rs` `RegionCache::shutdown`, `Drop` | L2 | `watch` shutdown + `Weak` ref |
+| `locate.Region.checkRegionCacheTTL` | `region_cache.go:453-478` | `src/region_cache.rs` `RegionCacheCore::check_entry_ttl` | L1 | Enforces `needExpireAfterTTL` + `StoreTrack` / `StoreLiveness` freeze |
+| `locate.Region.{checkSyncFlags,setSyncFlags}` | `region_cache.go:494-510` | `src/region_cache.rs` `CachedRegion::{need_expire_after_ttl,set_need_expire_after_ttl}` | L1 | Atomic `NEED_EXPIRE_AFTER_TTL` bit |
+| `locate.RegionCache.gcRoundFunc` | `region_cache.go:2814-2889` | `src/region_cache.rs` `RegionCacheCore::gc_round`, `run_gc_loop`, `evict_expired_region` | L2 | Re-checks expiry under write lock; sets `needExpireAfterTTL` via `StoreTrack` & `StoreLiveness` |
+| `locate.RegionCache.Close` | `region_cache.go:811-813` | `src/region_cache.rs` `RegionCache::shutdown`, `Drop` | L2 | `watch` shutdown + `Weak` ref for GC & store refresh |
+| `locate.refreshStoreListInterval` | `region_cache.go:2803` | `src/region_cache.rs` `DEFAULT_STORE_REFRESH_INTERVAL` | L1 | `10s` default, configurable in `RegionCacheConfig` |
+| `locate.{storeCacheUpdater.tick,checkAndResolve}` | `store_cache.go:485-540,1142-1172`, `region_cache.go:817-833` | `src/region_cache.rs` `RegionCacheCore::store_refresh_round`, `run_store_refresh_loop` | L2 | `get_all_stores` + missing-store `get_store` confirmation; updates labels/addr/state & bumps `StoreTrack::epoch` |
+| `locate.isStoreNotFoundError` | `store_cache.go:538-540` | `src/region_cache.rs` `is_store_not_found_error` | L1 | Matches PD `"invalid store ID ... not found"`, empty response, gRPC `NotFound` |
+| `locate.RegionCache.GetTiKVRPCContext` | `region_cache.go:955-968` | `src/pd/client.rs` `PdRpcClient::map_region_to_store` | L2 | Rejects `Tombstone`/empty-addr store, invalidates cached region |
+| `locate.Store.getLivenessState` | `store_cache.go:625-627` | `src/store/liveness.rs` `StoreLiveness::checker`, `LivenessChecker::get` | L2 | Weak handle wired into `RegionCacheCore::should_freeze_entry_ttl` |
 | `locate.RegionCache.searchCachedRegionByKey` | `region_cache.go:1561-1615,2032-2040` | `src/region_cache.rs` `RegionCache::get_region_by_key` | L2 | Uses `check_entry_ttl` |
 | `locate.RegionCache.LocateEndKey` | `region_cache.go:1548-1567,2032-2040` | `src/region_cache.rs` `RegionCache::get_region_by_end_key`, `read_through_region_by_end_key` | L2 | Checks TTL; `Key::EMPTY` walks monotonically |
 | `locate.RegionCache.GetCachedRegionWithRLock` | `region_cache.go:916-919,2549-2554` | `src/region_cache.rs` `RegionCache::get_cached_region_by_ver_id` | L2 | Enforces `check_entry_ttl` like `isValid` |
 | `locate.RegionCache.LocateRegionByID` | `region_cache.go:1738-1780,2043-2058` | `src/region_cache.rs` `RegionCache::get_region_by_id` | L2 | `check_entry_ttl` + `on_my_way_id` singleflight |
-| `locate.regionIndexMu.insertRegionToCache` | `region_cache.go:1969-2029` | `src/region_cache.rs` `RegionCacheMap::insert_region` | L2 | Monotonic epoch check across ID & intersecting ranges |
+| `locate.regionIndexMu.insertRegionToCache` | `region_cache.go:1969-2029` | `src/region_cache.rs` `RegionCacheMap::insert_region` | L2 | Monotonic epoch check across ID & intersecting ranges; snapshots `StoreTrack` epochs |
 | `locate.regionIndexMu.removeVersionFromCache` | `region_cache.go:1957-1962` | `src/region_cache.rs` `RegionCacheMap::remove_region_entry` | L2 | Guards `id_to_ver_id` & `key_to_ver_id` ownership |
 | `locate.RegionCache.InvalidateCachedRegion` | `region_cache.go:1910-1921` | `src/region_cache.rs` `RegionCacheMap::invalidate_region`, `RegionCache::invalidate_region_cache` | L2 | Counts `InvalidateRegionFromCache` |
-| `locate.RegionCache.UpdateLeader` | `region_cache.go:1924-1953` | `src/region_cache.rs` `RegionCache::update_leader` | L2 | Updates cached leader under write lock |
+| `locate.RegionCache.UpdateLeader` | `region_cache.go:1924-1953` | `src/region_cache.rs` `RegionCache::update_leader` | L2 | Updates cached leader under write lock and tracks new leader store |
 | `locate.RegionCache.OnRegionEpochNotMatch` | `region_cache.go:2636-2694` | `src/region_cache.rs`, `src/pd/client.rs` `on_region_epoch_not_match*` | L2 | Uses `leader_hint_store_id`; codec range validation |
 | `locate.Region.switchWorkLeaderToPeer` | `region_cache.go:3039-3063` | `src/region_cache.rs` `select_initial_leader_peer` | L2 | Skips witness/learner; prefers `leader_hint_store_id` |
 | `locate.isLeaderCandidate` | `replica_selector.go:233-248` | `src/request/replica.rs` `ReplicaSelector::on_stale_command` | L2 | `MAX_REPLICA_ATTEMPT = 10` in Leader mode (50 s cap deferred) |
 | `locate.RegionRequestSender.onRegionError` | `region_request.go:1789-2070` | `src/transaction/copr_sender.rs` `handle_cop_region_error`, `src/request/plan.rs` `handle_region_error`, `on_region_epoch_not_match` | L2 | `StaleCommand` retried in place (Cop) / no invalidation (`plan.rs`) |
+| `retry.BoPDRPC` | `config/retry/config.go:125`, `metrics/shortcuts.go:233` | `src/metrics.rs`, `src/backoff.rs` `BackoffType::PdRpc` | L1 | `"pdRPC"`, `500ms..3000ms` `EqualJitter` |
 | `pd.client.ScanRegions` | `pd/client/client.go:994-1042` | `src/pd/cluster.rs` `Cluster::scan_regions`, `src/pd/retry.rs` `RetryClient::scan_regions`, `regions_from_scan_response` | L2 | Supports modern `regions` and legacy `region_metas` + `leaders`; `pd_cmd` metric |
 | `pd.client.BatchScanRegions` | `pd/client/client.go:1044-1094` | `src/pd/cluster.rs` `Cluster::batch_scan_regions`, `src/pd/retry.rs` `RetryClient::batch_scan_regions`, `regions_from_batch_scan_response` | L2 | Fast-fails without reconnect/sleep on `codes.Unimplemented`; `pd_cmd` metric |
 | `locate.CodecPDClient.{ScanRegions,BatchScanRegions}` | `pd_codec.go:127-166` | `src/pd/client.rs` `PdRpcClient::{scan_regions, batch_scan_regions}` | L2 | Falls back per call to `scan_regions` on `Unimplemented` |
 | `apicodec.{EncodeRegionKey,EncodeRegionRange}` | `codec_v1.go:154-174` | `src/pd/client.rs` `encode_region_key`, `encode_region_range` | L1 | Encodes non-empty & empty start keys; preserves empty `+inf` end key |
 | `locate.RegionCache.tryFindRegionByKey` | `region_cache.go:1617-1660` | `src/region_cache.rs` `RegionCache::try_find_cached_region_by_key` | L2 | Enforces `check_entry_ttl` and optional `has_leader` |
 | `locate.RegionCache.scanRegionsFromCache` / `SortedRegions.AscendGreaterOrEqual` | `region_cache.go:2222-2261`, `sorted_btree.go:165-177` | `src/region_cache.rs` `RegionCache::scan_regions_from_cache` | L2 | Contiguous TTL-valid scan; breaks on hole/expired/leaderless |
-| `locate.RegionCache.scanRegions` | `region_cache.go:2263-2335` | `src/region_cache.rs` `RegionCache::scan_regions` | L2 | Bounded `MAX_SCAN_GAP_RETRIES = 3` (`BoRegionMiss`) when `bo` is `Some` |
-| `locate.RegionCache.batchScanRegions` | `region_cache.go:2338-2437` | `src/region_cache.rs` `RegionCache::batch_scan_regions` | L2 | Skips error metric on `Unimplemented`; falls back to `batch_scan_regions_fallback` |
-| `locate.RegionCache.batchScanRegionsFallback` | `region_cache.go:2491-2523` | `src/region_cache.rs` `RegionCache::batch_scan_regions_fallback` | L2 | Trims/skips covered sub-ranges and decrements `limit` |
+| `locate.RegionCache.scanRegions` | `region_cache.go:2263-2335` | `src/region_cache.rs` `RegionCache::scan_regions` | L2 | Retries PD RPC errors, empty results, gaps, and all-no-leader with `BackoffType::PdRpc` until `bo` exhausts |
+| `locate.RegionCache.batchScanRegions` | `region_cache.go:2338-2437` | `src/region_cache.rs` `RegionCache::batch_scan_regions` | L2 | Retries PD RPC errors, empty results, gaps, and all-no-leader with `BackoffType::PdRpc`; falls back on `Unimplemented` |
+| `locate.RegionCache.batchScanRegionsFallback` | `region_cache.go:2491-2523` | `src/region_cache.rs` `RegionCache::batch_scan_regions_fallback` | L2 | Logs `warn!`, trims/skips covered sub-ranges, and decrements `limit` |
 | `locate.regionsHaveGapInRanges` | `region_cache.go:2439-2489` | `src/region_cache.rs` `regions_have_gap_in_ranges` | L1 | Also checks first region covers `ranges[0].start_key` |
 | `locate.RegionCache.handleRegionInfos` | `region_cache.go:2525-2561` | `src/region_cache.rs` `handle_region_infos` | L2 | Treats `None` or `(id == 0 && store_id == 0)` as leaderless |
 | `locate.RegionCache.BatchLoadRegionsWithKeyRange` | `region_cache.go:1850-1874` | `src/region_cache.rs` `RegionCache::batch_load_regions_with_key_range` | L2 | Single write-lock batch insert (`insert_regions_batch`) |
 | `locate.RegionCache.BatchLoadRegionsWithKeyRanges` | `region_cache.go:1876-1899` | `src/region_cache.rs` `RegionCache::batch_load_regions_with_key_ranges` | L2 | Batch load + single write-lock batch insert |
 | `locate.RegionCache.LoadRegionsInKeyRange` | `region_cache.go:1827-1848` | `src/region_cache.rs` `RegionCache::load_regions_in_key_range` | L2 | Paginates in `128`-region batches with non-advancing cursor guard |
 | `locate.RegionCache.BatchLoadRegionsFromKey` | `region_cache.go:1901-1907` | `src/region_cache.rs` `RegionCache::batch_load_regions_from_key` | L1 | Returns last loaded region's `end_key` |
-| `locate.RegionCache.BatchLocateKeyRanges` | `region_cache.go:1336-1421` | `src/region_cache.rs`, `src/pd/client.rs`, `src/transaction/copr_sender.rs` `locate_key_ranges` | L2 | Zero-RPC cache fast path, `MAX_RANGES_PER_BATCH = 2048` chunking, wired into Cop/ranges |
+| `locate.RegionCache.BatchLocateKeyRanges` | `region_cache.go:1336-1421` | `src/region_cache.rs`, `src/pd/client.rs`, `src/transaction/copr_sender.rs` `locate_key_ranges` | L2 | Zero-RPC cache fast path, `MAX_RANGES_PER_BATCH = 2048` chunking, default `DEFAULT_REGION_BACKOFF` when unparameterized |
 | `locate.{newBatchLocateRegionMerger,batchLocateRangesMerger}` | `region_cache.go:1423-1493` | `src/region_cache.rs` `BatchLocateRangesMerger` | L2 | Preserves cached empty `+inf` tail (`!cached_end.is_empty()` guard) |
 | `locate.rangesAfterKey` | `region_cache.go:1498-1522` | `src/region_cache.rs` `ranges_after_key` | L1 | Advances/slices uncovered sub-ranges past `split_key` |
-| `locate.RegionCache.LocateKeyRange` | `region_cache.go:1266-1304` | `src/pd/client.rs` `PdClient::regions_for_range`, `locate_regions_in_range_batch` | L2 | Lazy 128-region batched streaming for range scans |
+| `locate.RegionCache.LocateKeyRange` | `region_cache.go:1266-1304` | `src/pd/client.rs` `PdClient::regions_for_range`, `locate_regions_in_range_batch` | L2 | Lazy 128-region batched streaming with `DEFAULT_REGION_BACKOFF` recovery |

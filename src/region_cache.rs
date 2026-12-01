@@ -3,15 +3,20 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
+use futures::FutureExt;
 use log::debug;
 use log::info;
+use log::warn;
 use rand::Rng;
 use tokio::sync::watch;
 use tokio::sync::Notify;
@@ -35,6 +40,8 @@ use crate::region::RegionId;
 use crate::region::RegionVerId;
 use crate::region::RegionWithLeader;
 use crate::region::StoreId;
+use crate::store::liveness::LivenessChecker;
+use crate::store::Liveness;
 use crate::Key;
 use crate::Result;
 
@@ -45,7 +52,7 @@ const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
 // go: client-go locate.defaultRegionsPerBatch L1
 pub(crate) const DEFAULT_REGIONS_PER_BATCH: i32 = 128;
 const MAX_RANGES_PER_BATCH: usize = 16 * DEFAULT_REGIONS_PER_BATCH as usize;
-const MAX_SCAN_GAP_RETRIES: usize = 3;
+const NEED_EXPIRE_AFTER_TTL: u32 = 1 << 0;
 
 /// Options controlling batch region loading (`BatchLoadRegionsWithKeyRanges` / `batchScanRegions`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,14 +77,19 @@ pub(crate) const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum cached regions checked per background GC tick (`client-go`
 /// `cleanRegionNumPerRound = 50`, `internal/locate/region_cache.go:2802`).
 pub(crate) const DEFAULT_GC_REGION_NUM_PER_ROUND: usize = 50;
+/// Default background store metadata refresh interval (`client-go` `refreshStoreListInterval = 10s`,
+/// `internal/locate/region_cache.go:2803`).
+// go: client-go locate.refreshStoreListInterval L1
+pub(crate) const DEFAULT_STORE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Configuration for [`RegionCache`] idle TTL, jitter, and background eviction.
+/// Configuration for [`RegionCache`] idle TTL, jitter, background eviction, and store refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RegionCacheConfig {
     pub(crate) ttl: Duration,
     pub(crate) jitter: Duration,
     pub(crate) gc_interval: Duration,
     pub(crate) gc_limit: usize,
+    pub(crate) store_refresh_interval: Duration,
 }
 
 impl Default for RegionCacheConfig {
@@ -87,6 +99,7 @@ impl Default for RegionCacheConfig {
             jitter: DEFAULT_REGION_CACHE_JITTER,
             gc_interval: DEFAULT_GC_INTERVAL,
             gc_limit: DEFAULT_GC_REGION_NUM_PER_ROUND,
+            store_refresh_interval: DEFAULT_STORE_REFRESH_INTERVAL,
         }
     }
 }
@@ -149,17 +162,80 @@ fn select_initial_leader_peer(
     peers.iter().find(is_electable).cloned()
 }
 
+#[derive(Default)]
+struct StoreTrack {
+    epoch: AtomicU32,
+    tombstone: AtomicBool,
+}
+
+impl StoreTrack {
+    fn set_tombstone(&self) -> bool {
+        let was_tombstone = self.tombstone.swap(true, Ordering::AcqRel);
+        if !was_tombstone {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        !was_tombstone
+    }
+
+    fn clear_tombstone_and_bump(&self, bump_epoch: bool) -> bool {
+        let was_tombstone = self.tombstone.swap(false, Ordering::AcqRel);
+        if bump_epoch || was_tombstone {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+type StoreTracksMap = Mutex<HashMap<StoreId, Arc<StoreTrack>>>;
+
+fn get_or_insert_store_track(store_tracks: &StoreTracksMap, store_id: StoreId) -> Arc<StoreTrack> {
+    let mut guard = store_tracks.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(store_id).or_default().clone()
+}
+
 struct CachedRegion {
     region: RegionWithLeader,
     /// Monotonic expiry timestamp in milliseconds relative to `RegionCacheCore::start`.
     ttl_ms: AtomicI64,
+    /// Synchronization flags matching `client-go` `Region.syncFlags` (`needExpireAfterTTL`).
+    sync_flags: AtomicU32,
+    /// Snapshots of `(store_id, track, store_epoch)` captured when inserted into cache.
+    store_tracks: Vec<(StoreId, Arc<StoreTrack>, u32)>,
 }
 
 impl CachedRegion {
-    fn new(region: RegionWithLeader, ttl_ms: i64) -> Self {
+    fn new(region: RegionWithLeader, ttl_ms: i64, store_tracks_map: &StoreTracksMap) -> Self {
+        let mut store_ids = Vec::with_capacity(region.region.peers.len() + 1);
+        for peer in &region.region.peers {
+            if peer.store_id != 0 && !store_ids.contains(&peer.store_id) {
+                store_ids.push(peer.store_id);
+            }
+        }
+        if let Some(leader) = &region.leader {
+            if leader.store_id != 0 && !store_ids.contains(&leader.store_id) {
+                store_ids.push(leader.store_id);
+            }
+        }
+        let store_tracks = if store_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut guard = store_tracks_map.lock().unwrap_or_else(|e| e.into_inner());
+            store_ids
+                .into_iter()
+                .map(|store_id| {
+                    let track = guard.entry(store_id).or_default().clone();
+                    let epoch = track.epoch.load(Ordering::Acquire);
+                    (store_id, track, epoch)
+                })
+                .collect()
+        };
         Self {
             region,
             ttl_ms: AtomicI64::new(ttl_ms),
+            sync_flags: AtomicU32::new(0),
+            store_tracks,
         }
     }
 
@@ -170,6 +246,34 @@ impl CachedRegion {
 
     fn refresh_ttl(&self, new_ttl_ms: i64) {
         self.ttl_ms.store(new_ttl_ms, Ordering::Release);
+    }
+
+    // go: client-go locate.Region.checkSyncFlags L1
+    fn need_expire_after_ttl(&self) -> bool {
+        (self.sync_flags.load(Ordering::Acquire) & NEED_EXPIRE_AFTER_TTL) != 0
+    }
+
+    // go: client-go locate.Region.setSyncFlags L1
+    fn set_need_expire_after_ttl(&self) {
+        if !self.need_expire_after_ttl() {
+            self.sync_flags
+                .fetch_or(NEED_EXPIRE_AFTER_TTL, Ordering::AcqRel);
+        }
+    }
+
+    fn references_any_store(&self, store_ids: &HashSet<StoreId>) -> bool {
+        self.store_tracks
+            .iter()
+            .any(|(store_id, _, _)| store_ids.contains(store_id))
+    }
+
+    fn track_store(&mut self, store_id: StoreId, store_tracks_map: &StoreTracksMap) {
+        if store_id == 0 || self.store_tracks.iter().any(|(id, _, _)| *id == store_id) {
+            return;
+        }
+        let track = get_or_insert_store_track(store_tracks_map, store_id);
+        let epoch = track.epoch.load(Ordering::Acquire);
+        self.store_tracks.push((store_id, track, epoch));
     }
 }
 
@@ -235,14 +339,16 @@ impl RegionCacheMap {
     // go: client-go locate.regionIndexMu.insertRegionToCache L2
     fn insert_region(
         &mut self,
-        region: RegionWithLeader,
+        mut region: RegionWithLeader,
         preserve_existing_leader: bool,
         ttl_ms: i64,
+        store_tracks: &StoreTracksMap,
     ) {
         if region.region.region_epoch.is_none() {
             return;
         }
         let new_ver = region.ver_id();
+        let mut preserved_leader: Option<metapb::Peer> = None;
         if let Some(old_ver) = self.id_to_ver_id.get(&region.id()) {
             if old_ver.ver > new_ver.ver || old_ver.conf_ver > new_ver.conf_ver {
                 debug!(
@@ -256,11 +362,19 @@ impl RegionCacheMap {
             if old_ver == &new_ver && (preserve_existing_leader || region.leader.is_none()) {
                 if let Some(existing) = self.ver_id_to_region.get(old_ver) {
                     if existing.region.leader.is_some() {
-                        existing.refresh_ttl(ttl_ms);
-                        return;
+                        if !existing.need_expire_after_ttl() {
+                            existing.refresh_ttl(ttl_ms);
+                            return;
+                        }
+                        if region.leader.is_none() {
+                            preserved_leader = existing.region.leader.clone();
+                        }
                     }
                 }
             }
+        }
+        if region.leader.is_none() {
+            region.leader = preserved_leader;
         }
 
         let end_key = region.end_key();
@@ -317,25 +431,91 @@ impl RegionCacheMap {
             .insert(region.start_key(), new_ver.clone());
         self.id_to_ver_id.insert(region.id(), new_ver.clone());
         self.ver_id_to_region
-            .insert(new_ver, CachedRegion::new(region, ttl_ms));
+            .insert(new_ver, CachedRegion::new(region, ttl_ms, store_tracks));
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GcControl {
+struct BgControl {
     stopped: bool,
     generation: u64,
 }
 
+type StaleAddrInvalidator = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+trait StoreFetcher: Send + Sync {
+    fn fetch_all_stores(&self) -> BoxFuture<'static, Option<Result<Vec<Store>>>>;
+    fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Store>>>;
+}
+
+struct WeakStoreFetcher<C>(Weak<C>);
+
+impl<C: RetryClientTrait + 'static> StoreFetcher for WeakStoreFetcher<C> {
+    fn fetch_all_stores(&self) -> BoxFuture<'static, Option<Result<Vec<Store>>>> {
+        let client = self.0.upgrade();
+        async move {
+            let client = client?;
+            Some(client.get_all_stores().await)
+        }
+        .boxed()
+    }
+
+    fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Store>>> {
+        let client = self.0.upgrade();
+        async move {
+            let client = client?;
+            Some(client.get_store(id).await)
+        }
+        .boxed()
+    }
+}
+
+fn store_is_tombstone(store: &Store) -> bool {
+    store.state == metapb::StoreState::Tombstone as i32
+}
+
+// go: client-go locate.isStoreNotFoundError L1
+fn is_store_not_found_error(err: &Error) -> bool {
+    if matches!(
+        err,
+        Error::GrpcAPI(status) if status.code() == tonic::Code::NotFound
+    ) {
+        return true;
+    }
+    let msg = err.to_string();
+    ((msg.contains("invalid store ID") || msg.contains("store ")) && msg.contains("not found"))
+        || msg.contains("not found in response")
+}
+
+fn store_metadata_significantly_changed(prev: &Store, next: &Store) -> bool {
+    prev.address != next.address
+        || prev.state != next.state
+        || prev.node_state != next.node_state
+        || prev.labels != next.labels
+        || prev.peer_address != next.peer_address
+        || prev.status_address != next.status_address
+}
+
+struct StoreApplyOutcome {
+    changed_store_id: Option<StoreId>,
+    stale_addr: Option<String>,
+}
+
 struct RegionCacheCore {
     region_cache: RwLock<RegionCacheMap>,
+    store_cache: RwLock<HashMap<StoreId, Store>>,
+    store_tracks: StoreTracksMap,
+    store_liveness: Mutex<Option<LivenessChecker>>,
+    stale_addr_invalidator: Mutex<Option<StaleAddrInvalidator>>,
+    store_fetcher: Arc<dyn StoreFetcher>,
     start: Instant,
     base_ttl_ms: i64,
     jitter_ttl_ms: i64,
     gc_interval: Duration,
     gc_limit: usize,
-    gc_control_lock: Mutex<()>,
-    gc_control_tx: watch::Sender<GcControl>,
+    store_refresh_interval: Duration,
+    bg_control_lock: Mutex<()>,
+    bg_control_tx: watch::Sender<BgControl>,
 }
 
 impl RegionCacheCore {
@@ -358,7 +538,28 @@ impl RegionCacheCore {
             .saturating_add(jitter)
     }
 
-    // go: client-go locate.Region.checkRegionCacheTTL L2
+    fn should_freeze_entry_ttl(&self, entry: &CachedRegion) -> bool {
+        let liveness = self
+            .store_liveness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (store_id, track, recorded_epoch) in &entry.store_tracks {
+            if track.tombstone.load(Ordering::Acquire)
+                || track.epoch.load(Ordering::Acquire) != *recorded_epoch
+            {
+                return true;
+            }
+            if let Some(ref liveness) = liveness {
+                if liveness.get(*store_id) != Liveness::Reachable {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // go: client-go locate.Region.checkRegionCacheTTL L1
     fn check_entry_ttl(&self, entry: &CachedRegion) -> bool {
         let now_ms = self.now_ms();
         let mut new_ttl: Option<i64> = None;
@@ -367,9 +568,14 @@ impl RegionCacheCore {
             if now_ms > ttl {
                 return false;
             }
-            // Skip CAS write when the remaining TTL still has jitter headroom beyond
-            // `now_ms + base_ttl_ms`, matching client-go `ttl > ts + regionCacheTTLSec`.
-            if ttl > now_ms.saturating_add(self.base_ttl_ms) {
+            // Skip CAS write when `needExpireAfterTTL` is set or the remaining TTL still has
+            // jitter headroom beyond `now_ms + base_ttl_ms`, matching client-go
+            // `r.checkSyncFlags(needExpireAfterTTL) || ttl > ts + regionCacheTTLSec`.
+            if entry.need_expire_after_ttl() || ttl > now_ms.saturating_add(self.base_ttl_ms) {
+                return true;
+            }
+            if self.should_freeze_entry_ttl(entry) {
+                entry.set_need_expire_after_ttl();
                 return true;
             }
             let next = *new_ttl.get_or_insert_with(|| self.next_ttl_ms(now_ms));
@@ -401,6 +607,9 @@ impl RegionCacheCore {
                 if let Some(entry) = guard.ver_id_to_region.get(ver_id) {
                     if entry.is_ttl_expired(now_ms) {
                         expired.push(ver_id.clone());
+                    } else if !entry.need_expire_after_ttl() && self.should_freeze_entry_ttl(entry)
+                    {
+                        entry.set_need_expire_after_ttl();
                     }
                 }
             }
@@ -428,11 +637,309 @@ impl RegionCacheCore {
         }
         evicted
     }
+
+    fn apply_store_entry_locked(
+        &self,
+        cache: &mut HashMap<StoreId, Store>,
+        incoming: Store,
+        cache_new_tombstone: bool,
+    ) -> StoreApplyOutcome {
+        let store_id = incoming.id;
+        if store_id == 0 {
+            return StoreApplyOutcome {
+                changed_store_id: None,
+                stale_addr: None,
+            };
+        }
+        if store_is_tombstone(&incoming) {
+            if let Some(prev) = cache.get(&store_id) {
+                let was_tombstone = store_is_tombstone(prev);
+                let old_addr = (!prev.address.is_empty()).then(|| prev.address.clone());
+                if !was_tombstone {
+                    info!(
+                        store = store_id,
+                        addr = prev.address.as_str();
+                        "store transitioned to tombstone; updating store cache and bumping store epoch"
+                    );
+                    cache.insert(store_id, incoming);
+                    get_or_insert_store_track(&self.store_tracks, store_id).set_tombstone();
+                    return StoreApplyOutcome {
+                        changed_store_id: Some(store_id),
+                        stale_addr: old_addr,
+                    };
+                }
+                if prev != &incoming {
+                    cache.insert(store_id, incoming);
+                }
+                return StoreApplyOutcome {
+                    changed_store_id: None,
+                    stale_addr: None,
+                };
+            }
+
+            let tracked = self
+                .store_tracks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&store_id)
+                .cloned();
+            if let Some(track) = tracked {
+                if track.set_tombstone() {
+                    let stale_addr =
+                        (!incoming.address.is_empty()).then(|| incoming.address.clone());
+                    info!(
+                        store = store_id,
+                        addr = incoming.address.as_str();
+                        "tracked store transitioned to tombstone; bumping store epoch"
+                    );
+                    cache.insert(store_id, incoming);
+                    return StoreApplyOutcome {
+                        changed_store_id: Some(store_id),
+                        stale_addr,
+                    };
+                }
+                if cache_new_tombstone {
+                    cache.insert(store_id, incoming);
+                }
+                return StoreApplyOutcome {
+                    changed_store_id: None,
+                    stale_addr: None,
+                };
+            }
+
+            if cache_new_tombstone {
+                get_or_insert_store_track(&self.store_tracks, store_id).set_tombstone();
+                cache.insert(store_id, incoming);
+            }
+            return StoreApplyOutcome {
+                changed_store_id: None,
+                stale_addr: None,
+            };
+        }
+
+        if incoming.address.is_empty() {
+            if cache.contains_key(&store_id) {
+                warn!(
+                    store = store_id;
+                    "ignoring store metadata update with empty address"
+                );
+            }
+            return StoreApplyOutcome {
+                changed_store_id: None,
+                stale_addr: None,
+            };
+        }
+
+        if let Some(prev) = cache.get(&store_id) {
+            let addr_changed = !prev.address.is_empty() && prev.address != incoming.address;
+            let state_changed = prev.state != incoming.state;
+            let stale_addr = addr_changed.then(|| prev.address.clone());
+            if store_metadata_significantly_changed(prev, &incoming) {
+                info!(
+                    store = store_id,
+                    old_addr = prev.address.as_str(),
+                    new_addr = incoming.address.as_str(),
+                    old_state = prev.state,
+                    new_state = incoming.state;
+                    "store metadata updated in cache"
+                );
+            }
+            if prev != &incoming {
+                cache.insert(store_id, incoming);
+            }
+            let epoch_bumped = if addr_changed || state_changed {
+                get_or_insert_store_track(&self.store_tracks, store_id)
+                    .clear_tombstone_and_bump(true)
+            } else {
+                let tracked = self
+                    .store_tracks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&store_id)
+                    .cloned();
+                tracked.is_some_and(|t| t.clear_tombstone_and_bump(false))
+            };
+            return StoreApplyOutcome {
+                changed_store_id: epoch_bumped.then_some(store_id),
+                stale_addr,
+            };
+        }
+
+        cache.insert(store_id, incoming);
+        let tracked = self
+            .store_tracks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&store_id)
+            .cloned();
+        let recovered = tracked.is_some_and(|t| t.clear_tombstone_and_bump(false));
+        StoreApplyOutcome {
+            changed_store_id: recovered.then_some(store_id),
+            stale_addr: None,
+        }
+    }
+
+    fn apply_store_and_record(
+        &self,
+        cache: &mut HashMap<StoreId, Store>,
+        store: Store,
+        cache_new_tombstone: bool,
+        changed: &mut HashSet<StoreId>,
+        stale_addrs: &mut Vec<String>,
+    ) {
+        let outcome = self.apply_store_entry_locked(cache, store, cache_new_tombstone);
+        if let Some(store_id) = outcome.changed_store_id {
+            changed.insert(store_id);
+        }
+        if let Some(addr) = outcome.stale_addr {
+            stale_addrs.push(addr);
+        }
+    }
+
+    async fn apply_store_updates(&self, stores: Vec<Store>, cache_new_tombstone: bool) {
+        if stores.is_empty() {
+            return;
+        }
+        let (changed, stale_addrs) = {
+            let mut cache = self.store_cache.write().await;
+            let mut changed = HashSet::new();
+            let mut stale_addrs = Vec::new();
+            for store in stores {
+                self.apply_store_and_record(
+                    &mut cache,
+                    store,
+                    cache_new_tombstone,
+                    &mut changed,
+                    &mut stale_addrs,
+                );
+            }
+            (changed, stale_addrs)
+        };
+        if !changed.is_empty() {
+            self.mark_regions_expire_after_ttl(&changed).await;
+        }
+        self.notify_stale_addresses(stale_addrs).await;
+    }
+
+    async fn mark_regions_expire_after_ttl(&self, changed_stores: &HashSet<StoreId>) {
+        let guard = self.region_cache.read().await;
+        for entry in guard.ver_id_to_region.values() {
+            if !entry.need_expire_after_ttl() && entry.references_any_store(changed_stores) {
+                entry.set_need_expire_after_ttl();
+            }
+        }
+    }
+
+    async fn notify_stale_addresses(&self, stale_addrs: Vec<String>) {
+        if stale_addrs.is_empty() {
+            return;
+        }
+        let invalidator = self
+            .stale_addr_invalidator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(invalidator) = invalidator {
+            invalidator(stale_addrs).await;
+        }
+    }
+
+    // go: client-go locate.storeCacheUpdater.tick L2
+    // go: client-go locate.RegionCache.checkAndResolve L2
+    async fn store_refresh_round(&self) {
+        let pd_stores = match self.store_fetcher.fetch_all_stores().await {
+            Some(Ok(stores)) => stores,
+            Some(Err(err)) => {
+                warn!(error:% = err; "refresh store cache from PD failed");
+                return;
+            }
+            None => return,
+        };
+
+        let seen_ids: HashSet<StoreId> = pd_stores
+            .iter()
+            .map(|s| s.id)
+            .filter(|&id| id != 0)
+            .collect();
+        let (mut all_changed, mut all_stale_addrs, missing_ids) = {
+            let mut cache = self.store_cache.write().await;
+            let mut changed = HashSet::new();
+            let mut stale_addrs = Vec::new();
+            for store in pd_stores {
+                self.apply_store_and_record(
+                    &mut cache,
+                    store,
+                    false,
+                    &mut changed,
+                    &mut stale_addrs,
+                );
+            }
+            let missing: Vec<StoreId> = cache
+                .iter()
+                .filter(|(id, store)| !store_is_tombstone(store) && !seen_ids.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            (changed, stale_addrs, missing)
+        };
+
+        for missing_id in missing_ids {
+            let start = std::time::Instant::now();
+            let Some(store_res) = self.store_fetcher.fetch_store(missing_id).await else {
+                break;
+            };
+            metrics::region_cache(RegionCacheOp::GetStore, store_res.is_ok());
+            if store_res.is_ok() {
+                metrics::load_region(RegionCacheOp::GetStore, start.elapsed());
+            }
+            match store_res {
+                Ok(store) => {
+                    let mut cache = self.store_cache.write().await;
+                    self.apply_store_and_record(
+                        &mut cache,
+                        store,
+                        false,
+                        &mut all_changed,
+                        &mut all_stale_addrs,
+                    );
+                }
+                Err(ref err) if is_store_not_found_error(err) => {
+                    let mut cache = self.store_cache.write().await;
+                    if let Some(prev) = cache.get_mut(&missing_id) {
+                        if !store_is_tombstone(prev) {
+                            if !prev.address.is_empty() {
+                                all_stale_addrs.push(prev.address.clone());
+                            }
+                            prev.state = metapb::StoreState::Tombstone as i32;
+                            get_or_insert_store_track(&self.store_tracks, missing_id)
+                                .set_tombstone();
+                            all_changed.insert(missing_id);
+                            info!(
+                                store = missing_id,
+                                addr = prev.address.as_str();
+                                "store not found in PD during refresh; marked tombstone"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        store = missing_id,
+                        error:% = err;
+                        "confirm missing store metadata from PD failed"
+                    );
+                }
+            }
+        }
+
+        if !all_changed.is_empty() {
+            self.mark_regions_expire_after_ttl(&all_changed).await;
+        }
+        self.notify_stale_addresses(all_stale_addrs).await;
+    }
 }
 
 pub struct RegionCache<Client = RetryClient<Cluster>> {
     core: Arc<RegionCacheCore>,
-    store_cache: RwLock<HashMap<StoreId, Store>>,
     inner_client: Arc<Client>,
 }
 
@@ -443,137 +950,223 @@ impl<Client> Drop for RegionCache<Client> {
     }
 }
 
-impl<Client> RegionCache<Client> {
-    pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
+impl<C: RetryClientTrait + 'static> RegionCache<C> {
+    pub fn new(inner_client: Arc<C>) -> RegionCache<C> {
         Self::with_config(inner_client, RegionCacheConfig::default())
     }
 
     // go: client-go locate.NewRegionCache L2
-    pub(crate) fn with_config(
-        inner_client: Arc<Client>,
-        config: RegionCacheConfig,
-    ) -> RegionCache<Client> {
+    pub(crate) fn with_config(inner_client: Arc<C>, config: RegionCacheConfig) -> RegionCache<C> {
         let base_ttl_ms = i64::try_from(config.ttl.as_millis()).unwrap_or(i64::MAX);
         let jitter_ttl_ms = i64::try_from(config.jitter.as_millis()).unwrap_or(i64::MAX);
-        let (gc_control_tx, _) = watch::channel(GcControl {
+        let (bg_control_tx, _) = watch::channel(BgControl {
             stopped: false,
             generation: 0,
         });
+        let store_fetcher: Arc<dyn StoreFetcher> =
+            Arc::new(WeakStoreFetcher(Arc::downgrade(&inner_client)));
         let cache = RegionCache {
             core: Arc::new(RegionCacheCore {
                 region_cache: RwLock::new(RegionCacheMap::new()),
+                store_cache: RwLock::new(HashMap::new()),
+                store_tracks: Mutex::new(HashMap::new()),
+                store_liveness: Mutex::new(None),
+                stale_addr_invalidator: Mutex::new(None),
+                store_fetcher,
                 start: Instant::now(),
                 base_ttl_ms,
                 jitter_ttl_ms,
                 gc_interval: config.gc_interval,
                 gc_limit: config.gc_limit,
-                gc_control_lock: Mutex::new(()),
-                gc_control_tx,
+                store_refresh_interval: config.store_refresh_interval,
+                bg_control_lock: Mutex::new(()),
+                bg_control_tx,
             }),
-            store_cache: RwLock::new(HashMap::new()),
             inner_client,
         };
-        cache.start_gc_if_in_runtime();
+        cache.start_background_if_in_runtime();
         cache
     }
+}
 
-    /// Stop the background expired-region GC loop promptly.
+impl<Client> RegionCache<Client> {
+    /// Wire a read-only [`StoreLiveness`](crate::store::StoreLiveness) handle so
+    /// [`RegionCacheCore::check_entry_ttl`] and [`RegionCacheCore::gc_round`] mark cached regions
+    /// referencing unreachable stores with `needExpireAfterTTL`.
+    pub(crate) fn set_store_liveness(&self, liveness: LivenessChecker) {
+        *self
+            .core
+            .store_liveness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(liveness);
+    }
+
+    /// Register a callback invoked with superseded or tombstoned store addresses so callers (such
+    /// as `PdRpcClient`) can drop stale KV connection entries cleanly.
+    pub(crate) fn set_stale_addr_invalidator(&self, invalidator: StaleAddrInvalidator) {
+        *self
+            .core
+            .stale_addr_invalidator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(invalidator);
+    }
+
+    /// Stop background expired-region GC and store refresh loops promptly.
     // go: client-go locate.RegionCache.Close L2
     pub(crate) fn shutdown(&self) {
         let _guard = self
             .core
-            .gc_control_lock
+            .bg_control_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut ctrl = *self.core.gc_control_tx.borrow();
+        let mut ctrl = *self.core.bg_control_tx.borrow();
         if ctrl.stopped {
             return;
         }
         ctrl.stopped = true;
         ctrl.generation = ctrl.generation.wrapping_add(1);
-        self.core.gc_control_tx.send_replace(ctrl);
+        self.core.bg_control_tx.send_replace(ctrl);
     }
 
-    fn start_gc_if_in_runtime(&self) {
+    fn start_background_if_in_runtime(&self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.spawn_gc_on_handle(&handle);
+            self.spawn_background_on_handle(&handle);
         }
     }
 
-    /// Start (or restart) the background expired-region GC loop on `handle`.
+    /// Start (or restart) background expired-region GC and store refresh loops on `handle`.
     pub(crate) fn set_runtime(&self, handle: tokio::runtime::Handle) {
-        self.spawn_gc_on_handle(&handle);
+        self.spawn_background_on_handle(&handle);
     }
 
-    fn spawn_gc_on_handle(&self, handle: &tokio::runtime::Handle) {
-        if self.core.gc_interval.is_zero() || self.core.gc_limit == 0 {
+    fn spawn_background_on_handle(&self, handle: &tokio::runtime::Handle) {
+        let gc_enabled = !self.core.gc_interval.is_zero() && self.core.gc_limit > 0;
+        let store_refresh_enabled = !self.core.store_refresh_interval.is_zero();
+        if !gc_enabled && !store_refresh_enabled {
             return;
         }
         let _guard = self
             .core
-            .gc_control_lock
+            .bg_control_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut ctrl = *self.core.gc_control_tx.borrow();
+        let mut ctrl = *self.core.bg_control_tx.borrow();
         if ctrl.stopped {
             return;
         }
         ctrl.generation = ctrl.generation.wrapping_add(1);
         let generation = ctrl.generation;
-        self.core.gc_control_tx.send_replace(ctrl);
+        self.core.bg_control_tx.send_replace(ctrl);
 
-        let weak = Arc::downgrade(&self.core);
-        let control_rx = self.core.gc_control_tx.subscribe();
-        let interval = self.core.gc_interval;
-        let limit = self.core.gc_limit;
-        handle.spawn(run_gc_loop(weak, control_rx, generation, interval, limit));
+        if gc_enabled {
+            let weak = Arc::downgrade(&self.core);
+            let control_rx = self.core.bg_control_tx.subscribe();
+            let interval = self.core.gc_interval;
+            let limit = self.core.gc_limit;
+            handle.spawn(run_gc_loop(weak, control_rx, generation, interval, limit));
+        }
+        if store_refresh_enabled {
+            let weak = Arc::downgrade(&self.core);
+            let control_rx = self.core.bg_control_tx.subscribe();
+            let interval = self.core.store_refresh_interval;
+            handle.spawn(run_store_refresh_loop(
+                weak, control_rx, generation, interval,
+            ));
+        }
     }
 
     #[cfg(test)]
     async fn run_gc_round_for_test(&self, cursor: &mut Key, limit: usize) -> usize {
         self.core.gc_round(cursor, limit).await
     }
+
+    #[cfg(test)]
+    fn store_epoch_for_test(&self, store_id: StoreId) -> u32 {
+        self.core
+            .store_tracks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&store_id)
+            .map_or(0, |t| t.epoch.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    async fn region_need_expire_after_ttl_for_test(&self, ver_id: &RegionVerId) -> Option<bool> {
+        self.core
+            .region_cache
+            .read()
+            .await
+            .ver_id_to_region
+            .get(ver_id)
+            .map(|entry| entry.need_expire_after_ttl())
+    }
+}
+
+async fn wait_next_bg_tick(
+    control_rx: &mut watch::Receiver<BgControl>,
+    generation: u64,
+    interval: Duration,
+) -> bool {
+    {
+        let ctrl = *control_rx.borrow_and_update();
+        if ctrl.stopped || ctrl.generation != generation {
+            return false;
+        }
+    }
+    tokio::select! {
+        biased;
+        changed = control_rx.changed() => {
+            if changed.is_err() {
+                return false;
+            }
+            let ctrl = *control_rx.borrow_and_update();
+            !ctrl.stopped && ctrl.generation == generation
+        }
+        _ = tokio::time::sleep(interval) => {
+            let ctrl = *control_rx.borrow();
+            !ctrl.stopped && ctrl.generation == generation
+        }
+    }
 }
 
 // go: client-go locate.RegionCache.gcRoundFunc L2
 async fn run_gc_loop(
     weak: Weak<RegionCacheCore>,
-    mut control_rx: watch::Receiver<GcControl>,
+    mut control_rx: watch::Receiver<BgControl>,
     generation: u64,
     interval: Duration,
     limit: usize,
 ) {
     let mut cursor = Key::EMPTY;
-    loop {
-        {
-            let ctrl = *control_rx.borrow_and_update();
-            if ctrl.stopped || ctrl.generation != generation {
-                return;
-            }
-        }
+    while wait_next_bg_tick(&mut control_rx, generation, interval).await {
+        let Some(core) = weak.upgrade() else {
+            return;
+        };
+        core.gc_round(&mut cursor, limit).await;
+    }
+}
+
+// go: client-go locate.storeCacheUpdater.tick L2
+async fn run_store_refresh_loop(
+    weak: Weak<RegionCacheCore>,
+    mut control_rx: watch::Receiver<BgControl>,
+    generation: u64,
+    interval: Duration,
+) {
+    while wait_next_bg_tick(&mut control_rx, generation, interval).await {
+        let Some(core) = weak.upgrade() else {
+            return;
+        };
         tokio::select! {
             biased;
-            changed = control_rx.changed() => {
-                if changed.is_err() {
-                    return;
-                }
+            _ = control_rx.changed() => {
                 let ctrl = *control_rx.borrow_and_update();
                 if ctrl.stopped || ctrl.generation != generation {
                     return;
                 }
             }
-            _ = tokio::time::sleep(interval) => {}
+            () = core.store_refresh_round() => {}
         }
-        {
-            let ctrl = *control_rx.borrow();
-            if ctrl.stopped || ctrl.generation != generation {
-                return;
-            }
-        }
-        let Some(core) = weak.upgrade() else {
-            return;
-        };
-        core.gc_round(&mut cursor, limit).await;
     }
 }
 
@@ -696,7 +1289,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     pub async fn get_store_by_id(&self, id: StoreId) -> Result<Store> {
-        let store = self.store_cache.read().await.get(&id).cloned();
+        let store = self.core.store_cache.read().await.get(&id).cloned();
         match store {
             Some(store) => Ok(store),
             None => self.read_through_store_by_id(id).await,
@@ -706,6 +1299,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// Return cached labels for `id`, loading store metadata from PD on cache miss.
     pub async fn get_store_labels(&self, id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
         if let Some(labels) = self
+            .core
             .store_cache
             .read()
             .await
@@ -846,7 +1440,9 @@ impl<C: RetryClientTrait> RegionCache<C> {
             self.inner_client.clone().get_store(id),
         )
         .await?;
-        self.store_cache.write().await.insert(id, store.clone());
+        self.core
+            .apply_store_updates(vec![store.clone()], true)
+            .await;
         Ok(store)
     }
 
@@ -854,7 +1450,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     pub async fn add_region(&self, region: RegionWithLeader) {
         let ttl_ms = self.core.next_ttl_ms(self.core.now_ms());
         let mut cache = self.core.region_cache.write().await;
-        cache.insert_region(region, false, ttl_ms);
+        cache.insert_region(region, false, ttl_ms, &self.core.store_tracks);
     }
 
     // go: client-go locate.RegionCache.UpdateLeader L2
@@ -866,7 +1462,9 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let mut cache = self.core.region_cache.write().await;
         let region_entry = cache.ver_id_to_region.get_mut(&ver_id);
         if let Some(entry) = region_entry {
+            let store_id = leader.store_id;
             entry.region.leader = Some(leader);
+            entry.track_store(store_id, &self.core.store_tracks);
             debug!(region:? = ver_id; "updated cached region leader");
         }
 
@@ -941,13 +1539,13 @@ impl<C: RetryClientTrait> RegionCache<C> {
         cache.invalidate_region(&ver_id);
         for region in new_regions {
             let ttl_ms = self.core.next_ttl_ms(now_ms);
-            cache.insert_region(region, true, ttl_ms);
+            cache.insert_region(region, true, ttl_ms, &self.core.store_tracks);
         }
         EpochNotMatchOutcome::Updated
     }
 
     pub async fn invalidate_store_cache(&self, store_id: StoreId) -> Option<Store> {
-        let mut cache = self.store_cache.write().await;
+        let mut cache = self.core.store_cache.write().await;
         let removed = cache.remove(&store_id);
         if removed.is_some() {
             debug!(store_id = store_id; "invalidated store cache entry");
@@ -956,21 +1554,14 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     pub async fn read_through_all_stores(&self) -> Result<Vec<Store>> {
-        let stores = self
-            .inner_client
-            .clone()
-            .get_all_stores()
-            .await?
+        let all_stores = self.inner_client.clone().get_all_stores().await?;
+        self.core
+            .apply_store_updates(all_stores.clone(), false)
+            .await;
+        Ok(all_stores
             .into_iter()
             .filter(is_valid_tikv_store)
-            .collect::<Vec<_>>();
-        for store in &stores {
-            self.store_cache
-                .write()
-                .await
-                .insert(store.id, store.clone());
-        }
-        Ok(stores)
+            .collect::<Vec<_>>())
     }
 
     // go: client-go locate.RegionCache.tryFindRegionByKey L2
@@ -1043,7 +1634,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.scanRegions L2
     pub(crate) async fn scan_regions(
         &self,
-        bo: Option<&mut Backoff>,
+        mut bo: Option<&mut Backoff>,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: i32,
@@ -1056,52 +1647,30 @@ impl<C: RetryClientTrait> RegionCache<C> {
             start_key: start_key.clone(),
             end_key: end_key.clone(),
         }];
-        let mut bo = bo;
-        let mut gap_retries = 0usize;
         loop {
-            let regions = timed_load(
+            let rpc_res = timed_load(
                 RegionCacheOp::ScanRegions,
                 self.inner_client
                     .clone()
                     .scan_regions(start_key.clone(), end_key.clone(), limit),
             )
-            .await?;
+            .await;
+            let regions = match rpc_res {
+                Ok(regions) => regions,
+                Err(err) if is_unimplemented_error(&err) => return Err(err),
+                Err(err) => {
+                    backoff_pd_rpc(&mut bo, err).await?;
+                    continue;
+                }
+            };
 
-            if regions.is_empty() {
-                return Err(internal_err!(
-                    "PD returned no region from ScanRegions, limit: {}",
-                    limit
-                ));
-            }
-            validate_monotonic_region_bounds(&regions)?;
-            let gap_or_uncovered = regions_have_gap_in_ranges(&expected_range, &regions, limit);
-            if gap_or_uncovered {
-                let err = internal_err!("PD returned regions with gaps, limit: {}", limit);
-                if gap_retries < MAX_SCAN_GAP_RETRIES {
-                    if let Some(backoff) = bo.as_deref_mut() {
-                        gap_retries += 1;
-                        backoff.backoff(BackoffType::RegionMiss, err).await?;
-                        continue;
-                    }
+            match validate_scan_batch("ScanRegions", &expected_range, regions, limit, need_leader)?
+            {
+                ScanValidation::Ok(valid_regions) => return Ok(valid_regions),
+                ScanValidation::Retry(err) => {
+                    backoff_pd_rpc(&mut bo, err).await?;
                 }
-                return Err(err);
             }
-            let valid_regions = handle_region_infos(regions, need_leader);
-            if valid_regions.is_empty() {
-                let err = internal_err!(
-                    "all returned regions from ScanRegions have no leaders, limit: {}",
-                    limit
-                );
-                if gap_retries < MAX_SCAN_GAP_RETRIES {
-                    if let Some(backoff) = bo.as_deref_mut() {
-                        gap_retries += 1;
-                        backoff.backoff(BackoffType::RegionMiss, err).await?;
-                        continue;
-                    }
-                }
-                return Err(err);
-            }
-            return Ok(valid_regions);
         }
     }
 
@@ -1110,7 +1679,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.batchScanRegions L2
     pub(crate) async fn batch_scan_regions(
         &self,
-        bo: Option<&mut Backoff>,
+        mut bo: Option<&mut Backoff>,
         key_ranges: Vec<pdpb::KeyRange>,
         limit: i32,
         opts: BatchLoadOptions,
@@ -1118,8 +1687,6 @@ impl<C: RetryClientTrait> RegionCache<C> {
         if limit == 0 || key_ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let mut bo = bo;
-        let mut gap_retries = 0usize;
         loop {
             let start = std::time::Instant::now();
             let rpc_res = self
@@ -1145,50 +1712,23 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 }
                 Err(err) => {
                     metrics::region_cache(RegionCacheOp::BatchScanRegions, false);
-                    return Err(err);
+                    backoff_pd_rpc(&mut bo, err).await?;
+                    continue;
                 }
             };
 
-            if regions.is_empty() {
-                return Err(internal_err!(
-                    "PD returned no region from BatchScanRegions, range_num: {}, limit: {}",
-                    key_ranges.len(),
-                    limit
-                ));
-            }
-            validate_monotonic_region_bounds(&regions)?;
-            let gap_or_uncovered = regions_have_gap_in_ranges(&key_ranges, &regions, limit);
-            if gap_or_uncovered {
-                let err = internal_err!(
-                    "PD returned regions with gaps, range_num: {}, limit: {}",
-                    key_ranges.len(),
-                    limit
-                );
-                if gap_retries < MAX_SCAN_GAP_RETRIES {
-                    if let Some(backoff) = bo.as_deref_mut() {
-                        gap_retries += 1;
-                        backoff.backoff(BackoffType::RegionMiss, err).await?;
-                        continue;
-                    }
+            match validate_scan_batch(
+                "BatchScanRegions",
+                &key_ranges,
+                regions,
+                limit,
+                opts.need_leader,
+            )? {
+                ScanValidation::Ok(valid_regions) => return Ok(valid_regions),
+                ScanValidation::Retry(err) => {
+                    backoff_pd_rpc(&mut bo, err).await?;
                 }
-                return Err(err);
             }
-            let valid_regions = handle_region_infos(regions, opts.need_leader);
-            if valid_regions.is_empty() {
-                let err = internal_err!(
-                    "all returned regions from BatchScanRegions have no leaders, limit: {}",
-                    limit
-                );
-                if gap_retries < MAX_SCAN_GAP_RETRIES {
-                    if let Some(backoff) = bo.as_deref_mut() {
-                        gap_retries += 1;
-                        backoff.backoff(BackoffType::RegionMiss, err).await?;
-                        continue;
-                    }
-                }
-                return Err(err);
-            }
-            return Ok(valid_regions);
         }
     }
 
@@ -1200,7 +1740,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         mut limit: i32,
         opts: BatchLoadOptions,
     ) -> Result<Vec<RegionWithLeader>> {
-        debug!(
+        warn!(
             range_num = key_ranges.len(),
             limit = limit;
             "batch scan regions fallback to scan regions"
@@ -1348,6 +1888,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.LocateKeyRange L2
     pub(crate) async fn locate_key_range_batch(
         &self,
+        bo: Option<&mut Backoff>,
         start_key: &[u8],
         end_key: &[u8],
         limit: i32,
@@ -1374,7 +1915,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
         let batch = self
             .batch_load_regions_with_key_ranges(
-                None,
+                bo,
                 vec![pdpb::KeyRange {
                     start_key: start_key.to_vec(),
                     end_key: end_key.to_vec(),
@@ -1540,8 +2081,55 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let mut cache = self.core.region_cache.write().await;
         for region in regions {
             let ttl_ms = self.core.next_ttl_ms(now_ms);
-            cache.insert_region(region.clone(), false, ttl_ms);
+            cache.insert_region(region.clone(), false, ttl_ms, &self.core.store_tracks);
         }
+    }
+}
+
+enum ScanValidation {
+    Ok(Vec<RegionWithLeader>),
+    Retry(Error),
+}
+
+fn validate_scan_batch(
+    op_name: &str,
+    expected_ranges: &[pdpb::KeyRange],
+    regions: Vec<RegionWithLeader>,
+    limit: i32,
+    need_leader: bool,
+) -> Result<ScanValidation> {
+    if regions.is_empty() {
+        return Ok(ScanValidation::Retry(internal_err!(
+            "PD returned no region from {}, range_num: {}, limit: {}",
+            op_name,
+            expected_ranges.len(),
+            limit
+        )));
+    }
+    validate_monotonic_region_bounds(&regions)?;
+    if regions_have_gap_in_ranges(expected_ranges, &regions, limit) {
+        return Ok(ScanValidation::Retry(internal_err!(
+            "PD returned regions with gaps from {}, range_num: {}, limit: {}",
+            op_name,
+            expected_ranges.len(),
+            limit
+        )));
+    }
+    let valid_regions = handle_region_infos(regions, need_leader);
+    if valid_regions.is_empty() {
+        return Ok(ScanValidation::Retry(internal_err!(
+            "all returned regions from {} have no leaders, limit: {}",
+            op_name,
+            limit
+        )));
+    }
+    Ok(ScanValidation::Ok(valid_regions))
+}
+
+async fn backoff_pd_rpc(bo: &mut Option<&mut Backoff>, err: Error) -> Result<()> {
+    match bo.as_deref_mut() {
+        Some(backoff) => backoff.backoff(BackoffType::PdRpc, err).await,
+        None => Err(err),
     }
 }
 
@@ -1768,7 +2356,7 @@ const ENGINE_LABEL_TIFLASH: &str = "tiflash";
 const ENGINE_LABEL_TIFLASH_COMPUTE: &str = "tiflash_compute";
 
 fn is_valid_tikv_store(store: &metapb::Store) -> bool {
-    if metapb::StoreState::try_from(store.state).unwrap() == metapb::StoreState::Tombstone {
+    if store_is_tombstone(store) {
         return false;
     }
     let is_tiflash = store.labels.iter().any(|label| {
@@ -1799,9 +2387,9 @@ mod test {
     use super::RegionCache;
     use super::DEFAULT_REGIONS_PER_BATCH;
     use super::MAX_RANGES_PER_BATCH;
-    use super::MAX_SCAN_GAP_RETRIES;
     use crate::backoff::Backoff;
     use crate::common::Error;
+    use crate::metrics::BackoffType;
     use crate::pd::RetryClientTrait;
     use crate::proto::keyspacepb;
     use crate::proto::metapb::RegionEpoch;
@@ -1811,6 +2399,8 @@ mod test {
     use crate::region::RegionWithLeader;
     use crate::region::StoreId;
     use crate::region_cache::is_valid_tikv_store;
+    use crate::store::Liveness;
+    use crate::store::StoreLiveness;
     use crate::Key;
     use crate::Result;
 
@@ -1822,6 +2412,8 @@ mod test {
             + Send
             + Sync,
     >;
+    type AllStoresHook = Box<dyn Fn(usize) -> Result<Vec<metapb::Store>> + Send + Sync>;
+    type GetStoreHook = Box<dyn Fn(usize, StoreId) -> Result<metapb::Store> + Send + Sync>;
 
     #[derive(Default)]
     struct MockRetryClient {
@@ -1830,6 +2422,7 @@ mod test {
         pub get_region_count: AtomicU64,
         pub get_prev_region_count: AtomicU64,
         pub get_store_count: AtomicU64,
+        pub get_all_stores_count: AtomicU64,
         pub scan_regions_count: AtomicU64,
         pub batch_scan_regions_count: AtomicU64,
         pub unimplemented_batch_scan: AtomicBool,
@@ -1838,6 +2431,8 @@ mod test {
         pub last_scan_calls: std::sync::Mutex<Vec<ScanCallRecord>>,
         pub scan_hook: Mutex<Option<ScanHook>>,
         pub batch_scan_hook: Mutex<Option<BatchScanHook>>,
+        pub all_stores_hook: Mutex<Option<AllStoresHook>>,
+        pub get_store_hook: Mutex<Option<GetStoreHook>>,
     }
 
     fn scan_mock_regions_map(
@@ -1991,7 +2586,10 @@ mod test {
             self: Arc<Self>,
             id: crate::region::StoreId,
         ) -> Result<crate::proto::metapb::Store> {
-            self.get_store_count.fetch_add(1, SeqCst);
+            let call_idx = self.get_store_count.fetch_add(1, SeqCst) as usize;
+            if let Some(hook) = self.get_store_hook.lock().await.as_ref() {
+                return hook(call_idx, id);
+            }
             self.stores
                 .lock()
                 .await
@@ -2001,7 +2599,11 @@ mod test {
         }
 
         async fn get_all_stores(self: Arc<Self>) -> Result<Vec<crate::proto::metapb::Store>> {
-            todo!()
+            let call_idx = self.get_all_stores_count.fetch_add(1, SeqCst) as usize;
+            if let Some(hook) = self.all_stores_hook.lock().await.as_ref() {
+                return hook(call_idx);
+            }
+            Ok(self.stores.lock().await.values().cloned().collect())
         }
 
         async fn get_timestamp(self: Arc<Self>) -> Result<crate::proto::pdpb::Timestamp> {
@@ -2960,6 +3562,10 @@ mod test {
         assert_eq!(default_cfg.jitter, std::time::Duration::from_secs(60));
         assert_eq!(default_cfg.gc_interval, std::time::Duration::from_secs(1));
         assert_eq!(default_cfg.gc_limit, 50);
+        assert_eq!(
+            default_cfg.store_refresh_interval,
+            std::time::Duration::from_secs(10)
+        );
 
         // 1. Default config assigns TTL in [600s, 660s) with random jitter spread.
         let retry_client = Arc::new(MockRetryClient::default());
@@ -3012,6 +3618,7 @@ mod test {
                 // Disable background GC in this test so expiry on lookup itself is isolated.
                 gc_interval: std::time::Duration::ZERO,
                 gc_limit: 50,
+                store_refresh_interval: std::time::Duration::ZERO,
             },
         );
 
@@ -3122,6 +3729,7 @@ mod test {
                 jitter: std::time::Duration::ZERO,
                 gc_interval: std::time::Duration::from_secs(1),
                 gc_limit: 50,
+                ..Default::default()
             },
         );
         // Let the background GC loop start and arm its first 1s timer at t = 0.
@@ -3213,6 +3821,7 @@ mod test {
                 // Drive rounds deterministically in this unit test.
                 gc_interval: std::time::Duration::ZERO,
                 gc_limit: 50,
+                store_refresh_interval: std::time::Duration::ZERO,
             },
         );
 
@@ -3278,6 +3887,7 @@ mod test {
             jitter: std::time::Duration::ZERO,
             gc_interval: std::time::Duration::from_millis(20),
             gc_limit: 50,
+            store_refresh_interval: std::time::Duration::from_millis(20),
         };
         let cache = RegionCache::with_config(retry_client, cfg);
         let weak_core = Arc::downgrade(&cache.core);
@@ -3347,6 +3957,7 @@ mod test {
                 jitter: std::time::Duration::ZERO,
                 gc_interval: std::time::Duration::ZERO,
                 gc_limit: 50,
+                store_refresh_interval: std::time::Duration::ZERO,
             },
         );
         // Regions: [0,10), [10,20), ..., [60,70), [70, +inf)
@@ -3765,12 +4376,11 @@ mod test {
             );
         }
 
-        // 2. Uncovered prefix/hole retries with bo (Recovers within MAX_SCAN_GAP_RETRIES=3,
-        // fails after 3 retries).
+        // 2. Uncovered prefix/hole retries with bo driven solely by backoff budget (no 3-retry cap).
         let retry_gap = Arc::new(MockRetryClient::default());
         *retry_gap.batch_scan_hook.lock().await = Some(Box::new(|call_idx, _, _, _, _| {
-            if call_idx < 2 {
-                // Gap: missing [10, 20)
+            if call_idx < 5 {
+                // Gap: missing [10, 20) across 5 attempts (> old MAX_SCAN_GAP_RETRIES=3).
                 Ok(vec![
                     region(1, vec![], vec![10]),
                     region(3, vec![20], vec![30]),
@@ -3784,7 +4394,7 @@ mod test {
             }
         }));
         let cache_gap = RegionCache::new(retry_gap.clone());
-        let mut bo = Backoff::no_jitter_backoff(1, 10, 5);
+        let mut bo = Backoff::no_jitter_backoff(1, 10, 10);
         let recovered = cache_gap
             .batch_locate_key_ranges(
                 Some(&mut bo),
@@ -3797,9 +4407,9 @@ mod test {
             recovered.iter().map(|r| r.id()).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert_eq!(retry_gap.batch_scan_regions_count.load(SeqCst), 3);
+        assert_eq!(retry_gap.batch_scan_regions_count.load(SeqCst), 6);
 
-        // Exhausting MAX_SCAN_GAP_RETRIES fails without infinite loop.
+        // Exhausting bo budget fails cleanly without infinite loop.
         let retry_stuck_gap = Arc::new(MockRetryClient::default());
         *retry_stuck_gap.batch_scan_hook.lock().await = Some(Box::new(|_, _, _, _, _| {
             Ok(vec![
@@ -3817,10 +4427,7 @@ mod test {
             )
             .await
             .is_err());
-        assert_eq!(
-            retry_stuck_gap.batch_scan_regions_count.load(SeqCst),
-            MAX_SCAN_GAP_RETRIES as u64 + 1
-        );
+        assert_eq!(retry_stuck_gap.batch_scan_regions_count.load(SeqCst), 11);
 
         // 3. Leaderless region handling: allowed when `need_leader = false`, filtered / errored when `true`.
         let retry_leaderless = Arc::new(MockRetryClient::default());
@@ -3962,5 +4569,685 @@ mod test {
         check_gap(&["", "b"], &["", "a"], 2, true);
         check_gap(&["a", ""], &["b", ""], 1, true);
         check_gap(&["a", "c"], &["", "a"], 1, true);
+    }
+
+    fn test_store(
+        id: StoreId,
+        address: &str,
+        state: metapb::StoreState,
+        labels: Vec<(&str, &str)>,
+    ) -> metapb::Store {
+        metapb::Store {
+            id,
+            address: address.to_owned(),
+            state: state as i32,
+            labels: labels
+                .into_iter()
+                .map(|(k, v)| metapb::StoreLabel {
+                    key: k.to_owned(),
+                    value: v.to_owned(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_store_refresh_updates_labels_address_state_and_handles_transient_pd_errors(
+    ) -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        retry_client.stores.lock().await.insert(
+            41,
+            test_store(
+                41,
+                "10.0.0.41:20160",
+                metapb::StoreState::Up,
+                vec![("zone", "z1")],
+            ),
+        );
+        retry_client.stores.lock().await.insert(
+            42,
+            test_store(42, "10.0.0.42:20160", metapb::StoreState::Up, vec![]),
+        );
+
+        let stale_addrs_seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let stale_hook = stale_addrs_seen.clone();
+
+        let cache = RegionCache::with_config(
+            retry_client.clone(),
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_secs(600),
+                jitter: std::time::Duration::ZERO,
+                gc_interval: std::time::Duration::ZERO,
+                gc_limit: 50,
+                store_refresh_interval: std::time::Duration::from_secs(10),
+            },
+        );
+        cache.set_stale_addr_invalidator(Arc::new(move |addrs| {
+            stale_hook.lock().unwrap().push(addrs);
+            Box::pin(async {})
+        }));
+        tokio::task::yield_now().await;
+
+        let r1 = region_with_ver(1, vec![], vec![10], 1, Some(41));
+        let r2 = region_with_ver(2, vec![10], vec![20], 1, Some(42));
+        cache.add_region(r1.clone()).await;
+        cache.add_region(r2.clone()).await;
+
+        assert_eq!(cache.get_store_by_id(41).await?.address, "10.0.0.41:20160");
+        assert_eq!(
+            cache.get_store_labels(41).await?,
+            vec![metapb::StoreLabel {
+                key: "zone".to_owned(),
+                value: "z1".to_owned()
+            }]
+        );
+        assert_eq!(cache.get_store_by_id(42).await?.address, "10.0.0.42:20160");
+        assert_eq!(cache.store_epoch_for_test(41), 0);
+        assert_eq!(cache.store_epoch_for_test(42), 0);
+
+        // 1. Label update on PD (zone added/changed) is picked up by the 10s tick without
+        // bumping store epoch or freezing needExpireAfterTTL.
+        retry_client.stores.lock().await.insert(
+            41,
+            test_store(
+                41,
+                "10.0.0.41:20160",
+                metapb::StoreState::Up,
+                vec![("zone", "z2"), ("rack", "r1")],
+            ),
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(retry_client.get_all_stores_count.load(SeqCst), 1);
+        assert_eq!(cache.get_store_labels(41).await?.len(), 2);
+        assert_eq!(cache.get_store_labels(41).await?[0].value, "z2");
+        assert_eq!(cache.store_epoch_for_test(41), 0);
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r1.ver_id())
+                .await,
+            Some(false)
+        );
+
+        // 2. Transient PD errors do not crash the loop; next successful tick recovers and picks
+        // up new store metadata.
+        let fail_ticks = Arc::new(AtomicU64::new(2));
+        let fail_ticks_hook = fail_ticks.clone();
+        *retry_client.all_stores_hook.lock().await = Some(Box::new(move |_| {
+            if fail_ticks_hook.load(SeqCst) > 0 {
+                fail_ticks_hook.fetch_sub(1, SeqCst);
+                Err(Error::GrpcAPI(tonic::Status::unavailable("pd restarting")))
+            } else {
+                Ok(vec![
+                    test_store(
+                        41,
+                        "10.0.0.41:20160",
+                        metapb::StoreState::Up,
+                        vec![("zone", "z3")],
+                    ),
+                    test_store(42, "10.0.0.42:20160", metapb::StoreState::Up, vec![]),
+                ])
+            }
+        }));
+        for _ in 0..2 {
+            tokio::time::advance(std::time::Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(retry_client.get_all_stores_count.load(SeqCst), 3);
+        // Prior cached labels remain intact during transient PD error.
+        assert_eq!(cache.get_store_labels(41).await?[0].value, "z2");
+
+        // 3rd tick recovers cleanly.
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(retry_client.get_all_stores_count.load(SeqCst), 4);
+        assert_eq!(cache.get_store_labels(41).await?[0].value, "z3");
+        *retry_client.all_stores_hook.lock().await = None;
+
+        // 3. Invalid empty address on a non-tombstone update is ignored cleanly.
+        retry_client.stores.lock().await.insert(
+            41,
+            test_store(41, "", metapb::StoreState::Up, vec![("zone", "z-bad")]),
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(cache.get_store_by_id(41).await?.address, "10.0.0.41:20160");
+
+        // 4. Address change (replaced store) updates store_cache, bumps store epoch, notifies stale
+        // addr invalidator with old addr, and sets needExpireAfterTTL on region r1.
+        retry_client.stores.lock().await.insert(
+            41,
+            test_store(
+                41,
+                "10.0.0.141:20160",
+                metapb::StoreState::Up,
+                vec![("zone", "z3")],
+            ),
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(cache.get_store_by_id(41).await?.address, "10.0.0.141:20160");
+        assert_eq!(cache.store_epoch_for_test(41), 1);
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r1.ver_id())
+                .await,
+            Some(true)
+        );
+        assert_eq!(
+            stale_addrs_seen.lock().unwrap().last().cloned(),
+            Some(vec!["10.0.0.41:20160".to_owned()])
+        );
+
+        // 5. Store state transition Up -> Offline updates state, bumps epoch, and sets
+        // needExpireAfterTTL on region r2, then Offline -> Tombstone marks tombstone & drops addr.
+        retry_client.stores.lock().await.insert(
+            42,
+            test_store(42, "10.0.0.42:20160", metapb::StoreState::Offline, vec![]),
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let s42_offline = cache.get_store_by_id(42).await?;
+        assert_eq!(s42_offline.state, metapb::StoreState::Offline as i32);
+        assert_eq!(cache.store_epoch_for_test(42), 1);
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r2.ver_id())
+                .await,
+            Some(true)
+        );
+
+        retry_client.stores.lock().await.insert(
+            42,
+            test_store(42, "10.0.0.42:20160", metapb::StoreState::Tombstone, vec![]),
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let s42_tomb = cache.get_store_by_id(42).await?;
+        assert_eq!(s42_tomb.state, metapb::StoreState::Tombstone as i32);
+        assert_eq!(cache.store_epoch_for_test(42), 2);
+        assert_eq!(
+            stale_addrs_seen.lock().unwrap().last().cloned(),
+            Some(vec!["10.0.0.42:20160".to_owned()])
+        );
+
+        // 6. Store purged completely from get_all_stores & get_store ("not found") is confirmed
+        // via get_store and marked Tombstone with epoch bump & needExpireAfterTTL.
+        retry_client.stores.lock().await.remove(&41);
+        let r1_reloaded = region_with_ver(1, vec![], vec![10], 2, Some(41));
+        cache.add_region(r1_reloaded.clone()).await;
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r1_reloaded.ver_id())
+                .await,
+            Some(false)
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let s41_purged = cache.get_store_by_id(41).await?;
+        assert_eq!(s41_purged.state, metapb::StoreState::Tombstone as i32);
+        assert_eq!(cache.store_epoch_for_test(41), 2);
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r1_reloaded.ver_id())
+                .await,
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_need_expire_after_ttl_freezes_active_ttl_on_liveness_and_store_epoch_until_evicted(
+    ) -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let r1_v1 = region_with_ver(1, vec![], vec![10], 1, Some(41));
+        let r2_v1 = region_with_ver(2, vec![10], vec![20], 1, Some(42));
+        retry_client.regions.lock().await.insert(1, r1_v1.clone());
+        retry_client.regions.lock().await.insert(2, r2_v1.clone());
+        retry_client.stores.lock().await.insert(
+            41,
+            test_store(41, "10.0.0.41:20160", metapb::StoreState::Up, vec![]),
+        );
+        retry_client.stores.lock().await.insert(
+            42,
+            test_store(42, "10.0.0.42:20160", metapb::StoreState::Up, vec![]),
+        );
+
+        let store_41_unreach = Arc::new(AtomicBool::new(false));
+        let probe_41_flag = store_41_unreach.clone();
+        let liveness = StoreLiveness::new(Arc::new(move |store_id| {
+            let is_down = store_id == 41 && probe_41_flag.load(SeqCst);
+            Box::pin(async move {
+                Some(if is_down {
+                    Liveness::Unreachable
+                } else {
+                    Liveness::Reachable
+                })
+            })
+        }));
+
+        // Configure deterministic TTL = 100ms, jitter = 0ms, GC = 20ms, store refresh = 20ms.
+        let cache = RegionCache::with_config(
+            retry_client.clone(),
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_millis(100),
+                jitter: std::time::Duration::ZERO,
+                gc_interval: std::time::Duration::from_millis(20),
+                gc_limit: 50,
+                store_refresh_interval: std::time::Duration::from_millis(20),
+            },
+        );
+        cache.set_store_liveness(liveness.checker());
+        tokio::task::yield_now().await;
+
+        assert_eq!(cache.get_store_by_id(41).await?.id, 41);
+        assert_eq!(cache.get_store_by_id(42).await?.id, 42);
+        cache.add_region(r1_v1.clone()).await;
+        cache.add_region(r2_v1.clone()).await;
+
+        // While store 41 and 42 are healthy, continuous access slides TTL forward well past 100ms.
+        for _ in 0..3 {
+            tokio::time::advance(std::time::Duration::from_millis(60)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(cache.get_region_by_key(&vec![5].into()).await?, r1_v1);
+            assert_eq!(cache.get_region_by_key(&vec![15].into()).await?, r2_v1);
+        }
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r1_v1.ver_id())
+                .await,
+            Some(false)
+        );
+
+        // Mark store 41 Unreachable via StoreLiveness and store 42 Tombstone via PD refresh.
+        // Neither r1 nor r2 may slide TTL further even under continuous reads!
+        store_41_unreach.store(true, SeqCst);
+        assert_eq!(liveness.check(41).await, Liveness::Unreachable);
+        retry_client.stores.lock().await.insert(
+            42,
+            test_store(42, "10.0.0.42:20160", metapb::StoreState::Tombstone, vec![]),
+        );
+
+        // One background tick sets needExpireAfterTTL on both regions before expiry.
+        tokio::time::advance(std::time::Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r1_v1.ver_id())
+                .await,
+            Some(true)
+        );
+        assert_eq!(
+            cache
+                .region_need_expire_after_ttl_for_test(&r2_v1.ver_id())
+                .await,
+            Some(true)
+        );
+
+        // Repeated lookups while still within remaining TTL do NOT slide TTL forward!
+        for _ in 0..3 {
+            tokio::time::advance(std::time::Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
+            assert!(cache
+                .get_cached_region_by_ver_id(&r1_v1.ver_id())
+                .await
+                .is_some());
+            assert!(cache
+                .get_cached_region_by_ver_id(&r2_v1.ver_id())
+                .await
+                .is_some());
+        }
+
+        // Advance past remaining 100ms TTL window: both expire and are evicted by background GC,
+        // even though we accessed them continuously before expiry!
+        tokio::time::advance(std::time::Duration::from_millis(40)).await;
+        tokio::task::yield_now().await;
+        assert!(cache
+            .get_cached_region_by_ver_id(&r1_v1.ver_id())
+            .await
+            .is_none());
+        assert!(cache
+            .get_cached_region_by_ver_id(&r2_v1.ver_id())
+            .await
+            .is_none());
+        assert_eq!(
+            cache.core.region_cache.read().await.ver_id_to_region.len(),
+            0
+        );
+
+        // Subsequent lookup reloads updated region from PD cleanly.
+        let r1_v2 = region_with_ver(1, vec![], vec![10], 2, Some(43));
+        retry_client.regions.lock().await.insert(1, r1_v2.clone());
+        assert_eq!(cache.get_region_by_key(&vec![5].into()).await?, r1_v2);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 1);
+
+        // Also verify lookup-path freeze works even when background GC is disabled.
+        store_41_unreach.store(false, SeqCst);
+        liveness.shutdown();
+        let liveness2 = StoreLiveness::new(Arc::new(move |_| {
+            Box::pin(async { Some(Liveness::Unreachable) })
+        }));
+        let isolated_cache = RegionCache::with_config(
+            retry_client.clone(),
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_millis(100),
+                jitter: std::time::Duration::ZERO,
+                gc_interval: std::time::Duration::ZERO,
+                gc_limit: 0,
+                store_refresh_interval: std::time::Duration::ZERO,
+            },
+        );
+        isolated_cache.set_store_liveness(liveness2.checker());
+        isolated_cache.add_region(r1_v1.clone()).await;
+        assert_eq!(liveness2.check(41).await, Liveness::Unreachable);
+        tokio::time::advance(std::time::Duration::from_millis(60)).await;
+        // Lookup freezes needExpireAfterTTL instead of sliding TTL.
+        assert_eq!(
+            isolated_cache.get_region_by_key(&vec![5].into()).await?,
+            r1_v1
+        );
+        assert_eq!(
+            isolated_cache
+                .region_need_expire_after_ttl_for_test(&r1_v1.ver_id())
+                .await,
+            Some(true)
+        );
+        tokio::time::advance(std::time::Duration::from_millis(45)).await;
+        assert!(isolated_cache
+            .get_cached_region_by_ver_id(&r1_v1.ver_id())
+            .await
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_store_refresh_lifecycle_shutdown_drop_and_set_runtime_without_leaks() {
+        let caller_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("rc-caller")
+            .enable_all()
+            .build()
+            .unwrap();
+        let bg_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("rc-store-bg")
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let retry = Arc::new(MockRetryClient::default());
+        caller_rt.block_on(async {
+            *retry.all_stores_hook.lock().await = Some(Box::new(move |_| {
+                let _ = tx.send(std::thread::current().name().map(str::to_owned));
+                Ok(Vec::new())
+            }));
+        });
+
+        let cache = caller_rt.block_on(async {
+            let cache = RegionCache::with_config(
+                retry.clone(),
+                super::RegionCacheConfig {
+                    ttl: std::time::Duration::from_secs(60),
+                    jitter: std::time::Duration::ZERO,
+                    gc_interval: std::time::Duration::from_millis(15),
+                    gc_limit: 50,
+                    store_refresh_interval: std::time::Duration::from_millis(15),
+                },
+            );
+            // Relocate both loops onto `bg_rt`.
+            cache.set_runtime(bg_rt.handle().clone());
+
+            let mut on_bg_rt = false;
+            for _ in 0..20 {
+                let thread = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("store refresh loop did not fire on bg_rt")
+                    .expect("channel closed");
+                if thread.as_deref() == Some("rc-store-bg") {
+                    on_bg_rt = true;
+                    break;
+                }
+            }
+            assert!(
+                on_bg_rt,
+                "expected store refresh loop to relocate onto rc-store-bg"
+            );
+
+            // shutdown() stops store refresh polling promptly.
+            cache.shutdown();
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let count_after_shutdown = retry.get_all_stores_count.load(SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            assert_eq!(
+                retry.get_all_stores_count.load(SeqCst),
+                count_after_shutdown,
+                "store refresh must stop polling after shutdown()"
+            );
+
+            let weak_core = Arc::downgrade(&cache.core);
+            drop(cache);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while weak_core.upgrade().is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "RegionCacheCore leaked after Drop"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            weak_core
+        });
+        assert!(cache.upgrade().is_none());
+
+        // Drop without calling explicit shutdown() also halts polling and releases core promptly.
+        let retry2 = Arc::new(MockRetryClient::default());
+        caller_rt.block_on(async {
+            let cache2 = RegionCache::with_config(
+                retry2.clone(),
+                super::RegionCacheConfig {
+                    ttl: std::time::Duration::from_secs(60),
+                    jitter: std::time::Duration::ZERO,
+                    gc_interval: std::time::Duration::from_millis(15),
+                    gc_limit: 50,
+                    store_refresh_interval: std::time::Duration::from_millis(15),
+                },
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(retry2.get_all_stores_count.load(SeqCst) >= 1);
+            let weak_core2 = Arc::downgrade(&cache2.core);
+            drop(cache2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while weak_core2.upgrade().is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "RegionCacheCore leaked after implicit Drop"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let at_drop = retry2.get_all_stores_count.load(SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            assert_eq!(retry2.get_all_stores_count.load(SeqCst), at_drop);
+        });
+
+        bg_rt.shutdown_timeout(std::time::Duration::from_secs(5));
+        caller_rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_batch_scan_and_scan_regions_pdrpc_retry_parity_and_warn_fallback() {
+        // 1. All 4 transient conditions (gap, empty result, all-no-leader, non-Unimplemented PD
+        // RPC error) retry >3 times (5 failures -> 6th succeeds) under BackoffType::PdRpc.
+        enum TransientMode {
+            Gap,
+            Empty,
+            NoLeader,
+            RpcError,
+        }
+        for mode in [
+            TransientMode::Gap,
+            TransientMode::Empty,
+            TransientMode::NoLeader,
+            TransientMode::RpcError,
+        ] {
+            let retry = Arc::new(MockRetryClient::default());
+            *retry.batch_scan_hook.lock().await = Some(Box::new(move |call_idx, _, _, _, _| {
+                if call_idx < 5 {
+                    match mode {
+                        TransientMode::Gap => Ok(vec![
+                            region(1, vec![], vec![10]),
+                            region(3, vec![20], vec![30]),
+                        ]),
+                        TransientMode::Empty => Ok(vec![]),
+                        TransientMode::NoLeader => Ok(vec![
+                            region_with_ver(1, vec![], vec![10], 1, None),
+                            region_with_ver(2, vec![10], vec![20], 1, None),
+                            region_with_ver(3, vec![20], vec![30], 1, None),
+                        ]),
+                        TransientMode::RpcError => {
+                            Err(Error::GrpcAPI(tonic::Status::unavailable("pd transient")))
+                        }
+                    }
+                } else {
+                    Ok(vec![
+                        region_with_ver(1, vec![], vec![10], 1, Some(1)),
+                        region_with_ver(2, vec![10], vec![20], 1, Some(2)),
+                        region_with_ver(3, vec![20], vec![30], 1, Some(3)),
+                    ])
+                }
+            }));
+            let cache = RegionCache::new(retry.clone());
+            let mut bo = Backoff::time_budget(30_000).start();
+            let log_start = crate::util::log::test_logger::checkpoint();
+            let got = cache
+                .batch_locate_key_ranges(
+                    Some(&mut bo),
+                    &[(vec![5], vec![25])],
+                    BatchLoadOptions {
+                        need_leader: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                got.iter().map(|r| r.id()).collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert_eq!(retry.batch_scan_regions_count.load(SeqCst), 6);
+            assert_eq!(retry.scan_regions_count.load(SeqCst), 0);
+            // 5 EqualJitter PdRpc backoffs (500, 1000, 2000, 3000, 3000ms) -> >= 4750ms.
+            assert!(
+                bo.total_sleep_ms() >= 4750,
+                "expected 5 PdRpc sleeps, got {}ms",
+                bo.total_sleep_ms()
+            );
+            let logs = crate::util::log::test_logger::since(log_start);
+            assert!(
+                logs.iter().any(|r| r.level == log::Level::Debug
+                    && r.message == "retry later"
+                    && r.kv("type") == Some("pdRPC")),
+                "expected pdRPC retry later log"
+            );
+        }
+
+        // 2. scan_regions also retries >3 transient PD RPC errors, empty results, gaps, and
+        // no-leader responses via BackoffType::PdRpc, and fails with BackoffExhausted when spent.
+        let retry_scan = Arc::new(MockRetryClient::default());
+        *retry_scan.scan_hook.lock().await = Some(Box::new(|call_idx, _, _, _| match call_idx {
+            0..=1 => Err(Error::GrpcAPI(tonic::Status::unavailable("pd timeout"))),
+            2 => Ok(vec![]),
+            3 => Ok(vec![region_with_ver(1, vec![], vec![10], 1, Some(1))]),
+            4 => Ok(vec![region_with_ver(1, vec![], vec![20], 1, None)]),
+            _ => Ok(vec![region_with_ver(1, vec![], vec![20], 1, Some(1))]),
+        }));
+        let cache_scan = RegionCache::new(retry_scan.clone());
+        let mut bo_scan = Backoff::time_budget(30_000).start();
+        let scanned = cache_scan
+            .scan_regions(Some(&mut bo_scan), vec![], vec![20], 128, true)
+            .await
+            .unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(retry_scan.scan_regions_count.load(SeqCst), 6);
+
+        // Exhausting budget terminates with Error::BackoffExhausted { kind: BackoffType::PdRpc }.
+        let retry_exhaust = Arc::new(MockRetryClient::default());
+        *retry_exhaust.batch_scan_hook.lock().await =
+            Some(Box::new(|_, _, _, _, _| Ok(Vec::new())));
+        let cache_exhaust = RegionCache::new(retry_exhaust.clone());
+        let mut bo_exhaust = Backoff::time_budget(1_000).start();
+        let err = cache_exhaust
+            .batch_locate_key_ranges(
+                Some(&mut bo_exhaust),
+                &[(vec![5], vec![25])],
+                BatchLoadOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::PdRpc,
+                    ..
+                }
+            ),
+            "expected PdRpc BackoffExhausted, got {err:?}"
+        );
+        let exhaust_calls = retry_exhaust.batch_scan_regions_count.load(SeqCst);
+        assert!(
+            (3..=4).contains(&exhaust_calls),
+            "expected 3 or 4 calls before 1000ms PdRpc budget exhaustion, got {exhaust_calls}"
+        );
+
+        // no_backoff stops immediately after 1 RPC with 0 sleeps.
+        let retry_no_bo = Arc::new(MockRetryClient::default());
+        *retry_no_bo.batch_scan_hook.lock().await = Some(Box::new(|_, _, _, _, _| {
+            Err(Error::GrpcAPI(tonic::Status::unavailable("down")))
+        }));
+        let cache_no_bo = RegionCache::new(retry_no_bo.clone());
+        let mut no_bo = Backoff::no_backoff();
+        assert!(cache_no_bo
+            .batch_locate_key_ranges(
+                Some(&mut no_bo),
+                &[(vec![5], vec![25])],
+                BatchLoadOptions::default(),
+            )
+            .await
+            .is_err());
+        assert_eq!(retry_no_bo.batch_scan_regions_count.load(SeqCst), 1);
+
+        // 3. Unimplemented BatchScanRegions logs WARN on fallback (no PdRpc sleep before fallback)
+        // and recovers transient ScanRegions gaps inside fallback via BackoffType::PdRpc.
+        let retry_fb = Arc::new(MockRetryClient::default());
+        retry_fb.unimplemented_batch_scan.store(true, SeqCst);
+        *retry_fb.scan_hook.lock().await = Some(Box::new(|call_idx, _, _, _| {
+            if call_idx < 4 {
+                Ok(vec![])
+            } else {
+                Ok(vec![region(1, vec![], vec![20])])
+            }
+        }));
+        let cache_fb = RegionCache::new(retry_fb.clone());
+        let mut bo_fb = Backoff::time_budget(30_000).start();
+        let log_start_fb = crate::util::log::test_logger::checkpoint();
+        let fb_res = cache_fb
+            .batch_locate_key_ranges(
+                Some(&mut bo_fb),
+                &[(vec![1], vec![10])],
+                BatchLoadOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fb_res.len(), 1);
+        assert_eq!(retry_fb.batch_scan_regions_count.load(SeqCst), 1);
+        assert_eq!(retry_fb.scan_regions_count.load(SeqCst), 5);
+        let fb_logs = crate::util::log::test_logger::since(log_start_fb);
+        assert!(
+            fb_logs.iter().any(|r| r.level == log::Level::Warn
+                && r.message == "batch scan regions fallback to scan regions"),
+            "expected WARN log on BatchScanRegions fallback, got {fb_logs:?}"
+        );
     }
 }

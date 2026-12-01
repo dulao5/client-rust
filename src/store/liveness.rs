@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::Weak;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -69,6 +70,24 @@ type SharedProbe = Shared<BoxFuture<'static, ProbeOutcome>>;
 /// See the module documentation.
 pub struct StoreLiveness {
     inner: Arc<Inner>,
+}
+
+/// Weak read-only handle into [`StoreLiveness`] for [`RegionCache`](crate::region_cache::RegionCache)
+/// without creating a reference cycle back to `PdRpcClient`.
+#[derive(Clone)]
+pub(crate) struct LivenessChecker(Weak<Inner>);
+
+impl LivenessChecker {
+    pub(crate) fn get(&self, store_id: StoreId) -> Liveness {
+        let Some(inner) = self.0.upgrade() else {
+            return Liveness::Reachable;
+        };
+        let state = inner
+            .lock()
+            .get(&store_id)
+            .map_or(Liveness::Reachable, |entry| entry.state);
+        state
+    }
 }
 
 struct Inner {
@@ -164,6 +183,11 @@ impl StoreLiveness {
             inner.interval,
             Some(handle),
         )
+    }
+
+    /// Return a weak read-only liveness handle for cache TTL expiry checks.
+    pub(crate) fn checker(&self) -> LivenessChecker {
+        LivenessChecker(Arc::downgrade(&self.inner))
     }
 
     /// Stop all running health-check loops promptly and prevent new loops from spawning.

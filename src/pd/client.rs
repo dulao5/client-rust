@@ -12,6 +12,7 @@ use log::{info, warn};
 use tokio::sync::RwLock;
 
 use crate::backoff::Backoff;
+use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::compat::stream_fn;
 use crate::internal_err;
 use crate::kv::codec;
@@ -547,9 +548,26 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
 impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     type KvClient = KvC::KvClient;
 
+    // go: client-go locate.RegionCache.GetTiKVRPCContext L2
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
         let store_id = region.get_store_id()?;
         let store = self.region_cache.get_store_by_id(store_id).await?;
+        if store.state == metapb::StoreState::Tombstone as i32 || store.address.is_empty() {
+            let ver_id = if region.region.region_epoch.is_some() {
+                let ver_id = region.ver_id();
+                self.region_cache
+                    .invalidate_region_cache(ver_id.clone())
+                    .await;
+                ver_id
+            } else {
+                RegionVerId {
+                    id: region.id(),
+                    conf_ver: 0,
+                    ver: 0,
+                }
+            };
+            return Err(Error::LeaderNotFound { region: ver_id });
+        }
         let kv_client = self.kv_client_for(&store).await?;
         Ok(RegionStore::new(region, Arc::new(kv_client)).with_store_address(store.address))
     }
@@ -699,8 +717,14 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         &self,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<RegionWithLeader>> {
-        batch_locate_key_ranges_with_codec(&self.region_cache, self.enable_codec, None, ranges)
-            .await
+        let mut bo = DEFAULT_REGION_BACKOFF;
+        batch_locate_key_ranges_with_codec(
+            &self.region_cache,
+            self.enable_codec,
+            Some(&mut bo),
+            ranges,
+        )
+        .await
     }
 
     // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
@@ -723,9 +747,15 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         let enable_codec = self.enable_codec;
         let end_bytes: &[u8] = end_key.map_or(&[], Into::into);
         let (enc_start, enc_end) = encode_region_range(start_key.as_ref(), end_bytes, enable_codec);
+        let mut bo = DEFAULT_REGION_BACKOFF;
         let regions = self
             .region_cache
-            .locate_key_range_batch(&enc_start, &enc_end, limit.min(i32::MAX as usize) as i32)
+            .locate_key_range_batch(
+                Some(&mut bo),
+                &enc_start,
+                &enc_end,
+                limit.min(i32::MAX as usize) as i32,
+            )
             .await?;
         regions
             .into_iter()
@@ -758,12 +788,15 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
             // The probe resolves the store's current address through the store cache
             // (reloading it from PD after an invalidation, client-go's `reResolve`) and asks
             // the store itself.
-            let region_cache = self.region_cache.clone();
+            let weak_region_cache = Arc::downgrade(&self.region_cache);
             let kv_connect = self.kv_connect.clone();
             let liveness = StoreLiveness::with_store_probe(Arc::new(move |store_id| {
-                let region_cache = region_cache.clone();
+                let weak_region_cache = weak_region_cache.clone();
                 let kv_connect = kv_connect.clone();
                 async move {
+                    let Some(region_cache) = weak_region_cache.upgrade() else {
+                        return ProbeOutcome::Liveness(Liveness::Unknown);
+                    };
                     let store = match region_cache.get_store_by_id(store_id).await {
                         Ok(store) => store,
                         Err(e) => {
@@ -788,10 +821,12 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
                 }
                 .boxed()
             }));
-            match self.liveness_runtime.get().cloned() {
+            let liveness = match self.liveness_runtime.get().cloned() {
                 Some(handle) => liveness.with_runtime(handle),
                 None => liveness,
-            }
+            };
+            self.region_cache.set_store_liveness(liveness.checker());
+            liveness
         }))
     }
 
@@ -897,6 +932,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         enable_codec: bool,
     ) -> Result<PdRpcClient<KvC, Cl>>
     where
+        RetryClient<Cl>: RetryClientTrait + 'static,
         PdFut: Future<Output = Result<RetryClient<Cl>>>,
         MakeKvC: FnOnce(Arc<SecurityManager>) -> KvC,
         MakePd: FnOnce(Arc<SecurityManager>) -> PdFut,
@@ -911,13 +947,28 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         );
 
         let pd = Arc::new(pd(security_mgr.clone()).await?);
-        let kv_client_cache = Default::default();
+        let kv_client_cache: Arc<RwLock<HashMap<String, KvC::KvClient>>> = Default::default();
+        let region_cache = Arc::new(RegionCache::new(pd.clone()));
+        let weak_kv_cache = Arc::downgrade(&kv_client_cache);
+        region_cache.set_stale_addr_invalidator(Arc::new(move |addrs| {
+            let weak_kv_cache = weak_kv_cache.clone();
+            async move {
+                let Some(cache) = weak_kv_cache.upgrade() else {
+                    return;
+                };
+                let mut guard = cache.write().await;
+                for addr in addrs {
+                    guard.remove(&addr);
+                }
+            }
+            .boxed()
+        }));
         Ok(PdRpcClient {
-            pd: pd.clone(),
+            pd,
             kv_client_cache,
             kv_connect: Arc::new(kv_connect(security_mgr)),
             enable_codec,
-            region_cache: Arc::new(RegionCache::new(pd)),
+            region_cache,
             liveness_runtime: OnceLock::new(),
             store_liveness: OnceLock::new(),
             lock_resolver: LockResolverState::default(),
@@ -2247,5 +2298,285 @@ pub mod test {
 
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn test_pd_rpc_client_range_methods_recover_from_transient_gap_and_reject_tombstone_store(
+    ) {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct TransientPdServer {
+            addr: String,
+            gap_remaining: Arc<AtomicUsize>,
+            batch_scan_calls: Arc<AtomicUsize>,
+            tombstone_store_41: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl NamedService for TransientPdServer {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct FnUnary<Req, Resp, F>(F, std::marker::PhantomData<fn(Req) -> Resp>);
+        impl<Req, Resp, F> UnaryService<Req> for FnUnary<Req, Resp, F>
+        where
+            F: FnMut(
+                tonic::Request<Req>,
+            ) -> std::result::Result<tonic::Response<Resp>, tonic::Status>,
+        {
+            type Response = Resp;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<Req>) -> Self::Future {
+                futures::future::ready((self.0)(req))
+            }
+        }
+
+        fn hdr() -> Option<pdpb::ResponseHeader> {
+            Some(pdpb::ResponseHeader {
+                cluster_id: 77,
+                ..Default::default()
+            })
+        }
+
+        fn pb_reg(id: u64, s: &[u8], e: &[u8]) -> pdpb::Region {
+            let leader = metapb::Peer {
+                id: id * 10,
+                store_id: 41,
+                ..Default::default()
+            };
+            pdpb::Region {
+                region: Some(metapb::Region {
+                    id,
+                    start_key: s.to_vec(),
+                    end_key: e.to_vec(),
+                    region_epoch: Some(metapb::RegionEpoch {
+                        conf_ver: 1,
+                        version: 1,
+                    }),
+                    peers: vec![leader.clone()],
+                    ..Default::default()
+                }),
+                leader: Some(leader),
+                ..Default::default()
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for TransientPdServer
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let svc = FnUnary(
+                                move |_: tonic::Request<pdpb::GetMembersRequest>| {
+                                    let member = pdpb::Member {
+                                        member_id: 1,
+                                        client_urls: vec![state.addr.clone()],
+                                        ..Default::default()
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                                        header: hdr(),
+                                        members: vec![member.clone()],
+                                        leader: Some(member),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/BatchScanRegions" => {
+                            let svc = FnUnary(
+                                move |_: tonic::Request<pdpb::BatchScanRegionsRequest>| {
+                                    state.batch_scan_calls.fetch_add(1, Ordering::SeqCst);
+                                    let left = state.gap_remaining.load(Ordering::SeqCst);
+                                    let regions = if left > 0 {
+                                        state.gap_remaining.store(left - 1, Ordering::SeqCst);
+                                        vec![pb_reg(1, b"", b"k1"), pb_reg(3, b"k2", b"")]
+                                    } else {
+                                        vec![
+                                            pb_reg(1, b"", b"k1"),
+                                            pb_reg(2, b"k1", b"k2"),
+                                            pb_reg(3, b"k2", b""),
+                                        ]
+                                    };
+                                    Ok(tonic::Response::new(pdpb::BatchScanRegionsResponse {
+                                        header: hdr(),
+                                        regions,
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/GetStore" => {
+                            let svc = FnUnary(
+                                move |r: tonic::Request<pdpb::GetStoreRequest>| {
+                                    let id = r.into_inner().store_id;
+                                    let st = if id == 41
+                                        && state.tombstone_store_41.load(Ordering::SeqCst)
+                                    {
+                                        metapb::StoreState::Tombstone as i32
+                                    } else {
+                                        metapb::StoreState::Up as i32
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetStoreResponse {
+                                        header: hdr(),
+                                        store: Some(metapb::Store {
+                                            id,
+                                            address: state.addr.clone(),
+                                            state: st,
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/GetAllStores" => {
+                            let svc = FnUnary(
+                                move |_: tonic::Request<pdpb::GetAllStoresRequest>| {
+                                    let st = if state.tombstone_store_41.load(Ordering::SeqCst) {
+                                        metapb::StoreState::Tombstone as i32
+                                    } else {
+                                        metapb::StoreState::Up as i32
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetAllStoresResponse {
+                                        header: hdr(),
+                                        stores: vec![metapb::Store {
+                                            id: 41,
+                                            address: state.addr.clone(),
+                                            state: st,
+                                            ..Default::default()
+                                        }],
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let state = TransientPdServer {
+            addr: endpoint.clone(),
+            gap_remaining: Arc::new(AtomicUsize::new(2)),
+            batch_scan_calls: Arc::new(AtomicUsize::new(0)),
+            tombstone_store_41: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(state.clone())
+                .serve_with_incoming(incoming),
+        );
+
+        let client = Arc::new(
+            PdRpcClient::connect(std::slice::from_ref(&endpoint), Config::default(), false)
+                .await
+                .unwrap(),
+        );
+
+        // 1. `regions_for_range` (`bo = None` caller) recovers cleanly from 2 transient gaps.
+        let streamed: Vec<_> = client
+            .clone()
+            .regions_for_range(BoundRange::from((Vec::<u8>::new(), Vec::<u8>::new())))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(streamed.len(), 3);
+        assert_eq!(state.batch_scan_calls.load(Ordering::SeqCst), 3);
+
+        // 2. Cold `group_ranges_by_region` (`prewarm_key_ranges`, `bo = None` caller) also recovers
+        // cleanly from transient scan gaps.
+        let client2 = Arc::new(
+            PdRpcClient::connect(std::slice::from_ref(&endpoint), Config::default(), false)
+                .await
+                .unwrap(),
+        );
+        state.gap_remaining.store(2, Ordering::SeqCst);
+        let before = state.batch_scan_calls.load(Ordering::SeqCst);
+        let grouped: Vec<_> = client2
+            .clone()
+            .group_ranges_by_region(vec![make_key_range(b"a".to_vec(), b"z".to_vec())])
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(state.batch_scan_calls.load(Ordering::SeqCst) - before, 3);
+
+        // 3. `map_region_to_store` rejects Tombstone stores and invalidates the cached region.
+        state.tombstone_store_41.store(true, Ordering::SeqCst);
+        let reg1 = streamed[0].clone();
+        let ver1 = reg1.ver_id();
+        assert!(client
+            .cached_region_for_ver_id(&ver1)
+            .await
+            .unwrap()
+            .is_some());
+        let err = client
+            .clone()
+            .map_region_to_store(reg1)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, Error::LeaderNotFound { ref region } if region == &ver1),
+            "expected LeaderNotFound for tombstone store, got {err:?}"
+        );
+        assert!(client
+            .cached_region_for_ver_id(&ver1)
+            .await
+            .unwrap()
+            .is_none());
+
+        server.abort();
     }
 }

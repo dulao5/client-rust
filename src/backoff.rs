@@ -702,6 +702,9 @@ const fn go_curve(t: BackoffType) -> (u64, u64, Jitter) {
         BackoffType::TxnNotFound => (2, 500, Jitter::No),
         // BoMaxRegionNotInitialized (config.go:137).
         BackoffType::RegionNotInitialized => (2, 1000, Jitter::No),
+        // BoPDRPC (config.go:125).
+        // go: client-go retry.BoPDRPC L1
+        BackoffType::PdRpc => (500, 3000, Jitter::Equal),
     }
 }
 
@@ -1229,6 +1232,21 @@ mod test {
             "tikvServerBusy backoffer.maxSleep 100ms is exceeded, errors:\n\
              err-1 at 2026-01-01T00:00:01Z\n\
              total-backoff-times: 1, backoff-detail: tikvServerBusy:1, maxBackoffTimeExceeded: false, maxExcludedTimeExceeded: true"
+        );
+    }
+
+    #[test]
+    fn test_pd_rpc_go_curve_bounds() {
+        let mut bo = Backoff::time_budget(10_000).start();
+        let d0 = bo.next_delay_for(BackoffType::PdRpc).unwrap();
+        assert!(
+            (Duration::from_millis(250)..Duration::from_millis(500)).contains(&d0),
+            "first pdRPC equal-jitter delay out of [250ms, 500ms): {d0:?}"
+        );
+        let d1 = bo.next_delay_for(BackoffType::PdRpc).unwrap();
+        assert!(
+            (Duration::from_millis(500)..Duration::from_millis(1000)).contains(&d1),
+            "second pdRPC equal-jitter delay out of [500ms, 1000ms): {d1:?}"
         );
     }
 }
