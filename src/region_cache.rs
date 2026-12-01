@@ -82,6 +82,12 @@ pub(crate) const DEFAULT_GC_REGION_NUM_PER_ROUND: usize = 50;
 // go: client-go locate.refreshStoreListInterval L1
 pub(crate) const DEFAULT_STORE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Default `BoPDRPC` sleep budget for foreground `RegionCache` PD metadata lookups
+/// (`client-go` `locateRegionMaxBackoff = 20_000 ms`, `internal/locate/region_cache.go` /
+/// `store_cache.go:472`).
+// go: client-go locate.RegionCache.loadRegion L2
+pub(crate) const DEFAULT_PD_RPC_BACKOFF_MS: u64 = 20_000;
+
 /// Configuration for [`RegionCache`] idle TTL, jitter, background eviction, and store refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RegionCacheConfig {
@@ -1307,14 +1313,40 @@ impl<C: RetryClientTrait> RegionCache<C> {
         Ok(self.read_through_store_by_id(id).await?.labels.clone())
     }
 
+    /// Retries a foreground PD metadata RPC under `BackoffType::PdRpc` (`BoPDRPC`,
+    /// `DEFAULT_PD_RPC_BACKOFF_MS`) so transient PD leader elections recover cleanly across all
+    /// callers (lock resolution, `CopSender`, raw client, etc.) and persistent PD outages exhaust
+    /// as `Error::BackoffExhausted { kind: BackoffType::PdRpc, .. }`.
+    // go: client-go locate.RegionCache.loadRegion L2
+    async fn retry_pd_rpc<T, F, Fut>(&self, mut op: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+        loop {
+            match op().await {
+                Ok(v) => return Ok(v),
+                Err(err) if err.is_pd_rpc_error() => {
+                    bo.backoff(BackoffType::PdRpc, err).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// Force read through (query from PD) and update cache
     // go: client-go locate.RegionCache.findRegionByKey L2
     pub async fn read_through_region_by_key(&self, key: Key) -> Result<RegionWithLeader> {
-        let region = timed_load(
-            RegionCacheOp::GetRegionWhenMiss,
-            self.inner_client.clone().get_region(key.into()),
-        )
-        .await?;
+        let key_bytes: Vec<u8> = key.into();
+        let region = self
+            .retry_pd_rpc(|| {
+                timed_load(
+                    RegionCacheOp::GetRegionWhenMiss,
+                    self.inner_client.clone().get_region(key_bytes.clone()),
+                )
+            })
+            .await?;
         debug!(
             region_id = region.id(),
             leader_store_id:? = region.leader.as_ref().map(|l| l.store_id);
@@ -1346,11 +1378,14 @@ impl<C: RetryClientTrait> RegionCache<C> {
                     .unwrap_or_default()
             };
             loop {
-                let region = timed_load(
-                    RegionCacheOp::GetRegionWhenMiss,
-                    self.inner_client.clone().get_region(cursor.clone()),
-                )
-                .await?;
+                let region = self
+                    .retry_pd_rpc(|| {
+                        timed_load(
+                            RegionCacheOp::GetRegionWhenMiss,
+                            self.inner_client.clone().get_region(cursor.clone()),
+                        )
+                    })
+                    .await?;
                 self.add_region(region.clone()).await;
                 let next_end = region.region.end_key.clone();
                 if next_end.is_empty() {
@@ -1368,19 +1403,24 @@ impl<C: RetryClientTrait> RegionCache<C> {
             }
         }
 
-        let region = timed_load(
-            RegionCacheOp::GetRegionWhenMiss,
-            self.inner_client.clone().get_region(key.clone().into()),
-        )
-        .await?;
-        let key_bytes: &[u8] = (&key).into();
+        let key_bytes: Vec<u8> = key.into();
+        let region = self
+            .retry_pd_rpc(|| {
+                timed_load(
+                    RegionCacheOp::GetRegionWhenMiss,
+                    self.inner_client.clone().get_region(key_bytes.clone()),
+                )
+            })
+            .await?;
         let region = if !region.region.start_key.is_empty()
-            && region.region.start_key.as_slice() == key_bytes
+            && region.region.start_key.as_slice() == key_bytes.as_slice()
         {
-            timed_load(
-                RegionCacheOp::GetRegionWhenMiss,
-                self.inner_client.clone().get_prev_region(key.into()),
-            )
+            self.retry_pd_rpc(|| {
+                timed_load(
+                    RegionCacheOp::GetRegionWhenMiss,
+                    self.inner_client.clone().get_prev_region(key_bytes.clone()),
+                )
+            })
             .await?
         } else {
             region
@@ -1404,11 +1444,14 @@ impl<C: RetryClientTrait> RegionCache<C> {
             region_cache_guard.on_my_way_id.insert(id, notify.clone());
         }
 
-        let result = timed_load(
-            RegionCacheOp::GetRegionById,
-            self.inner_client.clone().get_region_by_id(id),
-        )
-        .await;
+        let result = self
+            .retry_pd_rpc(|| {
+                timed_load(
+                    RegionCacheOp::GetRegionById,
+                    self.inner_client.clone().get_region_by_id(id),
+                )
+            })
+            .await;
         if let Ok(region) = &result {
             debug!(
                 region_id = region.id(),
@@ -1430,12 +1473,15 @@ impl<C: RetryClientTrait> RegionCache<C> {
         result
     }
 
+    // go: client-go locate.Store.initResolve L2
     async fn read_through_store_by_id(&self, id: StoreId) -> Result<Arc<Store>> {
         let store = Arc::new(
-            timed_load(
-                RegionCacheOp::GetStore,
-                self.inner_client.clone().get_store(id),
-            )
+            self.retry_pd_rpc(|| {
+                timed_load(
+                    RegionCacheOp::GetStore,
+                    self.inner_client.clone().get_store(id),
+                )
+            })
             .await?,
         );
         self.core
@@ -1552,7 +1598,9 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     pub async fn read_through_all_stores(&self) -> Result<Vec<Store>> {
-        let all_stores = self.inner_client.clone().get_all_stores().await?;
+        let all_stores = self
+            .retry_pd_rpc(|| self.inner_client.clone().get_all_stores())
+            .await?;
         self.core
             .apply_store_updates(all_stores.iter().cloned().map(Arc::new).collect(), false)
             .await;
@@ -5370,5 +5418,195 @@ mod test {
         let s2 = cache.get_store_by_id(41).await.unwrap();
         assert!(Arc::ptr_eq(&s1, &s2));
         assert_eq!(retry_client.get_store_count.load(SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_through_methods_retry_pd_rpc_during_election_and_exhaust_cleanly() {
+        struct FlakyPdRetryClient {
+            fail_until: u64,
+            region_calls: AtomicU64,
+            prev_region_calls: AtomicU64,
+            region_by_id_calls: AtomicU64,
+            store_calls: AtomicU64,
+            all_stores_calls: AtomicU64,
+            region: RegionWithLeader,
+            store: metapb::Store,
+        }
+
+        #[async_trait]
+        impl RetryClientTrait for FlakyPdRetryClient {
+            async fn get_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
+                if self.region_calls.fetch_add(1, SeqCst) < self.fail_until {
+                    return Err(Error::PdClientError(
+                        "failed to connect to PD endpoints [http://127.0.0.1:2379]".to_owned(),
+                    ));
+                }
+                Ok(self.region.clone())
+            }
+
+            async fn get_prev_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
+                if self.prev_region_calls.fetch_add(1, SeqCst) < self.fail_until {
+                    return Err(Error::GrpcAPI(tonic::Status::unavailable(
+                        "PD leader election in progress",
+                    )));
+                }
+                Ok(self.region.clone())
+            }
+
+            async fn get_region_by_id(self: Arc<Self>, _id: RegionId) -> Result<RegionWithLeader> {
+                if self.region_by_id_calls.fetch_add(1, SeqCst) < self.fail_until {
+                    return Err(Error::PdClientError("PD cluster has no leader".to_owned()));
+                }
+                Ok(self.region.clone())
+            }
+
+            async fn get_store(self: Arc<Self>, _id: StoreId) -> Result<metapb::Store> {
+                if self.store_calls.fetch_add(1, SeqCst) < self.fail_until {
+                    return Err(Error::GrpcAPI(tonic::Status::unavailable("no PD leader")));
+                }
+                Ok(self.store.clone())
+            }
+
+            async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+                if self.all_stores_calls.fetch_add(1, SeqCst) < self.fail_until {
+                    return Err(Error::PdClientError("no PD leader".to_owned()));
+                }
+                Ok(vec![self.store.clone()])
+            }
+
+            async fn get_timestamp(self: Arc<Self>) -> Result<pdpb::Timestamp> {
+                unreachable!()
+            }
+
+            async fn get_timestamp_silent(self: Arc<Self>) -> Result<pdpb::Timestamp> {
+                unreachable!()
+            }
+
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+                unreachable!()
+            }
+
+            async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+                unreachable!()
+            }
+        }
+
+        let peer = metapb::Peer {
+            id: 101,
+            store_id: 41,
+            ..Default::default()
+        };
+        let region = RegionWithLeader::new(
+            metapb::Region {
+                id: 7,
+                start_key: b"a".to_vec(),
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![peer.clone()],
+                ..Default::default()
+            },
+            Some(peer),
+        );
+        let store = test_store(41, "10.0.0.41:20160", metapb::StoreState::Up, vec![]);
+
+        // 1. Transient PD election (2 failures then OK) recovers cleanly on every foreground path.
+        let client = Arc::new(FlakyPdRetryClient {
+            fail_until: 2,
+            region_calls: AtomicU64::new(0),
+            prev_region_calls: AtomicU64::new(0),
+            region_by_id_calls: AtomicU64::new(0),
+            store_calls: AtomicU64::new(0),
+            all_stores_calls: AtomicU64::new(0),
+            region: region.clone(),
+            store: store.clone(),
+        });
+        let cache = RegionCache::new(client.clone());
+        cache.shutdown();
+
+        let r_key = cache
+            .read_through_region_by_key(Key::from(b"b".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(r_key.id(), 7);
+        assert_eq!(client.region_calls.load(SeqCst), 3);
+
+        // `read_through_region_by_end_key` on `start_key == b"a"` exercises `get_prev_region`.
+        let r_end = cache
+            .read_through_region_by_end_key(Key::from(b"a".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(r_end.id(), 7);
+        assert_eq!(client.prev_region_calls.load(SeqCst), 3);
+
+        let r_id = cache.read_through_region_by_id(7).await.unwrap();
+        assert_eq!(r_id.id(), 7);
+        assert_eq!(client.region_by_id_calls.load(SeqCst), 3);
+
+        let s = cache.read_through_store_by_id(41).await.unwrap();
+        assert_eq!(s.id, 41);
+        assert_eq!(client.store_calls.load(SeqCst), 3);
+
+        let stores = cache.read_through_all_stores().await.unwrap();
+        assert_eq!(stores.len(), 1);
+        assert_eq!(client.all_stores_calls.load(SeqCst), 3);
+
+        // 2. Persistent PD outage exhausts DEFAULT_PD_RPC_BACKOFF_MS as BackoffType::PdRpc and
+        // still cleans up `on_my_way_id` so waiters are never stranded.
+        let down = Arc::new(FlakyPdRetryClient {
+            fail_until: u64::MAX,
+            region_calls: AtomicU64::new(0),
+            prev_region_calls: AtomicU64::new(0),
+            region_by_id_calls: AtomicU64::new(0),
+            store_calls: AtomicU64::new(0),
+            all_stores_calls: AtomicU64::new(0),
+            region,
+            store,
+        });
+        let cache_down = RegionCache::new(down.clone());
+        cache_down.shutdown();
+        let start = tokio::time::Instant::now();
+        let err = cache_down.read_through_region_by_id(99).await.unwrap_err();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(super::DEFAULT_PD_RPC_BACKOFF_MS),
+            "expected at least DEFAULT_PD_RPC_BACKOFF_MS sleep, got {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(
+                err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::PdRpc,
+                    ..
+                }
+            ),
+            "expected BackoffExhausted(PdRpc), got {err:?}"
+        );
+        assert!(
+            down.region_by_id_calls.load(SeqCst) >= 8,
+            "expected multiple BoPDRPC retries, got {}",
+            down.region_by_id_calls.load(SeqCst)
+        );
+        assert!(
+            !cache_down
+                .core
+                .region_cache
+                .read()
+                .await
+                .on_my_way_id
+                .contains_key(&99),
+            "on_my_way_id must be cleaned up after PdRpc backoff exhaustion"
+        );
+
+        let err_store = cache_down.read_through_store_by_id(41).await.unwrap_err();
+        assert!(matches!(
+            err_store,
+            Error::BackoffExhausted {
+                kind: BackoffType::PdRpc,
+                ..
+            }
+        ));
     }
 }
