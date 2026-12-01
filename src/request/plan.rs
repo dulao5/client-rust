@@ -4347,8 +4347,12 @@ mod test {
         assert_eq!(bo.total_sleep_ms(), 0);
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 2);
+        let recorded = attempts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        let first_follower = recorded[1].store_id;
+        assert!(matches!(first_follower, 44 | 45));
         assert_eq!(
-            *attempts.lock().unwrap(),
+            recorded,
             vec![
                 CapturedReadAttempt {
                     store_id: 41,
@@ -4358,7 +4362,7 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: first_follower,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4416,21 +4420,29 @@ mod test {
         #[case] read_kind: MultiRegionReadKind,
     ) {
         use std::any::Any;
+        use std::sync::atomic::AtomicU64;
         use std::sync::Mutex;
 
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let attempts_hook = attempts.clone();
+        let failed_first_follower = Arc::new(AtomicU64::new(0));
+        let failed_first_follower_hook = failed_first_follower.clone();
 
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
                 let captured = capture_ctx(get, get.context.as_ref());
                 let store_id = captured.store_id;
                 attempts_hook.lock().unwrap().push(captured);
-                if matches!(store_id, 41 | 44) {
+                if store_id == 41
+                    || failed_first_follower_hook
+                        .compare_exchange(0, store_id, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    || failed_first_follower_hook.load(Ordering::SeqCst) == store_id
+                {
                     return trigger.into_get_result();
                 }
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    value: b"from-45".to_vec(),
+                    value: b"from-follower2".to_vec(),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -4438,7 +4450,12 @@ mod test {
                 let captured = capture_ctx(bg, bg.context.as_ref());
                 let store_id = captured.store_id;
                 attempts_hook.lock().unwrap().push(captured);
-                if matches!(store_id, 41 | 44) {
+                if store_id == 41
+                    || failed_first_follower_hook
+                        .compare_exchange(0, store_id, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    || failed_first_follower_hook.load(Ordering::SeqCst) == store_id
+                {
                     return trigger.into_batch_get_result();
                 }
                 return Ok(Box::new(kvrpcpb::BatchGetResponse {
@@ -4447,7 +4464,7 @@ mod test {
                         .iter()
                         .map(|k| kvrpcpb::KvPair {
                             key: k.clone(),
-                            value: b"from-45".to_vec(),
+                            value: b"from-follower2".to_vec(),
                             ..Default::default()
                         })
                         .collect(),
@@ -4473,14 +4490,17 @@ mod test {
         .await
         .unwrap();
         let expected_val = match read_kind {
-            MultiRegionReadKind::Get => b"from-45".to_vec(),
-            MultiRegionReadKind::BatchGet => b"from-45from-45".to_vec(),
+            MultiRegionReadKind::Get => b"from-follower2".to_vec(),
+            MultiRegionReadKind::BatchGet => b"from-follower2from-follower2".to_vec(),
         };
         assert_eq!(got, expected_val);
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(bo.total_sleep_ms(), 0);
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 3);
+        let f1 = failed_first_follower.load(Ordering::SeqCst);
+        assert!(matches!(f1, 44 | 45));
+        let f2 = if f1 == 44 { 45 } else { 44 };
         assert_eq!(
             *attempts.lock().unwrap(),
             vec![
@@ -4492,14 +4512,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4618,8 +4638,13 @@ mod test {
         assert!(backoff_metric_samples("regionMiss") > region_miss_before);
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 3);
+        let recorded = attempts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4);
+        let f1 = recorded[1].store_id;
+        assert!(matches!(f1, 44 | 45));
+        let f2 = if f1 == 44 { 45 } else { 44 };
         assert_eq!(
-            *attempts.lock().unwrap(),
+            recorded,
             vec![
                 CapturedReadAttempt {
                     store_id: 41,
@@ -4629,14 +4654,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4817,39 +4842,43 @@ mod test {
         #[case] expected_sleep_ms_range: std::ops::RangeInclusive<u64>,
     ) {
         use std::any::Any;
+        use std::sync::atomic::AtomicU64;
         use std::sync::Mutex;
 
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let attempts_hook = attempts.clone();
         let leader_timed_out = Arc::new(AtomicBool::new(false));
         let leader_flag = leader_timed_out.clone();
+        let first_follower = Arc::new(AtomicU64::new(0));
+        let first_follower_hook = first_follower.clone();
 
         let region_err_for = |err_kind: FollowerFailureCase,
-                              store_id: StoreId|
+                              is_first_follower: bool|
          -> Option<errorpb::Error> {
-            match (err_kind, store_id) {
-                (FollowerFailureCase::BusyAdvancesToSecondFollower, 44)
-                | (FollowerFailureCase::AllBusyRecoversToLeader, 44 | 45) => Some(errorpb::Error {
+            match (err_kind, is_first_follower) {
+                (FollowerFailureCase::BusyAdvancesToSecondFollower, true)
+                | (FollowerFailureCase::AllBusyRecoversToLeader, _) => Some(errorpb::Error {
                     server_is_busy: Some(errorpb::ServerIsBusy::default()),
                     ..Default::default()
                 }),
-                (FollowerFailureCase::NotLeaderAdvancesToSecondFollower, 44)
-                | (FollowerFailureCase::AllNotLeaderRecoversToLeader, 44 | 45) => {
-                    Some(errorpb::Error {
-                        not_leader: Some(errorpb::NotLeader {
-                            region_id: 1,
-                            leader: Some(metapb::Peer {
-                                id: 11,
-                                store_id: 41,
-                                ..Default::default()
-                            }),
+                (FollowerFailureCase::NotLeaderAdvancesToSecondFollower, true)
+                | (FollowerFailureCase::AllNotLeaderRecoversToLeader, _) => Some(errorpb::Error {
+                    not_leader: Some(errorpb::NotLeader {
+                        region_id: 1,
+                        leader: Some(metapb::Peer {
+                            id: 11,
+                            store_id: 41,
+                            ..Default::default()
                         }),
-                        ..Default::default()
-                    })
-                }
-                (FollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower, 44)
-                | (FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader, 44)
-                | (FollowerFailureCase::AllReadIndexNotReadyRecoversToLeader, 44 | 45) => {
+                    }),
+                    ..Default::default()
+                }),
+                (FollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower, true)
+                | (
+                    FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader,
+                    true,
+                )
+                | (FollowerFailureCase::AllReadIndexNotReadyRecoversToLeader, _) => {
                     Some(errorpb::Error {
                         read_index_not_ready: Some(Default::default()),
                         ..Default::default()
@@ -4881,23 +4910,27 @@ mod test {
                     };
                 }
             } else {
+                let is_first_follower = first_follower_hook
+                    .compare_exchange(0, store_id, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                    || first_follower_hook.load(Ordering::SeqCst) == store_id;
                 if matches!(
                     case,
                     FollowerFailureCase::UnavailableAdvancesToSecondFollower
-                ) && store_id == 44
+                ) && is_first_follower
                 {
                     return Err(Error::GrpcAPI(tonic::Status::unavailable("follower down")));
                 }
                 if matches!(
                     case,
                     FollowerFailureCase::ReadIndexNotReadyThenDefaultDeadlineRecoversToLeader
-                ) && store_id == 45
+                ) && !is_first_follower
                 {
                     return Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
                         "follower slow",
                     )));
                 }
-                if let Some(region_err) = region_err_for(case, store_id) {
+                if let Some(region_err) = region_err_for(case, is_first_follower) {
                     if bg_keys.is_some() {
                         return Ok(Box::new(kvrpcpb::BatchGetResponse {
                             region_error: Some(region_err),
@@ -4972,6 +5005,9 @@ mod test {
             41
         );
 
+        let f1 = first_follower.load(Ordering::SeqCst);
+        assert!(matches!(f1, 44 | 45));
+        let f2 = if f1 == 44 { 45 } else { 44 };
         let expected_attempts = match case {
             FollowerFailureCase::BusyAdvancesToSecondFollower
             | FollowerFailureCase::NotLeaderAdvancesToSecondFollower
@@ -4984,14 +5020,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -5007,14 +5043,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
@@ -5031,14 +5067,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -5062,14 +5098,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
@@ -5180,8 +5216,12 @@ mod test {
         let resp = plan.execute().await.unwrap();
         assert_eq!(resp.value, b"resolved");
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        let recorded = attempts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        let follower = recorded[1].store_id;
+        assert!(matches!(follower, 44 | 45));
         assert_eq!(
-            *attempts.lock().unwrap(),
+            recorded,
             vec![
                 CapturedReadAttempt {
                     store_id: 41,
@@ -5191,14 +5231,14 @@ mod test {
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: follower,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 CapturedReadAttempt {
-                    store_id: 44,
+                    store_id: follower,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,

@@ -4348,8 +4348,12 @@ mod tests {
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(retry_pd.get_prev_region_calls.load(Ordering::SeqCst), 0);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 2);
+        let recorded = attempts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        let first_follower = recorded[1].store_id;
+        assert!(matches!(first_follower, 44 | 45));
         assert_eq!(
-            *attempts.lock().unwrap(),
+            recorded,
             vec![
                 ScanCapturedAttempt {
                     store_id: 41,
@@ -4359,7 +4363,7 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: first_follower,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4405,13 +4409,20 @@ mod tests {
         let data_c = data.clone();
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let attempts_hook = attempts.clone();
+        let failed_first_follower = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let failed_first_follower_hook = failed_first_follower.clone();
 
         let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
             let captured = capture_scan_ctx(scan);
             let store_id = captured.store_id;
             attempts_hook.lock().unwrap().push(captured);
-            if matches!(store_id, 41 | 44) {
+            if store_id == 41
+                || failed_first_follower_hook
+                    .compare_exchange(0, store_id, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                || failed_first_follower_hook.load(Ordering::SeqCst) == store_id
+            {
                 return trigger.into_scan_result();
             }
             Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
@@ -4446,6 +4457,9 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 3);
+        let f1 = failed_first_follower.load(Ordering::SeqCst);
+        assert!(matches!(f1, 44 | 45));
+        let f2 = if f1 == 44 { 45 } else { 44 };
         assert_eq!(
             *attempts.lock().unwrap(),
             vec![
@@ -4457,14 +4471,14 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4537,8 +4551,13 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_millis(2));
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 3);
+        let recorded = attempts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4);
+        let f1 = recorded[1].store_id;
+        assert!(matches!(f1, 44 | 45));
+        let f2 = if f1 == 44 { 45 } else { 44 };
         assert_eq!(
-            *attempts.lock().unwrap(),
+            recorded,
             vec![
                 ScanCapturedAttempt {
                     store_id: 41,
@@ -4548,14 +4567,14 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4673,6 +4692,8 @@ mod tests {
         let attempts_hook = attempts.clone();
         let leader_timed_out = Arc::new(AtomicBool::new(false));
         let leader_flag = leader_timed_out.clone();
+        let first_follower = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first_follower_hook = first_follower.clone();
 
         let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
@@ -4685,16 +4706,20 @@ mod tests {
                     return ScanTimeoutTrigger::GrpcDeadlineExceeded.into_scan_result();
                 }
             } else {
-                let err = match (case, store_id) {
-                    (ScanFollowerFailureCase::BusyAdvancesToSecondFollower, 44)
-                    | (ScanFollowerFailureCase::AllBusyRecoversToLeader, 44 | 45) => {
+                let is_first_follower = first_follower_hook
+                    .compare_exchange(0, store_id, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                    || first_follower_hook.load(Ordering::SeqCst) == store_id;
+                let err = match (case, is_first_follower) {
+                    (ScanFollowerFailureCase::BusyAdvancesToSecondFollower, true)
+                    | (ScanFollowerFailureCase::AllBusyRecoversToLeader, _) => {
                         Some(errorpb::Error {
                             server_is_busy: Some(errorpb::ServerIsBusy::default()),
                             ..Default::default()
                         })
                     }
-                    (ScanFollowerFailureCase::NotLeaderAdvancesToSecondFollower, 44)
-                    | (ScanFollowerFailureCase::AllNotLeaderRecoversToLeader, 44 | 45) => {
+                    (ScanFollowerFailureCase::NotLeaderAdvancesToSecondFollower, true)
+                    | (ScanFollowerFailureCase::AllNotLeaderRecoversToLeader, _) => {
                         Some(errorpb::Error {
                             not_leader: Some(errorpb::NotLeader {
                                 region_id: 1,
@@ -4707,7 +4732,7 @@ mod tests {
                             ..Default::default()
                         })
                     }
-                    (ScanFollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower, 44) => {
+                    (ScanFollowerFailureCase::ReadIndexNotReadyAdvancesToSecondFollower, true) => {
                         Some(errorpb::Error {
                             read_index_not_ready: Some(Default::default()),
                             ..Default::default()
@@ -4771,6 +4796,9 @@ mod tests {
             41
         );
 
+        let f1 = first_follower.load(Ordering::SeqCst);
+        assert!(matches!(f1, 44 | 45));
+        let f2 = if f1 == 44 { 45 } else { 44 };
         let expected_attempts = match case {
             ScanFollowerFailureCase::BusyAdvancesToSecondFollower
             | ScanFollowerFailureCase::NotLeaderAdvancesToSecondFollower => vec![
@@ -4782,14 +4810,14 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4805,14 +4833,14 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 0,
@@ -4829,14 +4857,14 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: f1,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 45,
+                    store_id: f2,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,
@@ -4903,8 +4931,12 @@ mod tests {
         let pairs = collect_kv_scanner(&mut scanner).await.unwrap();
         assert_eq!(pairs.len(), 3);
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        let recorded = attempts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        let first_follower = recorded[1].store_id;
+        assert!(matches!(first_follower, 44 | 45));
         assert_eq!(
-            *attempts.lock().unwrap(),
+            recorded,
             vec![
                 ScanCapturedAttempt {
                     store_id: 41,
@@ -4914,7 +4946,7 @@ mod tests {
                     rpc_timeout_ms: 100,
                 },
                 ScanCapturedAttempt {
-                    store_id: 44,
+                    store_id: first_follower,
                     replica_read: true,
                     stale_read: false,
                     deadline_ms: 100,

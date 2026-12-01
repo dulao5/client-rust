@@ -174,8 +174,12 @@ pub(crate) struct SelectedReplica {
 ///    (and it has not been marked `deadline` or `not_leader`, nor is the round a
 ///    `ServerIsBusy(0)` follower probe);
 /// 2. Remaining data-bearing voters (excluding learners and witnesses) whose stores
-///    are not [`Liveness::Unreachable`], in region peer order (with `replica_read = true`
-///    when `is_read_req` is `true` and the cached leader has `flags.deadline` set);
+///    are not [`Liveness::Unreachable`]: during short read-timeout failover
+///    (`in_deadline_failover()`), eligible untried followers (without `not_leader`,
+///    `deadline`, or `server_is_busy` flags) are chosen uniformly at random with
+///    `replica_read = true` (matching client-go's `ReplicaSelectMixedStrategy` fallback in
+///    `nextForReplicaReadLeader`); otherwise they are scanned deterministically in region
+///    peer order with `replica_read = false`;
 /// 3. The cached leader last if its store's liveness is [`Liveness::Unknown`] (and not
 ///    excluded by `deadline`, `not_leader`, or `followers_only_round`).
 ///
@@ -560,6 +564,32 @@ impl ReplicaSelector {
 
         if let Some((idx, Liveness::Reachable)) = leader_liveness {
             return Some(idx);
+        }
+
+        if self.in_deadline_failover() {
+            // Mirror client-go `nextForReplicaReadLeader` (`replica_selector.go:160-165`),
+            // which delegates leader deadline failover to `ReplicaSelectMixedStrategy` so
+            // traffic spreads uniformly across healthy untried followers instead of always
+            // piling onto the first peer in region order.
+            let eligible: Vec<usize> = self
+                .replicas
+                .iter()
+                .enumerate()
+                .filter(|(_, replica)| {
+                    !replica.is_leader
+                        && !replica.attempted_in_round
+                        && !replica.flags.not_leader
+                        && !replica.flags.deadline
+                        && !replica.flags.server_is_busy
+                        && liveness(replica.peer.store_id) != Liveness::Unreachable
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            return match eligible.len() {
+                0 => None,
+                1 => Some(eligible[0]),
+                n => Some(eligible[rand::thread_rng().gen_range(0..n)]),
+            };
         }
 
         for (idx, replica) in self.replicas.iter().enumerate() {
@@ -1035,21 +1065,18 @@ mod tests {
         assert!(selector.leader_has_deadline());
         assert!(selector.has_deadline_error());
 
-        // First follower gets replica_read = true.
+        // First follower gets replica_read = true (selected randomly from eligible followers).
         let f1 = selector.next(|_| Liveness::Reachable).unwrap();
-        assert_eq!(
-            (f1.peer.store_id, f1.is_fallback, f1.replica_read),
-            (44, true, true)
-        );
+        assert!(f1.is_fallback && f1.replica_read);
+        assert!(matches!(f1.peer.store_id, 44 | 45));
 
         // Same-region retries across rounds (e.g. ReadIndexNotReady) advance to the remaining
         // untried followers instead of repeating f1 or falling back prematurely to leader.
         assert!(!selector.begin_round());
         let f2 = selector.next(|_| Liveness::Reachable).unwrap();
-        assert_eq!(
-            (f2.peer.store_id, f2.is_fallback, f2.replica_read),
-            (45, true, true)
-        );
+        assert!(f2.is_fallback && f2.replica_read);
+        assert!(matches!(f2.peer.store_id, 44 | 45));
+        assert_ne!(f1.peer.store_id, f2.peer.store_id);
         assert!(selector.next(|_| Liveness::Reachable).is_none());
 
         // Once all followers are exhausted, clearing deadline restores the leader with replica_read = false.
@@ -1063,6 +1090,54 @@ mod tests {
                 .map(|s| (s.peer.store_id, s.is_fallback, s.replica_read))
                 .collect::<Vec<_>>(),
             vec![(41, false, false), (44, true, false), (45, true, false)]
+        );
+    }
+
+    #[test]
+    fn leader_deadline_failover_randomizes_across_followers() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44, p45], Some(p41));
+
+        let mut saw_44 = false;
+        let mut saw_45 = false;
+        for _ in 0..100 {
+            let mut selector = ReplicaSelector::new(region.clone(), true);
+            assert!(!selector.begin_round());
+            let leader = selector.next(|_| Liveness::Reachable).unwrap();
+            assert_eq!(
+                (
+                    leader.peer.store_id,
+                    leader.is_fallback,
+                    leader.replica_read
+                ),
+                (41, false, false)
+            );
+            selector.on_read_timeout();
+            assert!(selector.in_deadline_failover());
+
+            let f1 = selector.next(|_| Liveness::Reachable).unwrap();
+            assert!(f1.is_fallback);
+            assert!(f1.replica_read);
+            match f1.peer.store_id {
+                44 => saw_44 = true,
+                45 => saw_45 = true,
+                other => panic!("unexpected first failover store_id {other}"),
+            }
+
+            // Marking the first picked follower with deadline advances to the other follower.
+            selector.on_read_timeout();
+            let f2 = selector.next(|_| Liveness::Reachable).unwrap();
+            assert!(f2.is_fallback);
+            assert!(f2.replica_read);
+            let expected_other = if f1.peer.store_id == 44 { 45 } else { 44 };
+            assert_eq!(f2.peer.store_id, expected_other);
+            assert!(selector.next(|_| Liveness::Reachable).is_none());
+        }
+        assert!(
+            saw_44 && saw_45,
+            "expected leader deadline failover to select both followers across 100 trials (saw_44={saw_44}, saw_45={saw_45})"
         );
     }
 
