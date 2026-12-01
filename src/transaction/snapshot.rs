@@ -7,6 +7,7 @@ use crate::BoundRange;
 use crate::KVScanner;
 use crate::Key;
 use crate::KvPair;
+use crate::ReplicaRead;
 use crate::Result;
 use crate::ScanOptions;
 use crate::Scanner;
@@ -128,10 +129,33 @@ impl Snapshot {
         self.transaction.scan_keys_reverse(range, limit).await
     }
 
+    /// Set the replica-read routing policy for subsequent read operations on this snapshot.
+    ///
+    /// Mirrors client-go `KVSnapshot.SetReplicaRead` (`txnsnapshot/snapshot.go:977-981`).
+    pub fn set_replica_read(&mut self, replica_read: ReplicaRead) {
+        self.transaction.set_replica_read(replica_read);
+    }
+
+    /// Return the currently configured replica-read routing policy.
+    pub fn replica_read(&self) -> &ReplicaRead {
+        self.transaction.replica_read()
+    }
+
     /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp: one
     /// coprocessor RPC per region with client-go `SendReqCtx` semantics, for callers that
     /// build and schedule the tasks themselves.
     pub fn cop_sender(&self) -> Result<crate::CopSender> {
         self.transaction.cop_sender()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_exposes_replica_read_accessors() {
+        let _: fn(&mut Snapshot, ReplicaRead) = Snapshot::set_replica_read;
+        let _: fn(&Snapshot) -> &ReplicaRead = Snapshot::replica_read;
     }
 }

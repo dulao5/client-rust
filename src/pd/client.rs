@@ -147,6 +147,12 @@ pub trait PdClient: Send + Sync + 'static {
         Ok(String::new())
     }
 
+    /// The labels of `store_id` (cached in `RegionCache`; reads through to PD on miss).
+    /// Returns an empty list for test doubles that do not track store labels.
+    async fn store_labels(&self, _store_id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
+        Ok(Vec::new())
+    }
+
     /// The lock-resolution state of this cluster client: client-go keeps it per `KVStore` in
     /// its `LockResolver` (resolved-status cache, in-flight region resolves). It lives on the
     /// PD client only because that is what the lock-resolution paths (the `ResolveLock` plan,
@@ -335,6 +341,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 
     async fn store_address(&self, store_id: StoreId) -> Result<String> {
         Ok(self.region_cache.get_store_by_id(store_id).await?.address)
+    }
+
+    async fn store_labels(&self, store_id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
+        self.region_cache.get_store_labels(store_id).await
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {

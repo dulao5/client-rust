@@ -164,6 +164,10 @@ pub use crate::raw::ColumnFamily;
 #[doc(inline)]
 pub use crate::region::RegionVerId;
 #[doc(inline)]
+pub use crate::request::ReplicaRead;
+#[doc(inline)]
+pub use crate::request::ReplicaReadType;
+#[doc(inline)]
 pub use crate::request::RetryOptions;
 #[doc(inline)]
 pub use crate::timestamp::Timestamp;

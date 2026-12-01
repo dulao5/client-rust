@@ -123,6 +123,16 @@ pub struct MockPdClient {
     #[new(default)]
     store_address_hook:
         Option<Arc<dyn Fn(crate::region::StoreId) -> Result<String> + Send + Sync + 'static>>,
+    /// Optional override for `store_labels`.
+    #[new(default)]
+    store_labels_hook: Option<
+        Arc<
+            dyn Fn(crate::region::StoreId) -> Result<Vec<metapb::StoreLabel>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    >,
     /// Optional observer/override for leader cache updates.
     #[new(default)]
     update_leader_hook:
@@ -286,6 +296,15 @@ impl MockPdClient {
         self
     }
 
+    /// Override `store_labels` with a custom hook.
+    pub fn with_store_labels_hook<F>(mut self, hook: F) -> MockPdClient
+    where
+        F: Fn(crate::region::StoreId) -> Result<Vec<metapb::StoreLabel>> + Send + Sync + 'static,
+    {
+        self.store_labels_hook = Some(Arc::new(hook));
+        self
+    }
+
     pub fn with_update_leader_hook<F>(mut self, hook: F) -> MockPdClient
     where
         F: Fn(RegionVerId, metapb::Peer) -> Result<()> + Send + Sync + 'static,
@@ -409,6 +428,22 @@ impl PdClient for MockPdClient {
             return Ok(self.client.addr.clone());
         }
         Ok(format!("store-{store_id}"))
+    }
+
+    async fn store_labels(
+        &self,
+        store_id: crate::region::StoreId,
+    ) -> Result<Vec<metapb::StoreLabel>> {
+        if let Some(hook) = &self.store_labels_hook {
+            return hook(store_id);
+        }
+        let guard = self.stores_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stores) = guard.as_ref() {
+            if let Some((meta, _)) = stores.iter().find(|(meta, _)| meta.id == store_id) {
+                return Ok(meta.labels.clone());
+            }
+        }
+        Ok(Vec::new())
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {

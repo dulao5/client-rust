@@ -184,6 +184,20 @@ impl<C: RetryClientTrait> RegionCache<C> {
         }
     }
 
+    /// Return cached labels for `id`, loading store metadata from PD on cache miss.
+    pub async fn get_store_labels(&self, id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
+        if let Some(labels) = self
+            .store_cache
+            .read()
+            .await
+            .get(&id)
+            .map(|store| store.labels.clone())
+        {
+            return Ok(labels);
+        }
+        Ok(self.read_through_store_by_id(id).await?.labels)
+    }
+
     /// Force read through (query from PD) and update cache
     pub async fn read_through_region_by_key(&self, key: Key) -> Result<RegionWithLeader> {
         let region = timed_load(
@@ -461,6 +475,7 @@ mod test {
     use crate::proto::metapb::{self};
     use crate::region::RegionId;
     use crate::region::RegionWithLeader;
+    use crate::region::StoreId;
     use crate::region_cache::is_valid_tikv_store;
     use crate::Key;
     use crate::Result;
@@ -468,8 +483,10 @@ mod test {
     #[derive(Default)]
     struct MockRetryClient {
         pub regions: Mutex<HashMap<RegionId, RegionWithLeader>>,
+        pub stores: Mutex<HashMap<StoreId, metapb::Store>>,
         pub get_region_count: AtomicU64,
         pub get_prev_region_count: AtomicU64,
+        pub get_store_count: AtomicU64,
     }
 
     #[async_trait]
@@ -530,9 +547,15 @@ mod test {
 
         async fn get_store(
             self: Arc<Self>,
-            _id: crate::region::StoreId,
+            id: crate::region::StoreId,
         ) -> Result<crate::proto::metapb::Store> {
-            todo!()
+            self.get_store_count.fetch_add(1, SeqCst);
+            self.stores
+                .lock()
+                .await
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| Error::StringError("MockRetryClient: store not found".to_owned()))
         }
 
         async fn get_all_stores(self: Arc<Self>) -> Result<Vec<crate::proto::metapb::Store>> {
@@ -904,6 +927,42 @@ mod test {
             "unexpected error: {err:?}"
         );
         assert_eq!(stuck_client.get_region_calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_get_store_labels_caches_store_metadata() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        {
+            let mut stores = retry_client.stores.lock().await;
+            stores.insert(
+                41,
+                metapb::Store {
+                    id: 41,
+                    address: "store-41".to_owned(),
+                    labels: vec![metapb::StoreLabel {
+                        key: "zone".to_owned(),
+                        value: "us-east-1a".to_owned(),
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let cache = RegionCache::new(retry_client.clone());
+        let labels = cache.get_store_labels(41).await?;
+        assert_eq!(
+            labels,
+            vec![metapb::StoreLabel {
+                key: "zone".to_owned(),
+                value: "us-east-1a".to_owned(),
+            }]
+        );
+        assert_eq!(retry_client.get_store_count.load(SeqCst), 1);
+
+        // Repeat lookup reads from RegionCache.store_cache with zero extra PD calls.
+        let cached = cache.get_store_labels(41).await?;
+        assert_eq!(cached, labels);
+        assert_eq!(retry_client.get_store_count.load(SeqCst), 1);
+        Ok(())
     }
 
     #[tokio::test]

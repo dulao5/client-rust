@@ -2,17 +2,128 @@
 
 //! Per-region replica selection for KV requests.
 //!
-//! Mirrors client-go's `replicaSelector` (`internal/locate/replica_selector.go`), currently
-//! implementing Leader mode (RR-2/RR-3): normal leader-first voter fallback (`replica_read = false`)
-//! plus immediate follower failover with `Context.replica_read = true` when a transactional read
-//! hits a configurable short read timeout (`tikv_client_read_timeout`).
+//! Mirrors client-go's `replicaSelector` (`internal/locate/replica_selector.go`), supporting
+//! [`ReplicaReadType::Leader`] (leader-first voter fallback with `replica_read = false`, plus
+//! immediate follower failover with `replica_read = true` on short read timeout) as well as
+//! [`ReplicaReadType::Follower`], [`ReplicaReadType::Mixed`], and [`ReplicaReadType::PreferLeader`]
+//! with optional store-label matching (`ReplicaSelectMixedStrategy` / `calculateScore`).
 
+use std::collections::HashSet;
 use std::fmt;
+
+use rand::Rng;
 
 use crate::proto::metapb;
 use crate::region::RegionWithLeader;
 use crate::region::StoreId;
 use crate::store::Liveness;
+
+/// Replica selection policy for transactional KV reads.
+///
+/// Mirrors client-go `kv.ReplicaReadType` (`kv/store_vars.go:58-71`), excluding `Learner`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReplicaReadType {
+    /// Read from the region leader (default). Falls back to followers with `replica_read = true`
+    /// only after a configurable short read timeout (`tikv_client_read_timeout`).
+    #[default]
+    Leader,
+    /// Prefer follower replicas (`replica_read = true`), falling back to the leader
+    /// (`replica_read = false`) only when all followers are unavailable or exhausted.
+    Follower,
+    /// Read from any healthy voter replica (leader or follower), choosing uniformly at random
+    /// among highest-scoring candidates.
+    Mixed,
+    /// Prefer the region leader when healthy (`replica_read = false`), falling back to
+    /// followers (`replica_read = true`) when the leader is unavailable or busy.
+    PreferLeader,
+}
+
+impl ReplicaReadType {
+    /// Returns `true` when non-leader replicas may be selected for normal reads
+    /// (client-go `ReplicaReadType.IsFollowerRead`).
+    pub fn is_follower_read(self) -> bool {
+        self != ReplicaReadType::Leader
+    }
+}
+
+/// Replica-read configuration for transactional KV reads (`get`, `batch_get`, `scan`, `scanner`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReplicaRead {
+    /// Target replica policy.
+    pub kind: ReplicaReadType,
+    /// Optional store labels that preferred replicas must match (all key-value pairs required).
+    pub match_labels: Vec<metapb::StoreLabel>,
+}
+
+impl Eq for ReplicaRead {}
+
+impl ReplicaRead {
+    /// Read from the region leader only (default).
+    pub fn leader() -> Self {
+        Self {
+            kind: ReplicaReadType::Leader,
+            match_labels: Vec::new(),
+        }
+    }
+
+    /// Read from follower replicas (`replica_read = true`), falling back to the leader
+    /// (`replica_read = false`) only when all followers are unavailable or exhausted.
+    pub fn follower() -> Self {
+        Self {
+            kind: ReplicaReadType::Follower,
+            match_labels: Vec::new(),
+        }
+    }
+
+    /// Read from any healthy voter replica (leader or follower), chosen uniformly at random
+    /// among highest-scoring candidates.
+    pub fn mixed() -> Self {
+        Self {
+            kind: ReplicaReadType::Mixed,
+            match_labels: Vec::new(),
+        }
+    }
+
+    /// Prefer the region leader when healthy (`replica_read = false`), falling back to
+    /// followers (`replica_read = true`) when the leader is unavailable or busy.
+    pub fn prefer_leader() -> Self {
+        Self {
+            kind: ReplicaReadType::PreferLeader,
+            match_labels: Vec::new(),
+        }
+    }
+
+    /// Require preferred stores to match every `(key, value)` entry in `labels`.
+    #[must_use]
+    pub fn with_match_labels(
+        mut self,
+        labels: impl IntoIterator<Item = metapb::StoreLabel>,
+    ) -> Self {
+        self.match_labels = labels.into_iter().collect();
+        self
+    }
+}
+
+// Score bit weights matching client-go `storeSelectionScore` (`replica_selector.go:356-361`).
+const FLAG_NOT_ATTEMPTED: u8 = 1 << 0;
+const FLAG_NORMAL_PEER: u8 = 1 << 1;
+const FLAG_PREFER_LEADER: u8 = 1 << 2;
+const FLAG_LABEL_MATCHES: u8 = 1 << 3;
+const FLAG_NOT_SLOW: u8 = 1 << 4;
+
+/// Returns `true` when `store_labels` contains every `(key, value)` pair in `target_labels`
+/// (including trivially when `target_labels` is empty), matching client-go `Store.IsLabelsMatch`
+/// (`internal/locate/store_cache.go:360-386`).
+pub(crate) fn is_labels_match(
+    store_labels: &[metapb::StoreLabel],
+    target_labels: &[metapb::StoreLabel],
+) -> bool {
+    target_labels.iter().all(|target| {
+        store_labels
+            .iter()
+            .any(|label| label.key == target.key && label.value == target.value)
+    })
+}
 
 /// Per-replica outcome flags accumulated over one region request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +141,7 @@ pub(crate) struct Replica {
     pub(crate) attempts: u32,
     pub(crate) attempted_in_round: bool,
     pub(crate) flags: ReplicaFlags,
+    pub(crate) labels: Vec<metapb::StoreLabel>,
 }
 
 impl Replica {
@@ -40,6 +152,7 @@ impl Replica {
             attempts: 0,
             attempted_in_round: false,
             flags: ReplicaFlags::default(),
+            labels: Vec::new(),
         }
     }
 }
@@ -48,7 +161,7 @@ impl Replica {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SelectedReplica {
     pub(crate) peer: metapb::Peer,
-    /// Whether this target is a fallback voter rather than the cached leader.
+    /// Whether this target is a non-leader voter rather than the cached leader.
     pub(crate) is_fallback: bool,
     /// Whether the request should set `Context.replica_read`.
     pub(crate) replica_read: bool,
@@ -56,7 +169,7 @@ pub(crate) struct SelectedReplica {
 
 /// Selects target replicas across retry rounds of a single region request.
 ///
-/// In Leader mode, each round preserves the candidate order:
+/// In [`ReplicaReadType::Leader`] mode, each round preserves the candidate order:
 /// 1. The cached leader first if its store's liveness is [`Liveness::Reachable`]
 ///    (and it has not been marked `deadline` or `not_leader`, nor is the round a
 ///    `ServerIsBusy(0)` follower probe);
@@ -65,10 +178,16 @@ pub(crate) struct SelectedReplica {
 ///    when `is_read_req` is `true` and the cached leader has `flags.deadline` set);
 /// 3. The cached leader last if its store's liveness is [`Liveness::Unknown`] (and not
 ///    excluded by `deadline`, `not_leader`, or `followers_only_round`).
+///
+/// In [`ReplicaReadType::Follower`], [`ReplicaReadType::Mixed`], and
+/// [`ReplicaReadType::PreferLeader`] modes, candidates are filtered and scored using
+/// client-go's `ReplicaSelectMixedStrategy` / `calculateScore` (`NotSlow > LabelMatches >
+/// PreferLeader > NormalPeer > NotAttempted`) with uniform random tie-breaking.
 #[derive(Clone, Debug)]
 pub(crate) struct ReplicaSelector {
     region: RegionWithLeader,
     is_read_req: bool,
+    replica_read: ReplicaRead,
     replicas: Vec<Replica>,
     leader_idx: Option<usize>,
     current_idx: Option<usize>,
@@ -81,8 +200,24 @@ pub(crate) struct ReplicaSelector {
 impl ReplicaSelector {
     const LEADER_BUSY_PROBE_THRESHOLD: u8 = 2;
 
-    /// Build a selector for `region` in Leader mode.
+    /// Build a selector for `region` in [`ReplicaReadType::Leader`] mode.
     pub(crate) fn new(region: RegionWithLeader, is_read_req: bool) -> Self {
+        Self::new_with_mode(region, is_read_req, ReplicaRead::leader())
+    }
+
+    /// Build a selector for `region` with `replica_read` policy.
+    ///
+    /// Defense-in-depth: non-read requests (`!is_read_req`) always force [`ReplicaRead::leader()`].
+    pub(crate) fn new_with_mode(
+        region: RegionWithLeader,
+        is_read_req: bool,
+        replica_read: ReplicaRead,
+    ) -> Self {
+        let replica_read = if is_read_req {
+            replica_read
+        } else {
+            ReplicaRead::leader()
+        };
         let leader_store_id = region.leader.as_ref().map(|leader| leader.store_id);
         let mut replicas = Vec::with_capacity(region.region.peers.len() + 1);
         let mut leader_idx = None;
@@ -90,7 +225,8 @@ impl ReplicaSelector {
         // A request to an unreachable cached leader cannot wake a cold Raft
         // group. Lazily try each data-bearing voter after the cached leader
         // before invalidating it and going back to PD. Learners and witnesses
-        // cannot campaign and are not useful for cold-region recovery.
+        // cannot campaign and are not useful for cold-region recovery or RR-4
+        // voter reads.
         for peer in &region.region.peers {
             if leader_store_id == Some(peer.store_id) {
                 if leader_idx.is_none() {
@@ -119,6 +255,7 @@ impl ReplicaSelector {
         Self {
             region,
             is_read_req,
+            replica_read,
             replicas,
             leader_idx,
             current_idx: None,
@@ -137,6 +274,39 @@ impl ReplicaSelector {
         self.is_read_req
     }
 
+    pub(crate) fn is_non_leader_mode(&self) -> bool {
+        self.replica_read.kind != ReplicaReadType::Leader
+    }
+
+    /// Whether store labels must be loaded for scoring candidates.
+    pub(crate) fn needs_store_labels(&self) -> bool {
+        self.is_read_req
+            && self.replica_read.kind.is_follower_read()
+            && !self.replica_read.match_labels.is_empty()
+    }
+
+    /// Deduplicated store IDs of all selectable peers in this region.
+    pub(crate) fn store_ids(&self) -> Vec<StoreId> {
+        let mut seen = HashSet::with_capacity(self.replicas.len());
+        let mut ids = Vec::with_capacity(self.replicas.len());
+        for replica in &self.replicas {
+            if seen.insert(replica.peer.store_id) {
+                ids.push(replica.peer.store_id);
+            }
+        }
+        ids
+    }
+
+    /// Populate cached store labels onto each replica in this selector.
+    pub(crate) fn set_store_labels(
+        &mut self,
+        mut lookup: impl FnMut(StoreId) -> Vec<metapb::StoreLabel>,
+    ) {
+        for replica in &mut self.replicas {
+            replica.labels = lookup(replica.peer.store_id);
+        }
+    }
+
     /// Whether the cached leader has `flags.deadline` set from a configurable short read timeout.
     pub(crate) fn leader_has_deadline(&self) -> bool {
         self.leader_idx
@@ -149,32 +319,170 @@ impl ReplicaSelector {
         self.replicas.iter().any(|replica| replica.flags.deadline)
     }
 
-    fn in_deadline_failover(&self) -> bool {
-        self.is_read_req && self.leader_has_deadline()
+    pub(crate) fn in_deadline_failover(&self) -> bool {
+        self.is_read_req && !self.is_non_leader_mode() && self.leader_has_deadline()
     }
 
-    /// Clear `deadline` flags and reset per-round attempt markers so the cached leader can be
-    /// retried with the default timeout (`replica_read = false`) once follower failover has no
-    /// remaining candidates.
+    /// Clear `deadline` flags and reset per-round attempt markers so replicas (and the cached
+    /// leader in Leader mode) can be retried with the default timeout once round 1 exhausts.
     pub(crate) fn clear_deadline_for_retry(&mut self) {
         for replica in &mut self.replicas {
             replica.flags.deadline = false;
+            replica.flags.server_is_busy = false;
             replica.attempted_in_round = false;
         }
         self.current_idx = None;
         self.followers_only_round = false;
     }
 
+    /// Reset per-round attempt markers (`attempted_in_round` and transient `server_is_busy`),
+    /// preserving `not_leader` and `deadline` flags so retries in non-Leader mode can begin a
+    /// fresh round after every replica was tried.
+    pub(crate) fn reset_round(&mut self) {
+        for replica in &mut self.replicas {
+            replica.attempted_in_round = false;
+            replica.flags.server_is_busy = false;
+        }
+        self.current_idx = None;
+        self.followers_only_round = false;
+    }
+
+    /// Returns `true` if `peer` belongs to this selector's region peer list
+    /// (`client-go` `isSamePeer`, `region_cache.go:3176`).
+    pub(crate) fn contains_peer(&self, peer: &metapb::Peer) -> bool {
+        self.replicas
+            .iter()
+            .any(|replica| replica.peer.id == peer.id && replica.peer.store_id == peer.store_id)
+    }
+
+    /// Returns `true` if `hint` belongs to this region, is reachable, and has not already failed
+    /// with `deadline` or `not_leader` in this selector (`client-go` `onNotLeader`,
+    /// `replica_selector.go:486-491`).
+    pub(crate) fn can_switch_to_leader_hint(
+        &self,
+        hint: &metapb::Peer,
+        mut liveness: impl FnMut(StoreId) -> Liveness,
+    ) -> bool {
+        self.replicas
+            .iter()
+            .find(|replica| replica.peer.id == hint.id && replica.peer.store_id == hint.store_id)
+            .is_some_and(|replica| {
+                !replica.flags.deadline
+                    && !replica.flags.not_leader
+                    && liveness(replica.peer.store_id) != Liveness::Unreachable
+            })
+    }
+
+    /// Returns `true` when a follower error (such as `RegionNotFound`) in non-Leader mode can
+    /// safely fall back to the cached leader without invalidating the region cache first
+    /// (`client-go` `onRegionNotFound`, `replica_selector.go:518`).
+    pub(crate) fn can_retry_leader_on_follower_error(
+        &self,
+        mut liveness: impl FnMut(StoreId) -> Liveness,
+    ) -> bool {
+        if !self.is_non_leader_mode() {
+            return false;
+        }
+        let Some(idx) = self.leader_idx else {
+            return false;
+        };
+        let leader = &self.replicas[idx];
+        leader.attempts == 0
+            && !leader.flags.deadline
+            && !leader.flags.not_leader
+            && !leader.flags.server_is_busy
+            && liveness(leader.peer.store_id) != Liveness::Unreachable
+    }
+
+    /// Returns `true` when a `replica_read = true` fallback attempt hit `FlashbackInProgress`
+    /// and the cached leader is eligible to be retried in [`ReplicaReadType::Leader`] mode
+    /// (`client-go` `onFlashbackInProgress`, `replica_selector.go:495-505`).
+    pub(crate) fn can_retry_leader_on_flashback(
+        &self,
+        mut liveness: impl FnMut(StoreId) -> Liveness,
+    ) -> bool {
+        let Some(idx) = self.leader_idx else {
+            return false;
+        };
+        let leader = &self.replicas[idx];
+        !leader.flags.not_leader && liveness(leader.peer.store_id) != Liveness::Unreachable
+    }
+
+    /// Switch this selector to [`ReplicaReadType::Leader`] mode, keeping existing attempt markers
+    /// on already-tried followers while allowing the cached leader (if not disqualified) to be
+    /// tried with `replica_read = false`.
+    pub(crate) fn switch_to_leader_mode(&mut self) {
+        self.replica_read = ReplicaRead::leader();
+        self.followers_only_round = false;
+        if let Some(idx) = self.leader_idx {
+            let leader = &mut self.replicas[idx];
+            if !leader.flags.deadline && !leader.flags.not_leader {
+                leader.attempted_in_round = false;
+            }
+        }
+    }
+
+    /// Update the selector's cached leader to `hint` and switch to [`ReplicaReadType::Leader`]
+    /// mode (`client-go` `onNotLeader` + `updateLeader`, `replica_selector.go:486-491`).
+    ///
+    /// Returns `false` when `hint` is not in the region or is disqualified by `deadline` or
+    /// `not_leader`.
+    pub(crate) fn switch_to_leader_mode_with_hint(&mut self, hint: &metapb::Peer) -> bool {
+        let Some(idx) = self
+            .replicas
+            .iter()
+            .position(|r| r.peer.id == hint.id && r.peer.store_id == hint.store_id)
+        else {
+            return false;
+        };
+        if self.replicas[idx].flags.deadline || self.replicas[idx].flags.not_leader {
+            return false;
+        }
+        let leader_changed = self.leader_idx != Some(idx);
+        self.leader_idx = Some(idx);
+        for (i, replica) in self.replicas.iter_mut().enumerate() {
+            replica.is_leader = i == idx;
+        }
+        let peer = self.replicas[idx].peer.clone();
+        self.region.leader = Some(peer);
+        self.replicas[idx].attempted_in_round = false;
+        self.replicas[idx].flags.server_is_busy = false;
+        if leader_changed {
+            self.busy_leader_peer_id = None;
+            self.busy_count = 0;
+        }
+        self.replica_read = ReplicaRead::leader();
+        self.followers_only_round = false;
+        true
+    }
+
+    /// Returns whether at least one untried candidate remains in the current round.
+    pub(crate) fn has_untried_candidate(
+        &self,
+        mut liveness: impl FnMut(StoreId) -> Liveness,
+    ) -> bool {
+        if self.is_non_leader_mode() {
+            self.replicas
+                .iter()
+                .any(|replica| self.is_mixed_candidate(replica, liveness(replica.peer.store_id)))
+        } else {
+            self.select_next_idx_leader(&mut liveness).is_some()
+        }
+    }
+
     /// Start a new round over the region's peers.
     ///
-    /// Resets per-round attempt markers (unless continuing a short read-timeout follower failover
-    /// across same-region retries such as `ReadIndexNotReady`, so each follower is still tried
-    /// at most once before falling back to the leader) and returns whether this round is the
-    /// one-shot follower probe triggered by consecutive `ServerIsBusy(0)` responses from the
-    /// cached leader.
+    /// In Leader mode (outside short read-timeout failover), resets per-round attempt markers
+    /// and returns whether this round is the one-shot follower probe triggered by consecutive
+    /// `ServerIsBusy(0)` responses from the cached leader.
+    ///
+    /// In non-Leader mode (and during short read-timeout failover), preserves per-round attempt
+    /// markers across same-region retries (such as `ReadIndexNotReady` or `NotLeader(None)`) so
+    /// each untried replica is tried before [`Self::reset_round`] or
+    /// [`Self::clear_deadline_for_retry`] starts a fresh round.
     pub(crate) fn begin_round(&mut self) -> bool {
         self.current_idx = None;
-        if self.in_deadline_failover() {
+        if self.in_deadline_failover() || self.is_non_leader_mode() {
             self.followers_only_round = false;
             return false;
         }
@@ -204,9 +512,16 @@ impl ReplicaSelector {
         &mut self,
         mut liveness: impl FnMut(StoreId) -> Liveness,
     ) -> Option<SelectedReplica> {
-        let idx = self.select_next_idx(&mut liveness)?;
-        let replica_read =
-            self.is_read_req && !self.replicas[idx].is_leader && self.leader_has_deadline();
+        let idx = if self.is_non_leader_mode() {
+            self.select_next_idx_mixed(&mut liveness)?
+        } else {
+            self.select_next_idx_leader(&mut liveness)?
+        };
+        let replica_read = if self.is_non_leader_mode() {
+            self.is_read_req && !self.replicas[idx].is_leader
+        } else {
+            self.is_read_req && !self.replicas[idx].is_leader && self.leader_has_deadline()
+        };
         debug_assert!(!replica_read || self.is_read_req);
         let replica = &mut self.replicas[idx];
         replica.attempted_in_round = true;
@@ -219,7 +534,10 @@ impl ReplicaSelector {
         })
     }
 
-    fn select_next_idx(&self, liveness: &mut impl FnMut(StoreId) -> Liveness) -> Option<usize> {
+    fn select_next_idx_leader(
+        &self,
+        liveness: &mut impl FnMut(StoreId) -> Liveness,
+    ) -> Option<usize> {
         let leader_liveness = if !self.followers_only_round {
             self.leader_idx
                 .map(|idx| (idx, &self.replicas[idx]))
@@ -253,6 +571,70 @@ impl ReplicaSelector {
         None
     }
 
+    fn is_mixed_candidate(&self, replica: &Replica, liveness: Liveness) -> bool {
+        !replica.attempted_in_round
+            && !replica.flags.deadline
+            && !replica.flags.not_leader
+            && liveness != Liveness::Unreachable
+    }
+
+    fn calculate_score(&self, replica: &Replica) -> u8 {
+        let mut score = FLAG_NOT_SLOW;
+        if is_labels_match(&replica.labels, &self.replica_read.match_labels) {
+            score |= FLAG_LABEL_MATCHES;
+        }
+        if replica.is_leader {
+            match self.replica_read.kind {
+                ReplicaReadType::PreferLeader => {
+                    score |= FLAG_PREFER_LEADER;
+                }
+                ReplicaReadType::Mixed => {
+                    if !self.replica_read.match_labels.is_empty() {
+                        // Prefer a label-matching leader over a label-matching follower
+                        // (client-go `calculateScore`, `replica_selector.go:408-414`).
+                        score |= FLAG_PREFER_LEADER;
+                    } else {
+                        score |= FLAG_NORMAL_PEER;
+                    }
+                }
+                ReplicaReadType::Follower => {}
+                ReplicaReadType::Leader => unreachable!("mixed scorer called in Leader mode"),
+            }
+        } else {
+            score |= FLAG_NORMAL_PEER;
+        }
+        if replica.attempts == 0 {
+            score |= FLAG_NOT_ATTEMPTED;
+        }
+        score
+    }
+
+    fn select_next_idx_mixed(
+        &self,
+        liveness: &mut impl FnMut(StoreId) -> Liveness,
+    ) -> Option<usize> {
+        let mut max_score: Option<u8> = None;
+        let mut max_indices = Vec::with_capacity(self.replicas.len());
+        for (idx, replica) in self.replicas.iter().enumerate() {
+            if !self.is_mixed_candidate(replica, liveness(replica.peer.store_id)) {
+                continue;
+            }
+            let score = self.calculate_score(replica);
+            if max_score.is_none_or(|best| score > best) {
+                max_score = Some(score);
+                max_indices.clear();
+                max_indices.push(idx);
+            } else if Some(score) == max_score {
+                max_indices.push(idx);
+            }
+        }
+        match max_indices.len() {
+            0 => None,
+            1 => Some(max_indices[0]),
+            n => Some(max_indices[rand::thread_rng().gen_range(0..n)]),
+        }
+    }
+
     /// Mark the currently selected replica with `not_leader`.
     pub(crate) fn on_not_leader(&mut self) {
         if let Some(idx) = self.current_idx {
@@ -274,9 +656,9 @@ impl ReplicaSelector {
 
     /// Record a `ServerIsBusy` response for the currently selected replica.
     ///
-    /// When the cached leader answers with `estimated_wait_ms == 0`, advances the
-    /// consecutive-busy counter so the next [`Self::begin_round`] can fire the
-    /// one-shot follower probe.
+    /// When the cached leader answers with `estimated_wait_ms == 0` in Leader mode, advances the
+    /// consecutive-busy counter so the next [`Self::begin_round`] can fire the one-shot follower
+    /// probe.
     pub(crate) fn on_server_is_busy(&mut self, estimated_wait_ms: u32) {
         let Some(idx) = self.current_idx else {
             return;
@@ -286,7 +668,7 @@ impl ReplicaSelector {
             replica.flags.server_is_busy = true;
             (replica.peer.id, replica.is_leader)
         };
-        if is_leader {
+        if is_leader && !self.is_non_leader_mode() {
             self.record_leader_busy(peer_id, estimated_wait_ms);
         }
     }
@@ -308,13 +690,14 @@ impl fmt::Display for ReplicaSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ReplicaSelector{{region_id: {}, epoch: {:?}, is_read_req: {}, followers_only_round: {}, busy_count: {}, replicas: [",
+            "ReplicaSelector{{region_id: {}, epoch: {:?}, mode: {:?}, is_read_req: {}, followers_only_round: {}, busy_count: {}, replicas: [",
             self.region.id(),
             self.region
                 .region
                 .region_epoch
                 .as_ref()
                 .map(|epoch| (epoch.conf_ver, epoch.version)),
+            self.replica_read.kind,
             self.is_read_req,
             self.followers_only_round,
             self.busy_count,
@@ -740,6 +1123,213 @@ mod tests {
                 .map(|s| (s.peer.store_id, s.is_fallback, s.replica_read))
                 .collect::<Vec<_>>(),
             vec![(44, true, false), (45, true, false)]
+        );
+    }
+
+    fn label(key: &str, value: &str) -> metapb::StoreLabel {
+        metapb::StoreLabel {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn follower_mode_prefers_followers_then_falls_back_to_leader() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44, p45], Some(p41));
+        let mut selector = ReplicaSelector::new_with_mode(region, true, ReplicaRead::follower());
+
+        assert!(selector.is_non_leader_mode());
+        assert!(!selector.needs_store_labels());
+        assert!(!selector.begin_round());
+        let selected = drain_round(&mut selector, |_| Liveness::Reachable);
+        assert_eq!(selected.len(), 3);
+        let mut followers: Vec<u64> = selected[..2].iter().map(|s| s.peer.store_id).collect();
+        followers.sort_unstable();
+        assert_eq!(followers, vec![44, 45]);
+        assert!(selected[..2]
+            .iter()
+            .all(|s| s.is_fallback && s.replica_read));
+        assert_eq!(
+            (
+                selected[2].peer.store_id,
+                selected[2].is_fallback,
+                selected[2].replica_read
+            ),
+            (41, false, false)
+        );
+    }
+
+    #[test]
+    fn mixed_mode_without_labels_selects_both_leader_and_followers() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44, p45], Some(p41));
+
+        let mut saw_leader = false;
+        let mut saw_follower_44 = false;
+        let mut saw_follower_45 = false;
+        for _ in 0..128 {
+            let mut selector =
+                ReplicaSelector::new_with_mode(region.clone(), true, ReplicaRead::mixed());
+            assert!(!selector.begin_round());
+            let first = selector.next(|_| Liveness::Reachable).unwrap();
+            match first.peer.store_id {
+                41 => {
+                    assert!(!first.is_fallback);
+                    assert!(!first.replica_read);
+                    saw_leader = true;
+                }
+                44 => {
+                    assert!(first.is_fallback);
+                    assert!(first.replica_read);
+                    saw_follower_44 = true;
+                }
+                45 => {
+                    assert!(first.is_fallback);
+                    assert!(first.replica_read);
+                    saw_follower_45 = true;
+                }
+                other => panic!("unexpected store_id {other}"),
+            }
+            if saw_leader && saw_follower_44 && saw_follower_45 {
+                break;
+            }
+        }
+        assert!(saw_leader && saw_follower_44 && saw_follower_45);
+    }
+
+    #[test]
+    fn mixed_mode_with_labels_prefers_matching_leader_then_matching_followers_then_unmatched() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let p46 = peer(4, 46);
+        let region = region_with_peers(vec![p41.clone(), p44, p45, p46], Some(p41));
+
+        let target_labels = vec![label("zone", "z1"), label("rack", "r1")];
+        let labels_by_store = HashMap::from([
+            (41, vec![label("zone", "z1"), label("rack", "r1")]),
+            (44, vec![label("zone", "z1"), label("rack", "r2")]), // partial match only
+            (45, vec![label("zone", "z1"), label("rack", "r1")]),
+            (46, vec![label("zone", "z2"), label("rack", "r1")]),
+        ]);
+
+        let mut selector = ReplicaSelector::new_with_mode(
+            region.clone(),
+            true,
+            ReplicaRead::mixed().with_match_labels(target_labels.clone()),
+        );
+        assert!(selector.needs_store_labels());
+        selector.set_store_labels(|id| labels_by_store.get(&id).cloned().unwrap_or_default());
+
+        let selected = drain_round(&mut selector, |_| Liveness::Reachable);
+        assert_eq!(selected.len(), 4);
+        // Matching leader (41) strictly beats matching follower (45).
+        assert_eq!(
+            (selected[0].peer.store_id, selected[0].replica_read),
+            (41, false)
+        );
+        assert_eq!(
+            (selected[1].peer.store_id, selected[1].replica_read),
+            (45, true)
+        );
+        // Non-matching followers (44, 46) follow only after all matching replicas are exhausted.
+        let mut rest: Vec<u64> = selected[2..].iter().map(|s| s.peer.store_id).collect();
+        rest.sort_unstable();
+        assert_eq!(rest, vec![44, 46]);
+        assert!(selected[2..].iter().all(|s| s.replica_read));
+
+        // When leader does not match labels, matching follower beats non-matching leader.
+        let non_matching_leader_labels = HashMap::from([
+            (41, vec![label("zone", "z2"), label("rack", "r1")]),
+            (45, vec![label("zone", "z1"), label("rack", "r1")]),
+        ]);
+        let mut selector = ReplicaSelector::new_with_mode(
+            region,
+            true,
+            ReplicaRead::prefer_leader().with_match_labels(target_labels),
+        );
+        selector.set_store_labels(|id| {
+            non_matching_leader_labels
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let selected = drain_round(&mut selector, |_| Liveness::Reachable);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|s| (s.peer.store_id, s.replica_read))
+                .collect::<Vec<_>>(),
+            vec![(45, true), (41, false)]
+                .into_iter()
+                .chain(
+                    selected[2..]
+                        .iter()
+                        .map(|s| (s.peer.store_id, s.replica_read))
+                )
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn prefer_leader_and_switch_to_leader_mode_and_non_read_guard() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44.clone(), p45.clone()], Some(p41));
+
+        // PreferLeader selects leader first, then falls back to followers with replica_read = true.
+        let mut selector =
+            ReplicaSelector::new_with_mode(region.clone(), true, ReplicaRead::prefer_leader());
+        let first = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(
+            (first.peer.store_id, first.is_fallback, first.replica_read),
+            (41, false, false)
+        );
+        let second = selector.next(|_| Liveness::Reachable).unwrap();
+        assert!(second.is_fallback && second.replica_read);
+
+        // Follower NotLeader hint updates cached leader in selector and switches to Leader mode.
+        let mut follower_selector =
+            ReplicaSelector::new_with_mode(region.clone(), true, ReplicaRead::follower());
+        let first = follower_selector.next(|_| Liveness::Reachable).unwrap();
+        assert!(first.replica_read);
+        follower_selector.on_not_leader();
+        assert!(!follower_selector.switch_to_leader_mode_with_hint(&first.peer));
+        assert!(!follower_selector.switch_to_leader_mode_with_hint(&peer(99, 999)));
+        let hinted_follower = if first.peer.store_id == p44.store_id {
+            p45.clone()
+        } else {
+            p44.clone()
+        };
+        assert!(follower_selector.switch_to_leader_mode_with_hint(&hinted_follower));
+        assert!(!follower_selector.is_non_leader_mode());
+        let switched = follower_selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(
+            (
+                switched.peer.store_id,
+                switched.is_fallback,
+                switched.replica_read
+            ),
+            (hinted_follower.store_id, false, false)
+        );
+
+        // Non-read requests ignore ReplicaRead::follower() and stay Leader mode.
+        let mut non_read = ReplicaSelector::new_with_mode(region, false, ReplicaRead::follower());
+        assert!(!non_read.is_non_leader_mode());
+        assert!(!non_read.needs_store_labels());
+        let selected = drain_round(&mut non_read, |_| Liveness::Reachable);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|s| (s.peer.store_id, s.replica_read))
+                .collect::<Vec<_>>(),
+            vec![(41, false), (44, false), (45, false)]
         );
     }
 }

@@ -27,6 +27,7 @@ use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::request::Plan;
 use crate::request::PlanBuilder;
+use crate::request::ReplicaRead;
 use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
 use crate::timestamp::TimestampExt;
@@ -335,6 +336,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     .read_lock_hints(hints.clone())
                     // `tikv_client_read_timeout`, per region (snapshot.go:631).
                     .read_timeout(read_timeout, true)
+                    .replica_read(read_ctx.replica_read.clone())
                     // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
                     .resolve_lock_for_read(
                         timestamp,
@@ -837,6 +839,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.timestamp.clone()
     }
 
+    /// Set the replica-read routing policy for subsequent read operations on this transaction.
+    ///
+    /// Mirrors client-go `KVSnapshot.SetReplicaRead` (`txnsnapshot/snapshot.go:977-981`).
+    /// Writes, pessimistic locks, and lock-resolution RPCs always continue to use leader reads.
+    pub fn set_replica_read(&mut self, replica_read: ReplicaRead) {
+        self.options.replica_read = replica_read;
+    }
+
+    /// Return the currently configured replica-read routing policy.
+    pub fn replica_read(&self) -> &ReplicaRead {
+        &self.options.replica_read
+    }
+
     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
     ///
     /// Returns the TTL set on the transaction's locks by TiKV.
@@ -898,6 +913,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     );
                     apply_read_context(&read_ctx, &mut request.context);
                     let plan = PlanBuilder::new(rpc, keyspace, request)
+                        .replica_read(read_ctx.replica_read.clone())
                         .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
                         .lock_region_backoff(retry_options.region_backoff.clone())
                         .retry_multi_region(retry_options.region_backoff)
@@ -1181,6 +1197,7 @@ pub(super) struct OwnedReadContext {
     pub task_id: u64,
     pub resource_group_tag: Vec<u8>,
     pub resource_group_name: String,
+    pub replica_read: ReplicaRead,
 }
 
 impl OwnedReadContext {
@@ -1193,6 +1210,7 @@ impl OwnedReadContext {
             task_id: options.task_id,
             resource_group_tag: options.resource_group_tag.clone(),
             resource_group_name: options.resource_group_name.clone(),
+            replica_read: options.replica_read.clone(),
         }
     }
 }
@@ -1274,6 +1292,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         .read_lock_hints(hints.clone())
         // `tikv_client_read_timeout` (snapshot.go:845).
         .read_timeout(read_timeout, false)
+        .replica_read(read_ctx.replica_read)
         // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
         .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
         // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
@@ -1312,6 +1331,7 @@ async fn get_at_max_ts<PdC: PdClient>(
         let plan = PlanBuilder::new(rpc.clone(), keyspace, request)
             .read_lock_hints(hints.clone())
             .read_timeout(read_timeout.take(), false)
+            .replica_read(read_ctx.replica_read.clone())
             .resolve_lock(
                 Timestamp::from_version(u64::MAX),
                 Backoff::no_backoff(),
@@ -1441,6 +1461,8 @@ pub struct TransactionOptions {
     pub(super) resource_group_tag: Vec<u8>,
     /// Resource group name forwarded in `Context.resource_control_context.resource_group_name`.
     pub(super) resource_group_name: String,
+    /// Replica-read routing policy for transactional reads (`get`, `batch_get`, `scan`, `scanner`).
+    pub(super) replica_read: ReplicaRead,
     /// What to do if the transaction is dropped without an attempt to commit or rollback
     check_level: CheckLevel,
     #[doc(hidden)]
@@ -1476,6 +1498,7 @@ impl TransactionOptions {
             task_id: 0,
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
+            replica_read: ReplicaRead::leader(),
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1497,6 +1520,7 @@ impl TransactionOptions {
             task_id: 0,
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
+            replica_read: ReplicaRead::leader(),
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1611,6 +1635,17 @@ impl TransactionOptions {
     #[must_use]
     pub fn resource_group_name(mut self, name: impl Into<String>) -> TransactionOptions {
         self.resource_group_name = name.into();
+        self
+    }
+
+    /// Configure replica-read routing (`Leader`, `Follower`, `Mixed`, `PreferLeader`, and
+    /// optional store label filters) for this transaction's reads (`get`, `batch_get`, `scan`,
+    /// `scanner`).
+    ///
+    /// Writes, pessimistic locks, and lock-resolution RPCs always use leader reads.
+    #[must_use]
+    pub fn replica_read(mut self, replica_read: ReplicaRead) -> TransactionOptions {
+        self.replica_read = replica_read;
         self
     }
 
@@ -3838,5 +3873,421 @@ mod tests {
                 ]
             );
         }
+    }
+
+    fn rr4_multi_peer_region() -> crate::region::RegionWithLeader {
+        let p41 = crate::proto::metapb::Peer {
+            id: 11,
+            store_id: 41,
+            ..Default::default()
+        };
+        let p44 = crate::proto::metapb::Peer {
+            id: 12,
+            store_id: 44,
+            ..Default::default()
+        };
+        let p45 = crate::proto::metapb::Peer {
+            id: 13,
+            store_id: 45,
+            ..Default::default()
+        };
+        crate::region::RegionWithLeader::new(
+            crate::proto::metapb::Region {
+                id: 1,
+                region_epoch: Some(crate::proto::metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![p41.clone(), p44, p45],
+                ..Default::default()
+            },
+            Some(p41),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rr4_transaction_reads_set_replica_read_and_writes_stay_leader() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct RpcLog {
+            cmd: &'static str,
+            store_id: u64,
+            replica_read: bool,
+            stale_read: bool,
+        }
+
+        let logs = Arc::new(Mutex::new(Vec::<RpcLog>::new()));
+        let logs_hook = Arc::clone(&logs);
+        let region = rr4_multi_peer_region();
+        let region_for_key = region.clone();
+        let region_for_end = region.clone();
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let record = |cmd: &'static str, ctx: Option<&kvrpcpb::Context>| {
+                let ctx = ctx.expect("context");
+                logs_hook.lock().unwrap().push(RpcLog {
+                    cmd,
+                    store_id: ctx.peer.as_ref().expect("peer").store_id,
+                    replica_read: ctx.replica_read,
+                    stale_read: ctx.stale_read,
+                });
+            };
+            if let Some(r) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                record("get", r.context.as_ref());
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"v".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                record("batch_get", r.context.as_ref());
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: r
+                        .keys
+                        .iter()
+                        .map(|k| kvrpcpb::KvPair {
+                            key: k.clone(),
+                            value: b"v".to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                record("scan", r.context.as_ref());
+                return Ok(Box::<kvrpcpb::ScanResponse>::default() as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                record("prewrite", r.context.as_ref());
+                return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::CommitRequest>() {
+                record("commit", r.context.as_ref());
+                return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+                record("pessimistic_lock", r.context.as_ref());
+                return Ok(Box::new(kvrpcpb::PessimisticLockResponse::default()) as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::BatchRollbackRequest>() {
+                record("rollback", r.context.as_ref());
+                return Ok(Box::new(kvrpcpb::BatchRollbackResponse::default()) as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::PessimisticRollbackRequest>() {
+                record("pessimistic_rollback", r.context.as_ref());
+                return Ok(
+                    Box::new(kvrpcpb::PessimisticRollbackResponse::default()) as Box<dyn Any>
+                );
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::TxnHeartBeatRequest>() {
+                record("heartbeat", r.context.as_ref());
+                return Ok(Box::new(kvrpcpb::TxnHeartBeatResponse::default()) as Box<dyn Any>);
+            }
+            unreachable!("unexpected request type")
+        });
+
+        let pd_client = Arc::new(
+            MockPdClient::new(kv)
+                .with_region_for_key_hook(move |_| Ok(region_for_key.clone()))
+                .with_region_for_end_key_hook(move |_| Ok(region_for_end.clone()))
+                .with_store_labels_hook(|store_id| {
+                    let zone = if store_id == 44 { "z1" } else { "z2" };
+                    Ok(vec![crate::proto::metapb::StoreLabel {
+                        key: "zone".to_owned(),
+                        value: zone.to_owned(),
+                    }])
+                }),
+        );
+
+        let mut txn = Transaction::new(
+            Timestamp::from_version(100),
+            Arc::clone(&pd_client),
+            TransactionOptions::new_optimistic()
+                .drop_check(super::CheckLevel::None)
+                .replica_read(crate::ReplicaRead::follower()),
+            Keyspace::Disable,
+        );
+        assert_eq!(txn.replica_read(), &crate::ReplicaRead::follower());
+
+        assert_eq!(txn.get(b"k1".to_vec()).await.unwrap(), Some(b"v".to_vec()));
+        assert!(txn.key_exists(b"k2".to_vec()).await.unwrap());
+        let _: Vec<_> = txn.batch_get(vec![b"k3".to_vec()]).await.unwrap().collect();
+        let _: Vec<_> = txn
+            .scan(b"a".to_vec()..b"z".to_vec(), 4)
+            .await
+            .unwrap()
+            .collect();
+        let _: Vec<_> = txn
+            .scan_keys(b"a".to_vec()..b"z".to_vec(), 4)
+            .await
+            .unwrap()
+            .collect();
+        let _: Vec<_> = txn
+            .scan_reverse(b"a".to_vec()..b"z".to_vec(), 4)
+            .await
+            .unwrap()
+            .collect();
+        let _: Vec<_> = txn
+            .scan_keys_reverse(b"a".to_vec()..b"z".to_vec(), 4)
+            .await
+            .unwrap()
+            .collect();
+
+        // Set Mixed with zone=z1 via set_replica_read: must route to store 44 with replica_read = true.
+        let closest =
+            crate::ReplicaRead::mixed().with_match_labels(vec![crate::proto::metapb::StoreLabel {
+                key: "zone".to_owned(),
+                value: "z1".to_owned(),
+            }]);
+        txn.set_replica_read(closest.clone());
+        assert_eq!(txn.replica_read(), &closest);
+        let _ = txn.get(b"k_closest".to_vec()).await.unwrap();
+
+        // Switch dynamically back to Leader -> must target 41 with replica_read = false.
+        txn.set_replica_read(crate::ReplicaRead::leader());
+        let _ = txn.get(b"k_leader".to_vec()).await.unwrap();
+
+        // Switch back to Follower, then mutate and commit -> Prewrite, Commit, and HeartBeat MUST
+        // all go to leader (41) with replica_read = false!
+        txn.set_replica_read(crate::ReplicaRead::follower());
+        txn.put(b"w1".to_vec(), b"val".to_vec()).await.unwrap();
+        let _ = txn.send_heart_beat().await.unwrap();
+        let _ = txn.commit().await.unwrap();
+
+        // Pessimistic lock & rollback + optimistic rollback with Follower configured stay Leader.
+        let mut ptxn = Transaction::new(
+            Timestamp::from_version(200),
+            Arc::clone(&pd_client),
+            TransactionOptions::new_pessimistic()
+                .drop_check(super::CheckLevel::None)
+                .replica_read(crate::ReplicaRead::follower()),
+            Keyspace::Disable,
+        );
+        ptxn.put(b"p1".to_vec(), b"pv".to_vec()).await.unwrap();
+        ptxn.rollback().await.unwrap();
+
+        // Max-TS point get honors Follower mode.
+        let mut max_txn = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .drop_check(super::CheckLevel::None)
+                .replica_read(crate::ReplicaRead::follower()),
+            Keyspace::Disable,
+        );
+        assert_eq!(
+            max_txn.get(b"k_max".to_vec()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+
+        let recorded = logs.lock().unwrap();
+        // First 7 calls: get, key_exists, batch_get, scan, scan_keys, scan_reverse, scan_keys_reverse
+        for log in &recorded[..7] {
+            assert!(matches!(log.store_id, 44 | 45) && log.replica_read && !log.stale_read);
+        }
+        assert_eq!(
+            recorded[7],
+            RpcLog {
+                cmd: "get",
+                store_id: 44,
+                replica_read: true,
+                stale_read: false,
+            }
+        );
+        assert_eq!(
+            recorded[8],
+            RpcLog {
+                cmd: "get",
+                store_id: 41,
+                replica_read: false,
+                stale_read: false,
+            }
+        );
+        for log in &recorded[9..recorded.len() - 1] {
+            assert!(
+                matches!(
+                    log.cmd,
+                    "heartbeat"
+                        | "prewrite"
+                        | "commit"
+                        | "pessimistic_lock"
+                        | "rollback"
+                        | "pessimistic_rollback"
+                ),
+                "unexpected cmd {log:?}"
+            );
+            assert_eq!(log.store_id, 41);
+            assert!(!log.replica_read);
+            assert!(!log.stale_read);
+        }
+        let max_ts_log = recorded.last().unwrap();
+        assert_eq!(max_ts_log.cmd, "get");
+        assert!(matches!(max_ts_log.store_id, 44 | 45));
+        assert!(max_ts_log.replica_read);
+        assert!(!max_ts_log.stale_read);
+    }
+
+    #[rstest::rstest]
+    #[case(100)]
+    #[case(u64::MAX)]
+    #[tokio::test(start_paused = true)]
+    async fn rr4_follower_key_is_locked_resolves_on_leader_and_retries_as_follower(
+        #[case] start_ts: u64,
+    ) {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct SeenRpc {
+            cmd: &'static str,
+            store_id: u64,
+            replica_read: bool,
+            resolved_locks: Vec<u64>,
+            committed_locks: Vec<u64>,
+        }
+
+        let rpcs = Arc::new(Mutex::new(Vec::<SeenRpc>::new()));
+        let rpcs_hook = Arc::clone(&rpcs);
+        let locked_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let locked_flag = Arc::clone(&locked_once);
+        let bg_locked_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let bg_locked_flag = Arc::clone(&bg_locked_once);
+        let region = rr4_multi_peer_region();
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let push = |cmd: &'static str, ctx: Option<&kvrpcpb::Context>| {
+                let ctx = ctx.expect("context");
+                rpcs_hook.lock().unwrap().push(SeenRpc {
+                    cmd,
+                    store_id: ctx.peer.as_ref().expect("peer").store_id,
+                    replica_read: ctx.replica_read,
+                    resolved_locks: ctx.resolved_locks.clone(),
+                    committed_locks: ctx.committed_locks.clone(),
+                });
+            };
+            if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                push("get", get.context.as_ref());
+                if locked_flag.swap(false, Ordering::SeqCst) {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        error: Some(kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                primary_lock: b"primary".to_vec(),
+                                lock_version: 55,
+                                key: b"k1".to_vec(),
+                                lock_ttl: 5000,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"unlocked".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                push("batch_get", bg.context.as_ref());
+                if bg_locked_flag.swap(false, Ordering::SeqCst) {
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: vec![kvrpcpb::KvPair {
+                            error: Some(kvrpcpb::KeyError {
+                                locked: Some(kvrpcpb::LockInfo {
+                                    primary_lock: b"k2".to_vec(),
+                                    lock_version: 55,
+                                    key: b"k2".to_vec(),
+                                    lock_ttl: 5000,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            key: b"k2".to_vec(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: b"k2".to_vec(),
+                        value: b"bg-unlocked".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(check) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                push("check_txn_status", check.context.as_ref());
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    commit_version: 90,
+                    action: kvrpcpb::Action::NoAction as i32,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(resolve) = req.downcast_ref::<kvrpcpb::ResolveLockRequest>() {
+                push("resolve_lock", resolve.context.as_ref());
+                return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+            }
+            unreachable!("unexpected request type")
+        });
+
+        let pd_client =
+            Arc::new(MockPdClient::new(kv).with_region_for_key_hook(move |_| Ok(region.clone())));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(start_ts),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .drop_check(super::CheckLevel::None)
+                .replica_read(crate::ReplicaRead::follower()),
+            Keyspace::Disable,
+        );
+
+        assert_eq!(
+            txn.get(b"k1".to_vec()).await.unwrap(),
+            Some(b"unlocked".to_vec())
+        );
+        if start_ts != u64::MAX {
+            let pairs: Vec<_> = txn.batch_get(vec![b"k2".to_vec()]).await.unwrap().collect();
+            assert_eq!(
+                pairs,
+                vec![crate::KvPair::new(b"k2".to_vec(), b"bg-unlocked".to_vec())]
+            );
+        }
+
+        // Allow spawned background `ResolveLock` cleanup tasks to finish.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let log = rpcs.lock().unwrap();
+        let get_rpcs: Vec<_> = log.iter().filter(|r| r.cmd == "get").collect();
+        assert_eq!(get_rpcs.len(), 2);
+        assert!(matches!(get_rpcs[0].store_id, 44 | 45) && get_rpcs[0].replica_read);
+        assert!(matches!(get_rpcs[1].store_id, 44 | 45) && get_rpcs[1].replica_read);
+        assert_eq!(get_rpcs[1].committed_locks, vec![55]);
+
+        if start_ts != u64::MAX {
+            let bg_rpcs: Vec<_> = log.iter().filter(|r| r.cmd == "batch_get").collect();
+            assert_eq!(bg_rpcs.len(), 2);
+            assert!(matches!(bg_rpcs[0].store_id, 44 | 45) && bg_rpcs[0].replica_read);
+            assert!(matches!(bg_rpcs[1].store_id, 44 | 45) && bg_rpcs[1].replica_read);
+            assert!(bg_rpcs[1].committed_locks.contains(&55));
+        }
+
+        let resolver_rpcs: Vec<_> = log
+            .iter()
+            .filter(|r| matches!(r.cmd, "check_txn_status" | "resolve_lock"))
+            .collect();
+        assert!(
+            resolver_rpcs.iter().any(|r| r.cmd == "check_txn_status")
+                && resolver_rpcs.iter().any(|r| r.cmd == "resolve_lock"),
+            "expected both CheckTxnStatus and ResolveLock RPCs: {resolver_rpcs:?}"
+        );
+        assert!(
+            resolver_rpcs
+                .iter()
+                .all(|r| r.store_id == 41 && !r.replica_read),
+            "lock resolution RPCs must always target leader with replica_read = false: {resolver_rpcs:?}"
+        );
     }
 }

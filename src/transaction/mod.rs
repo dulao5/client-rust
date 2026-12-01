@@ -8,6 +8,8 @@
 //!
 //! **Warning:** It is not advisable to use both raw and transactional functionality in the same keyspace.
 
+pub use crate::request::ReplicaRead;
+pub use crate::request::ReplicaReadType;
 pub use client::Client;
 pub use client::ProtoLockInfo;
 pub use coprocessor::DEFAULT_COPROCESSOR_TIMEOUT;

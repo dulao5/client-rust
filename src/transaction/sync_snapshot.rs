@@ -1,5 +1,5 @@
 use crate::transaction::sync_client::safe_block_on;
-use crate::{BoundRange, Key, KvPair, Result, Snapshot, Value};
+use crate::{BoundRange, Key, KvPair, ReplicaRead, Result, Snapshot, Value};
 use std::sync::Arc;
 
 /// A synchronous read-only snapshot.
@@ -68,5 +68,26 @@ impl SyncSnapshot {
         limit: u32,
     ) -> Result<impl Iterator<Item = Key>> {
         safe_block_on(&self.runtime, self.inner.scan_keys_reverse(range, limit))
+    }
+
+    /// Set the replica-read routing policy for subsequent read operations on this snapshot.
+    pub fn set_replica_read(&mut self, replica_read: ReplicaRead) {
+        self.inner.set_replica_read(replica_read);
+    }
+
+    /// Return the currently configured replica-read routing policy.
+    pub fn replica_read(&self) -> &ReplicaRead {
+        self.inner.replica_read()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_snapshot_exposes_replica_read_accessors() {
+        let _: fn(&mut SyncSnapshot, ReplicaRead) = SyncSnapshot::set_replica_read;
+        let _: fn(&SyncSnapshot) -> &ReplicaRead = SyncSnapshot::replica_read;
     }
 }

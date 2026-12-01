@@ -22,6 +22,7 @@ use crate::request::NextBatch;
 use crate::request::Plan;
 use crate::request::Process;
 use crate::request::ProcessResponse;
+use crate::request::ReplicaRead;
 use crate::request::ResolveLock;
 use crate::request::RetryableMultiRegion;
 use crate::request::Shardable;
@@ -65,9 +66,23 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 kv_client: None,
                 lock_hints: None,
                 read_timeout: None,
+                replica_read: ReplicaRead::leader(),
             },
             phantom: PhantomData,
         }
+    }
+
+    /// Configure replica-read routing (`Leader`, `Follower`, `Mixed`, `PreferLeader`, and
+    /// optional store label filters) for this request.
+    ///
+    /// Defense-in-depth: non-read requests (`!request.is_read_req()`) always remain in
+    /// [`ReplicaRead::leader()`].
+    #[must_use]
+    pub fn replica_read(mut self, replica_read: ReplicaRead) -> Self {
+        if self.plan.request.is_read_req() {
+            self.plan.replica_read = replica_read;
+        }
+        self
     }
 
     /// Send the current contents of `hints` with every dispatch of this request, retries
