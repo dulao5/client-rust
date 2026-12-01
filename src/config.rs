@@ -31,9 +31,14 @@ pub struct Config {
     /// Number of gRPC connections opened to each TiKV store; requests are spread over them
     /// round-robin (client-go's `grpc-connection-count`, default 4 there).
     pub grpc_connection_count: usize,
-    /// Interval after which an idle HTTP/2 connection sends a keepalive ping to TiKV or PD
-    /// (`Duration::ZERO` disables HTTP/2 keepalive; client-go's `grpc-keepalive-time`,
-    /// default 10 s).
+    /// Interval after which an HTTP/2 connection with at least one active stream sends a
+    /// keepalive ping to TiKV or PD (`Duration::ZERO` disables HTTP/2 keepalive; client-go's
+    /// `grpc-keepalive-time`, default 10 s).
+    ///
+    /// Note: `grpc-go` enforces a 10 s minimum keepalive interval (clamping `0` and smaller
+    /// values to 10 s), and PD's embedded etcd gRPC server enforces `MinTime = 5s` with
+    /// `PermitWithoutStream = false`. `client-rust` passes non-zero durations directly without
+    /// clamping (useful for unit tests) and treats `Duration::ZERO` as disabled.
     pub grpc_keepalive_time: Duration,
     /// How long the client waits for an HTTP/2 keepalive ping acknowledgement before closing
     /// the connection (client-go's `grpc-keepalive-timeout`, default 3 s).
@@ -173,7 +178,14 @@ impl Config {
     /// to TiKV and PD (client-go's `grpc-keepalive-time` and `grpc-keepalive-timeout`, defaults
     /// 10 s and 3 s).
     ///
-    /// Setting `time` to [`Duration::ZERO`] disables HTTP/2 keepalive pings.
+    /// Keepalive pings are only sent when at least one stream is active (matching `client-go`
+    /// `PermitWithoutStream: false`). Setting `time` to [`Duration::ZERO`] disables HTTP/2
+    /// keepalive pings (a `client-rust` extension; `grpc-go`'s `WithKeepaliveParams` clamps
+    /// `0` and values below `10s` to `10s`).
+    ///
+    /// `grpc-go` enforces a 10 s minimum keepalive interval (and PD's etcd gRPC server enforces
+    /// `MinTime = 5s`), whereas `client-rust` allows smaller non-zero intervals (e.g. for
+    /// tests) without silently clamping.
     ///
     /// # Examples
     /// ```rust

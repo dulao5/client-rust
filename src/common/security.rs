@@ -107,11 +107,16 @@ impl SecurityManager {
 
     /// Load optional TLS configuration from CA, client certificate, and private key paths.
     ///
-    /// Empty paths are treated as unset, matching client-go `Security::ToTLSConfig`:
+    /// Empty paths are treated as unset:
     /// - all unset -> plaintext (`!is_tls_enabled()`)
     /// - CA only -> verifies server certificate without client [`Identity`]
     /// - CA + cert + key -> full mutual TLS (mTLS)
     /// - partial client cert/key or client cert/key without CA -> returns an error
+    ///
+    /// Note: rejecting `cert_path` XOR `key_path` or client credentials without `ca_path` is an
+    /// intentional stricter validation than `client-go`'s `Security::ToTLSConfig` (which
+    /// silently ignores partial client credentials or disables TLS when `ClusterSSLCA` is empty).
+    /// `cluster-verify-cn` is not yet supported (`go-gap`).
     pub fn load_optional(
         ca_path: Option<&Path>,
         cert_path: Option<&Path>,
@@ -157,7 +162,16 @@ impl SecurityManager {
     }
 
     /// Configure HTTP/2 keepalive ping interval and acknowledgement timeout on connections
-    /// created by this manager (`Duration::ZERO` disables HTTP/2 keepalive).
+    /// created by this manager.
+    ///
+    /// Keepalive pings are sent only when at least one stream is active (matching `client-go`
+    /// `PermitWithoutStream: false`). Setting `time` to [`Duration::ZERO`] disables HTTP/2
+    /// keepalive pings (a `client-rust` extension; `grpc-go`'s `WithKeepaliveParams` clamps
+    /// `0` and values below `10s` to `10s`).
+    ///
+    /// `grpc-go` enforces a 10 s minimum keepalive interval (and PD's etcd gRPC server enforces
+    /// `MinTime = 5s`), whereas `client-rust` allows smaller non-zero intervals (e.g. for
+    /// tests) without silently clamping.
     #[must_use]
     pub fn with_keepalive(mut self, time: Duration, timeout: Duration) -> Self {
         self.keepalive_time = time;
@@ -290,12 +304,13 @@ impl SecurityManager {
         let mut endpoint = Channel::from_shared(addr)?;
         if !self.keepalive_time.is_zero() {
             // Unix socket TCP keepalive takes integer seconds (0 fails with EINVAL), whereas
-            // HTTP/2 keepalive supports sub-second intervals. Set `keep_alive_while_idle(true)`
-            // to match grpc-go keepalive pings when no streams are active (`PermitWithoutStream`).
+            // HTTP/2 keepalive supports sub-second intervals. Do NOT set `keep_alive_while_idle(true)`:
+            // rely on tonic/hyper's default `false`, matching client-go (`PermitWithoutStream: false`)
+            // and PD's etcd gRPC enforcement policy (`MinTime = 5s`, `PermitWithoutStream = false`),
+            // which otherwise sends `GOAWAY ENHANCE_YOUR_CALM (too_many_pings)` on idle channels.
             endpoint = endpoint
                 .tcp_keepalive(Some(self.keepalive_time.max(Duration::from_secs(1))))
-                .http2_keep_alive_interval(self.keepalive_time)
-                .keep_alive_while_idle(true);
+                .http2_keep_alive_interval(self.keepalive_time);
             if !self.keepalive_timeout.is_zero() {
                 endpoint = endpoint.keep_alive_timeout(self.keepalive_timeout);
             }
@@ -860,17 +875,39 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
     }
 
     #[tokio::test]
-    async fn test_http2_keepalive_wire_behavior_idle_and_disabled() {
-        // 1. Enabled keepalive: sends PING even when idle (0 active streams) and closes if
-        //    unacknowledged within keepalive_timeout.
-        let (addr, server) = spawn_h2_ping_observer(false, Duration::from_millis(400)).await;
+    async fn test_http2_keepalive_wire_behavior_active_idle_and_disabled() {
+        // 1. Idle connection (no active stream) with keepalive enabled: sends 0 HTTP/2 PING
+        //    frames (matches `client-go` `PermitWithoutStream: false` and PD's etcd policy).
+        let (addr, server) = spawn_h2_ping_observer(false, Duration::from_millis(140)).await;
         let mgr = SecurityManager::default()
             .with_keepalive(Duration::from_millis(30), Duration::from_millis(50));
         let _ch = mgr.connect(&addr, |ch| ch).await.unwrap();
         let res = server.await.unwrap();
+        assert_eq!(
+            res.pings_seen, 0,
+            "expected no HTTP/2 PING frames on idle connection without active streams, saw {:?}",
+            res
+        );
+        assert!(
+            !res.closed_by_peer,
+            "idle connection should stay open when no keepalive PINGs are sent: {:?}",
+            res
+        );
+
+        // 2. Active in-flight stream with keepalive enabled and unacknowledged PINGs: sends PING
+        //    and closes the connection once `keep_alive_timeout` elapses.
+        let (addr, server) = spawn_h2_ping_observer(false, Duration::from_millis(400)).await;
+        let mgr = SecurityManager::default()
+            .with_keepalive(Duration::from_millis(30), Duration::from_millis(60));
+        let ch = mgr.connect(&addr, |ch| ch).await.unwrap();
+        let rpc = tokio::spawn(async move {
+            let mut client = TikvClient::new(ch);
+            client.kv_get(kvrpcpb::GetRequest::default()).await
+        });
+        let res = server.await.unwrap();
         assert!(
             res.pings_seen >= 1,
-            "expected at least 1 idle HTTP/2 PING frame, saw {:?}",
+            "expected at least 1 HTTP/2 PING frame on active stream, saw {:?}",
             res
         );
         assert!(
@@ -878,29 +915,43 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
             "expected client to close connection after unacknowledged PING timeout: {:?}",
             res
         );
+        assert!(
+            rpc.await.unwrap().is_err(),
+            "in-flight RPC should fail after keepalive timeout closes connection"
+        );
 
-        // 2. Enabled keepalive with ACKed PINGs: keeps idle connection open across multiple pings.
+        // 3. Active in-flight stream with ACKed PINGs: keeps connection open across multiple pings.
         let (addr, server) = spawn_h2_ping_observer(true, Duration::from_millis(140)).await;
         let mgr = SecurityManager::default()
             .with_keepalive(Duration::from_millis(30), Duration::from_millis(60));
-        let _ch = mgr.connect(&addr, |ch| ch).await.unwrap();
+        let ch = mgr.connect(&addr, |ch| ch).await.unwrap();
+        let rpc = tokio::spawn(async move {
+            let mut client = TikvClient::new(ch);
+            client.kv_get(kvrpcpb::GetRequest::default()).await
+        });
         let res = server.await.unwrap();
         assert!(
             res.pings_seen >= 2,
-            "expected >= 2 periodic idle HTTP/2 PING frames when ACKed, saw {:?}",
+            "expected >= 2 periodic HTTP/2 PING frames on active stream when ACKed, saw {:?}",
             res
         );
         assert!(
             !res.closed_by_peer,
-            "connection should stay open when PINGs are ACKed: {:?}",
+            "connection should stay open while PINGs are ACKed: {:?}",
             res
         );
+        let _ = rpc.await;
 
-        // 3. Disabled keepalive (Duration::ZERO): sends 0 HTTP/2 PING frames while idle.
+        // 4. Disabled keepalive (`Duration::ZERO`): sends 0 HTTP/2 PING frames even with an
+        //    active in-flight stream.
         let (addr, server) = spawn_h2_ping_observer(false, Duration::from_millis(120)).await;
         let mgr =
             SecurityManager::default().with_keepalive(Duration::ZERO, Duration::from_millis(30));
-        let _ch = mgr.connect(&addr, |ch| ch).await.unwrap();
+        let ch = mgr.connect(&addr, |ch| ch).await.unwrap();
+        let rpc = tokio::spawn(async move {
+            let mut client = TikvClient::new(ch);
+            client.kv_get(kvrpcpb::GetRequest::default()).await
+        });
         let res = server.await.unwrap();
         assert_eq!(
             res.pings_seen, 0,
@@ -912,5 +963,6 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
             "connection should stay open when HTTP/2 keepalive is disabled: {:?}",
             res
         );
+        let _ = rpc.await;
     }
 }
