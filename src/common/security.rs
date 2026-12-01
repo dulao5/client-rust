@@ -398,11 +398,12 @@ mod linux_tcp_user_timeout {
             connect_timeout: Option<Duration>,
             tcp_user_timeout: Option<Duration>,
         ) -> Self {
-            // Mirror `tonic::transport::Endpoint::connect` defaults so DNS resolution,
-            // non-HTTP URI handling (`https://`), TCP keepalive, and connect timeout match.
+            // Mirror `tonic::transport::Endpoint::connect` defaults (`tcp_nodelay = true`, matching
+            // Go's `net.Dial` default) so DNS resolution, non-HTTP URI handling (`https://`),
+            // TCP_NODELAY, TCP keepalive, and connect timeout match.
             let mut inner = HttpConnector::new();
             inner.enforce_http(false);
-            inner.set_nodelay(false);
+            inner.set_nodelay(true);
             inner.set_keepalive(tcp_keepalive);
             inner.set_connect_timeout(connect_timeout);
             Self {
@@ -1145,7 +1146,8 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
 
         let uri: tonic::transport::Uri = format!("http://{addr}").parse().unwrap();
 
-        // 1. Default keepalive timeout (3 s) sets kernel TCP_USER_TIMEOUT = 3000 ms.
+        // 1. Default keepalive timeout (3 s) sets kernel TCP_USER_TIMEOUT = 3000 ms and
+        //    preserves tonic/Go's TCP_NODELAY = true default.
         let mut conn_3s = TcpUserTimeoutConnector::new(
             Some(DEFAULT_GRPC_KEEPALIVE_TIME),
             Some(Duration::from_secs(5)),
@@ -1153,6 +1155,10 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
         );
         future::poll_fn(|cx| conn_3s.poll_ready(cx)).await.unwrap();
         let io_3s = conn_3s.call(uri.clone()).await.unwrap();
+        assert!(
+            io_3s.inner().nodelay().unwrap(),
+            "TCP_NODELAY must remain enabled to match tonic::Endpoint and Go net.Dial defaults"
+        );
         assert_eq!(
             socket2::SockRef::from(io_3s.inner())
                 .tcp_user_timeout()
