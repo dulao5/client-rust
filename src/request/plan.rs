@@ -52,6 +52,7 @@ use crate::Error;
 use crate::Result;
 
 use super::keyspace::Keyspace;
+use super::replica::ReplicaSelector;
 
 /// A plan for how to execute a request. A user builds up a plan with various
 /// options, then exectutes it.
@@ -365,37 +366,6 @@ enum CandidateRoundResult<R> {
     OtherError(Error),
 }
 
-#[derive(Default)]
-struct CandidateState {
-    busy_leader_peer_id: Option<u64>,
-    busy_count: u8,
-    follower_probe_done: bool,
-}
-
-impl CandidateState {
-    const LEADER_BUSY_PROBE_THRESHOLD: u8 = 2;
-
-    fn record_leader_busy(&mut self, peer_id: u64, estimated_wait_ms: u32) {
-        if estimated_wait_ms != 0 || self.follower_probe_done {
-            return;
-        }
-        if self.busy_leader_peer_id != Some(peer_id) {
-            self.busy_leader_peer_id = Some(peer_id);
-            self.busy_count = 0;
-        }
-        self.busy_count = self.busy_count.saturating_add(1);
-    }
-
-    fn take_follower_probe(&mut self) -> bool {
-        if !self.follower_probe_done && self.busy_count >= Self::LEADER_BUSY_PROBE_THRESHOLD {
-            self.follower_probe_done = true;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 struct RetryContext<PdC> {
     pd_client: Arc<PdC>,
     permits: Arc<Semaphore>,
@@ -430,7 +400,7 @@ enum ShardStep<P, R> {
     Again {
         plan: P,
         backoff: Backoff,
-        candidate_state: CandidateState,
+        selector: ReplicaSelector,
     },
 }
 
@@ -474,43 +444,6 @@ pub(crate) fn grpc_error_action(error: &Error) -> GrpcErrorAction {
     }
 }
 
-/// The peers to try for one round, in order.
-///
-/// Store liveness (client-go `isLeaderCandidate`, internal/locate/replica_selector.go:233-248,
-/// and `ReplicaSelectMixedStrategy.isCandidate`, :320-323): a peer on a store known to be
-/// unreachable is not tried at all, and a leader whose liveness is unknown is tried after the
-/// followers rather than first. With every store reachable the order is unchanged.
-fn region_request_candidates(
-    region: &RegionWithLeader,
-    followers_only: bool,
-    liveness: impl Fn(StoreId) -> Liveness,
-) -> Vec<&metapb::Peer> {
-    let leader_store_id = region.leader.as_ref().map(|leader| leader.store_id);
-    let leader = region
-        .leader
-        .as_ref()
-        .filter(|_| !followers_only)
-        .map(|leader| (leader, liveness(leader.store_id)));
-    // A request to an unreachable cached leader cannot wake a cold Raft
-    // group. Lazily try each data-bearing voter after the cached leader
-    // before invalidating it and going back to PD. Learners and witnesses
-    // cannot campaign and are not useful for cold-region recovery.
-    let followers = region.region.peers.iter().filter(|peer| {
-        !peer.is_witness
-            && peer.role != metapb::PeerRole::Learner as i32
-            && leader_store_id != Some(peer.store_id)
-            && liveness(peer.store_id) != Liveness::Unreachable
-    });
-    let leader_first = leader.filter(|(_, l)| *l == Liveness::Reachable);
-    let leader_last = leader.filter(|(_, l)| *l == Liveness::Unknown);
-    leader_first
-        .map(|(peer, _)| peer)
-        .into_iter()
-        .chain(followers)
-        .chain(leader_last.map(|(peer, _)| peer))
-        .collect()
-}
-
 /// After a connection-level failure to a store, check its liveness (client-go `onSendFail` →
 /// `replicaSelector.onSendFailure` → `checkLiveness`, internal/locate/region_request.go:1663,
 /// replica_selector.go:616): an unreachable store is skipped by later rounds until its
@@ -530,7 +463,7 @@ pub(crate) async fn check_store_liveness<PdC: PdClient>(pd_client: &Arc<PdC>, st
 /// one target per attempt instead of `RetryableMultiRegion`'s round over the peers.
 ///
 /// With the cached leader's store reachable (or liveness not tracked, or no leader cached),
-/// `region` itself. Otherwise the first of [`region_request_candidates`]: a voter on a store
+/// `region` itself. Otherwise the first candidate of [`ReplicaSelector`]: a voter on a store
 /// not known to be unreachable, as the leader of the returned region, so the request is sent
 /// to it as a normal leader request — client-go `nextForReplicaReadLeader` falls back from a
 /// non-candidate leader (`isLeaderCandidate`) to `ReplicaSelectMixedStrategy`
@@ -547,9 +480,8 @@ pub(crate) fn liveness_target<PdC: PdClient>(
     if store_liveness.get(leader.store_id) == Liveness::Reachable {
         return Some(region.clone());
     }
-    let peer = region_request_candidates(region, false, |store_id| store_liveness.get(store_id))
-        .first()
-        .map(|peer| (*peer).clone())?;
+    let mut selector = ReplicaSelector::new(region.clone());
+    let peer = selector.next(|store_id| store_liveness.get(store_id))?.peer;
     debug!(
         region:? = region.ver_id(),
         leader_store_id = leader.store_id,
@@ -621,9 +553,8 @@ where
             let result = Box::pin(Self::single_shard_handler(
                 context.clone(),
                 plan,
-                region,
+                ReplicaSelector::new(region),
                 backoff,
-                CandidateState::default(),
             ))
             .await;
             return Self::merge_shard_results(&context, vec![result]);
@@ -657,9 +588,8 @@ where
                     Self::single_shard_handler(
                         shard_context,
                         clone,
-                        region,
+                        ReplicaSelector::new(region),
                         backoff,
-                        CandidateState::default(),
                     )
                     .await,
                 )
@@ -717,11 +647,10 @@ where
         plan: &mut P,
         region: &RegionWithLeader,
         peer: &metapb::Peer,
-        original_leader_store_id: Option<StoreId>,
+        is_fallback: bool,
         permits: &Semaphore,
         terminal_on_dispatch_error: bool,
     ) -> CandidateRoundResult<P::Result> {
-        let is_fallback = original_leader_store_id != Some(peer.store_id);
         let mut candidate_region = region.clone();
         candidate_region.leader = Some(peer.clone());
 
@@ -809,29 +738,33 @@ where
     async fn execute_candidate_round(
         pd_client: &Arc<PdC>,
         plan: &mut P,
-        region: &RegionWithLeader,
+        selector: &mut ReplicaSelector,
         permits: &Semaphore,
         terminal_on_dispatch_error: bool,
-        followers_only: bool,
     ) -> CandidateRoundResult<P::Result> {
-        let original_leader_store_id = region.leader.as_ref().map(|peer| peer.store_id);
+        let region = selector.region().clone();
+        let followers_only = selector.begin_round();
         let mut last_map_region_to_store_error = None;
         let mut last_routing_error = None;
         let mut invalidate_region = false;
         let mut saw_fallback_not_leader = false;
         let mut last_server_busy_response = None;
 
-        let store_liveness = pd_client.store_liveness();
-        let candidates = region_request_candidates(region, followers_only, |store_id| {
-            store_liveness.map_or(Liveness::Reachable, |l| l.get(store_id))
-        });
-        for peer in candidates {
+        while let Some(target) = selector.next(|store_id| {
+            pd_client
+                .store_liveness()
+                .map_or(Liveness::Reachable, |l| l.get(store_id))
+        }) {
+            assert!(
+                !target.replica_read,
+                "RR-2 only dispatches leader-mode requests"
+            );
             match Self::execute_candidate(
                 pd_client,
                 plan,
-                region,
-                peer,
-                original_leader_store_id,
+                &region,
+                &target.peer,
+                target.is_fallback,
                 permits,
                 terminal_on_dispatch_error,
             )
@@ -847,6 +780,9 @@ where
                     error,
                     invalidate_region: candidate_invalidates_region,
                 } => {
+                    if !candidate_invalidates_region && plan.sent_with_read_timeout() {
+                        selector.on_read_timeout();
+                    }
                     // Preserve the fact that at least one mapped candidate had
                     // a transport routing failure. A later mapping failure must
                     // not hide the need to reload an exhausted Region route.
@@ -854,6 +790,7 @@ where
                     last_routing_error = Some(error);
                 }
                 CandidateRoundResult::Response(response) if response.is_fallback_not_leader() => {
+                    selector.on_not_leader();
                     // A follower hint is unnecessary for the three-replica
                     // cold-region path: keep walking the Region's voters. A
                     // real new leader will accept its normal (non-replica-read)
@@ -861,6 +798,12 @@ where
                     saw_fallback_not_leader = true;
                 }
                 CandidateRoundResult::Response(response) if response.is_fallback_server_busy() => {
+                    let estimated_wait_ms = response
+                        .region_error
+                        .as_ref()
+                        .and_then(|err| err.server_is_busy.as_ref())
+                        .map_or(0, |busy| busy.estimated_wait_ms);
+                    selector.on_server_is_busy(estimated_wait_ms);
                     // A follower probe can itself be rejected at the read-pool
                     // entrance. Keep trying other voters before restoring the
                     // cached leader.
@@ -872,6 +815,12 @@ where
                 response @ CandidateRoundResult::Response(_) => return response,
             }
         }
+
+        debug!(
+            region:? = region.ver_id(),
+            selector:% = selector;
+            "replica selector exhausted candidates in round"
+        );
 
         if invalidate_region {
             // A transport failure means the cached Region route may be stale.
@@ -937,7 +886,7 @@ where
     async fn backoff_same_region(
         plan: P,
         mut backoff: Backoff,
-        candidate_state: CandidateState,
+        selector: ReplicaSelector,
         error: Error,
         backoff_type: BackoffType,
     ) -> ShardStep<P, <Self as Plan>::Result> {
@@ -945,7 +894,7 @@ where
             Ok(()) => ShardStep::Again {
                 plan,
                 backoff,
-                candidate_state,
+                selector,
             },
             Err(err) => ShardStep::Done(Err(err)),
         }
@@ -963,29 +912,20 @@ where
     async fn single_shard_handler(
         context: RetryContext<PdC>,
         mut plan: P,
-        region: RegionWithLeader,
+        mut selector: ReplicaSelector,
         mut backoff: Backoff,
-        mut candidate_state: CandidateState,
     ) -> Result<<Self as Plan>::Result> {
         loop {
-            match Self::single_shard_attempt(
-                context.clone(),
-                plan,
-                region.clone(),
-                backoff,
-                candidate_state,
-            )
-            .await
-            {
+            match Self::single_shard_attempt(context.clone(), plan, selector, backoff).await {
                 ShardStep::Done(result) => return result,
                 ShardStep::Again {
                     plan: p,
                     backoff: b,
-                    candidate_state: c,
+                    selector: s,
                 } => {
                     plan = p;
                     backoff = b;
-                    candidate_state = c;
+                    selector = s;
                 }
             }
         }
@@ -996,12 +936,11 @@ where
     async fn single_shard_attempt(
         context: RetryContext<PdC>,
         mut plan: P,
-        region: RegionWithLeader,
+        mut selector: ReplicaSelector,
         backoff: Backoff,
-        mut candidate_state: CandidateState,
     ) -> ShardStep<P, <Self as Plan>::Result> {
-        let region_ver_id = region.ver_id();
-        let store_id = region.get_store_id().ok();
+        let region_ver_id = selector.region().ver_id();
+        let store_id = selector.region().get_store_id().ok();
         debug!(
             plan = plan.label(),
             region:? = region_ver_id,
@@ -1009,23 +948,23 @@ where
             "single_shard_handler"
         );
 
-        let followers_only = candidate_state.take_follower_probe();
-        let response = match Self::execute_candidate_round(
+        let round_result = Self::execute_candidate_round(
             &context.pd_client,
             &mut plan,
-            &region,
+            &mut selector,
             &context.permits,
             context.terminal_on_dispatch_error,
-            followers_only,
         )
-        .await
-        {
+        .await;
+        let followers_only = selector.is_followers_only_round();
+
+        let response = match round_result {
             CandidateRoundResult::Response(response) => *response,
             CandidateRoundResult::MapRegionToStoreError(error) if followers_only => {
                 return Self::backoff_same_region(
                     plan,
                     backoff,
-                    candidate_state,
+                    selector,
                     error,
                     BackoffType::TikvRpc,
                 )
@@ -1052,14 +991,14 @@ where
                 return ShardStep::Again {
                     plan,
                     backoff,
-                    candidate_state,
+                    selector,
                 };
             }
             CandidateRoundResult::RoutingError { error, .. } if followers_only => {
                 return Self::backoff_same_region(
                     plan,
                     backoff,
-                    candidate_state,
+                    selector,
                     error,
                     BackoffType::TikvRpc,
                 )
@@ -1084,28 +1023,18 @@ where
             }
         };
 
-        Self::handle_candidate_response(
-            context,
-            plan,
-            region,
-            backoff,
-            candidate_state,
-            followers_only,
-            response,
-        )
-        .await
+        Self::handle_candidate_response(context, plan, backoff, selector, response).await
     }
 
     async fn handle_candidate_response(
         context: RetryContext<PdC>,
         plan: P,
-        region: RegionWithLeader,
         mut backoff: Backoff,
-        candidate_state: CandidateState,
-        followers_only: bool,
+        mut selector: ReplicaSelector,
         response: CandidateResponse<P::Result>,
     ) -> ShardStep<P, <Self as Plan>::Result> {
-        let region_ver_id = region.ver_id();
+        let region_ver_id = selector.region().ver_id();
+        let followers_only = selector.is_followers_only_round();
         let fallback_leader = response.accepted_fallback_leader();
         Self::update_leader_after_fallback(&context.pd_client, &region_ver_id, fallback_leader)
             .await;
@@ -1125,6 +1054,10 @@ where
             return ShardStep::Done(Ok(vec![Ok(response)]));
         };
 
+        if error.not_leader.is_some() {
+            selector.on_not_leader();
+        }
+
         if let Some(server_is_busy) = error.server_is_busy.as_ref() {
             // TiKV gave up at the deadline of an attempt sent with `tikv_client_read_timeout`:
             // retry at once with the default timeout, without backing off (client-go
@@ -1133,25 +1066,25 @@ where
             if server_is_busy.reason.contains("deadline is exceeded")
                 && plan.sent_with_read_timeout()
             {
+                selector.on_read_timeout();
                 return ShardStep::Again {
                     plan,
                     backoff,
-                    candidate_state,
+                    selector,
                 };
             }
-            if !used_fallback && server_is_busy.estimated_wait_ms == 0 {
-                let mut candidate_state = candidate_state;
-                if let Some(peer) = region_store.region_with_leader.leader.as_ref() {
-                    candidate_state.record_leader_busy(peer.id, server_is_busy.estimated_wait_ms);
+            if !used_fallback {
+                selector.on_server_is_busy(server_is_busy.estimated_wait_ms);
+                if server_is_busy.estimated_wait_ms == 0 {
+                    return Self::backoff_same_region(
+                        plan,
+                        backoff,
+                        selector,
+                        Error::RegionError(Box::new(error)),
+                        BackoffType::ServerBusy,
+                    )
+                    .await;
                 }
-                return Self::backoff_same_region(
-                    plan,
-                    backoff,
-                    candidate_state,
-                    Error::RegionError(Box::new(error)),
-                    BackoffType::ServerBusy,
-                )
-                .await;
             }
 
             if followers_only {
@@ -1160,7 +1093,7 @@ where
                 return Self::backoff_same_region(
                     plan,
                     backoff,
-                    candidate_state,
+                    selector,
                     Error::RegionError(Box::new(error)),
                     BackoffType::ServerBusy,
                 )
@@ -1195,7 +1128,7 @@ where
                 Ok(()) => ShardStep::Again {
                     plan,
                     backoff,
-                    candidate_state,
+                    selector,
                 },
                 Err(err) => ShardStep::Done(Err(err)),
             };
@@ -1205,7 +1138,7 @@ where
             Self::handle_region_response(
                 context,
                 plan,
-                region.ver_id(),
+                region_ver_id,
                 region_store,
                 backoff,
                 error,
@@ -2220,20 +2153,20 @@ mod test {
 
     #[test]
     fn server_busy_probe_counts_only_zero_wait_for_the_same_leader() {
-        let mut state = CandidateState::default();
-        state.record_leader_busy(1, 0);
-        state.record_leader_busy(1, 10);
-        assert!(!state.take_follower_probe());
+        let mut selector = ReplicaSelector::new(MockPdClient::region1());
+        selector.record_leader_busy(1, 0);
+        selector.record_leader_busy(1, 10);
+        assert!(!selector.begin_round());
 
-        state.record_leader_busy(1, 0);
-        assert!(state.take_follower_probe());
-        assert!(!state.take_follower_probe(), "the probe is one-shot");
+        selector.record_leader_busy(1, 0);
+        assert!(selector.begin_round());
+        assert!(!selector.begin_round(), "the probe is one-shot");
 
-        let mut state = CandidateState::default();
-        state.record_leader_busy(1, 0);
-        state.record_leader_busy(2, 0);
+        let mut selector = ReplicaSelector::new(MockPdClient::region1());
+        selector.record_leader_busy(1, 0);
+        selector.record_leader_busy(2, 0);
         assert!(
-            !state.take_follower_probe(),
+            !selector.begin_round(),
             "a new leader must not inherit the old leader's busy count"
         );
     }

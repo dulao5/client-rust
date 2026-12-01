@@ -40,6 +40,7 @@ use crate::transaction::HasLocks;
 mod keyspace;
 pub mod plan;
 mod plan_builder;
+pub(crate) mod replica;
 mod shard;
 
 /// Abstracts any request sent to a TiKV server.
