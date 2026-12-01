@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use log::debug;
+use log::info;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
 
@@ -25,6 +26,54 @@ use crate::Key;
 use crate::Result;
 
 const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
+
+/// Outcome of handling an `EpochNotMatch` error's `current_regions` against the local cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochNotMatchOutcome {
+    /// Cache was updated (or already held the current epoch) from `current_regions`; retry
+    /// immediately without backoff or PD lookups.
+    Updated,
+    /// TiKV reported an older epoch for `ver_id.id` than our cached `ver_id`; preserve the cache
+    /// and back off `BoRegionMiss`.
+    TikvBehind,
+    /// `current_regions` was empty, invalid, or carried no newer region; `ver_id` was invalidated
+    /// and caller should back off `BoRegionMiss`.
+    Invalidated,
+}
+
+/// Returns `true` when `current_regions` contains a region with `id == ver_id.id` whose epoch is
+/// older than `ver_id` (`conf_ver < ver_id.conf_ver || version < ver_id.ver`), meaning TiKV has
+/// not yet applied a conf change/split/merge that our cache already knows.
+pub(crate) fn is_tikv_behind(ver_id: &RegionVerId, current_regions: &[metapb::Region]) -> bool {
+    current_regions.iter().any(|meta| {
+        if meta.id != ver_id.id {
+            return false;
+        }
+        let (conf_ver, version) = meta
+            .region_epoch
+            .as_ref()
+            .map_or((0, 0), |epoch| (epoch.conf_ver, epoch.version));
+        conf_ver < ver_id.conf_ver || version < ver_id.ver
+    })
+}
+
+fn select_initial_leader_peer(
+    peers: &[metapb::Peer],
+    responding_store_id: Option<StoreId>,
+) -> Option<metapb::Peer> {
+    let is_electable =
+        |peer: &&metapb::Peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32;
+    if let Some(store_id) = responding_store_id {
+        if let Some(peer) = peers
+            .iter()
+            .filter(is_electable)
+            .find(|peer| peer.store_id == store_id)
+        {
+            return Some(peer.clone());
+        }
+    }
+    peers.iter().find(is_electable).cloned()
+}
 
 struct RegionCacheMap {
     /// RegionVerID -> Region. It stores the concrete region caches.
@@ -51,6 +100,96 @@ impl RegionCacheMap {
             id_to_ver_id: HashMap::new(),
             on_my_way_id: HashMap::new(),
         }
+    }
+
+    fn invalidate_region(&mut self, ver_id: &RegionVerId) {
+        if let Some(region) = self.ver_id_to_region.remove(ver_id) {
+            self.id_to_ver_id.remove(&region.id());
+            self.key_to_ver_id.remove(&region.start_key());
+            metrics::region_cache(RegionCacheOp::InvalidateRegionFromCache, true);
+            debug!(region:? = ver_id; "invalidated region cache entry");
+        }
+    }
+
+    fn insert_region(&mut self, region: RegionWithLeader, preserve_existing_leader: bool) -> bool {
+        let new_ver = region.ver_id();
+        if let Some(old_ver) = self.id_to_ver_id.get(&region.id()) {
+            if old_ver.ver > new_ver.ver || old_ver.conf_ver > new_ver.conf_ver {
+                debug!(
+                    region_id = region.id(),
+                    cached_ver:? = old_ver,
+                    incoming_ver:? = new_ver;
+                    "skipping stale region insert for region id"
+                );
+                return false;
+            }
+            if preserve_existing_leader && old_ver == &new_ver {
+                if let Some(existing) = self.ver_id_to_region.get(old_ver) {
+                    if existing.leader.is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let end_key = region.end_key();
+        let mut to_be_removed: HashSet<RegionVerId> = HashSet::new();
+
+        if let Some(ver_id) = self.id_to_ver_id.get(&region.id()) {
+            to_be_removed.insert(ver_id.clone());
+        }
+
+        let mut search_range = if end_key.is_empty() {
+            self.key_to_ver_id.range::<Key, _>(..)
+        } else {
+            self.key_to_ver_id.range::<Key, _>(..end_key)
+        };
+        while let Some((_, ver_id_in_cache)) = search_range.next_back() {
+            let region_in_cache = self.ver_id_to_region.get(ver_id_in_cache).unwrap();
+            let cache_ver = region_in_cache.ver_id();
+            // Empty `end_key` represents +infinity in TiKV region ranges.
+            if region_in_cache.region.end_key.is_empty()
+                || region_in_cache.region.end_key > region.region.start_key
+            {
+                if cache_ver.ver > new_ver.ver {
+                    debug!(
+                        region_id = region.id(),
+                        cached_ver:? = cache_ver,
+                        incoming_ver:? = new_ver;
+                        "skipping stale region insert overlapping newer cached region"
+                    );
+                    return false;
+                }
+                to_be_removed.insert(ver_id_in_cache.clone());
+            } else {
+                break;
+            }
+        }
+
+        if let Some(ver_at_start) = self.key_to_ver_id.get(&region.start_key()) {
+            if ver_at_start.ver > new_ver.ver {
+                debug!(
+                    region_id = region.id(),
+                    cached_ver:? = ver_at_start,
+                    incoming_ver:? = new_ver;
+                    "skipping stale region insert at matching start key"
+                );
+                return false;
+            }
+            to_be_removed.insert(ver_at_start.clone());
+        }
+
+        for ver_id in to_be_removed {
+            if let Some(region_to_remove) = self.ver_id_to_region.remove(&ver_id) {
+                self.key_to_ver_id.remove(&region_to_remove.start_key());
+                self.id_to_ver_id.remove(&region_to_remove.id());
+            }
+        }
+        self.key_to_ver_id
+            .insert(region.start_key(), new_ver.clone());
+        self.id_to_ver_id.insert(region.id(), new_ver.clone());
+        self.ver_id_to_region.insert(new_ver, region);
+        true
     }
 }
 
@@ -327,45 +466,8 @@ impl<C: RetryClientTrait> RegionCache<C> {
     }
 
     pub async fn add_region(&self, region: RegionWithLeader) {
-        // FIXME: will it be the performance bottleneck?
         let mut cache = self.region_cache.write().await;
-
-        let end_key = region.end_key();
-        let mut to_be_removed: HashSet<RegionVerId> = HashSet::new();
-
-        if let Some(ver_id) = cache.id_to_ver_id.get(&region.id()) {
-            if ver_id != &region.ver_id() {
-                to_be_removed.insert(ver_id.clone());
-            }
-        }
-
-        let mut search_range = {
-            if end_key.is_empty() {
-                cache.key_to_ver_id.range::<Key, _>(..)
-            } else {
-                cache.key_to_ver_id.range::<Key, _>(..end_key)
-            }
-        };
-        while let Some((_, ver_id_in_cache)) = search_range.next_back() {
-            let region_in_cache = cache.ver_id_to_region.get(ver_id_in_cache).unwrap();
-
-            if region_in_cache.region.end_key > region.region.start_key {
-                to_be_removed.insert(ver_id_in_cache.clone());
-            } else {
-                break;
-            }
-        }
-
-        for ver_id in to_be_removed {
-            let region_to_remove = cache.ver_id_to_region.remove(&ver_id).unwrap();
-            cache.key_to_ver_id.remove(&region_to_remove.start_key());
-            cache.id_to_ver_id.remove(&region_to_remove.id());
-        }
-        cache
-            .key_to_ver_id
-            .insert(region.start_key(), region.ver_id());
-        cache.id_to_ver_id.insert(region.id(), region.ver_id());
-        cache.ver_id_to_region.insert(region.ver_id(), region);
+        let _ = cache.insert_region(region, false);
     }
 
     pub async fn update_leader(
@@ -385,16 +487,66 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
     pub async fn invalidate_region_cache(&self, ver_id: crate::region::RegionVerId) {
         let mut cache = self.region_cache.write().await;
-        let region_entry = cache.ver_id_to_region.get(&ver_id);
-        if let Some(region) = region_entry {
-            let id = region.id();
-            let start_key = region.start_key();
-            cache.ver_id_to_region.remove(&ver_id);
-            cache.id_to_ver_id.remove(&id);
-            cache.key_to_ver_id.remove(&start_key);
-            metrics::region_cache(RegionCacheOp::InvalidateRegionFromCache, true);
-            debug!(region:? = ver_id; "invalidated region cache entry");
+        cache.invalidate_region(&ver_id);
+    }
+
+    /// Update the cache directly from TiKV's `EpochNotMatch.current_regions` payload without a PD
+    /// round-trip, mirroring client-go `RegionCache.OnRegionEpochNotMatch`.
+    pub(crate) async fn on_region_epoch_not_match(
+        &self,
+        ver_id: RegionVerId,
+        responding_store_id: Option<StoreId>,
+        current_regions: Vec<metapb::Region>,
+    ) -> EpochNotMatchOutcome {
+        if current_regions.is_empty() {
+            self.invalidate_region_cache(ver_id).await;
+            return EpochNotMatchOutcome::Invalidated;
         }
+
+        if is_tikv_behind(&ver_id, &current_regions) {
+            info!(
+                region:? = ver_id,
+                responding_store_id:? = responding_store_id,
+                current_regions_len = current_regions.len();
+                "region epoch is ahead of tikv"
+            );
+            return EpochNotMatchOutcome::TikvBehind;
+        }
+
+        let mut new_regions = Vec::with_capacity(current_regions.len());
+        for meta in current_regions {
+            if meta.region_epoch.is_none() {
+                self.invalidate_region_cache(ver_id).await;
+                return EpochNotMatchOutcome::Invalidated;
+            }
+            if !meta.end_key.is_empty() && meta.start_key >= meta.end_key {
+                self.invalidate_region_cache(ver_id).await;
+                return EpochNotMatchOutcome::Invalidated;
+            }
+            let Some(leader) = select_initial_leader_peer(&meta.peers, responding_store_id) else {
+                self.invalidate_region_cache(ver_id).await;
+                return EpochNotMatchOutcome::Invalidated;
+            };
+            new_regions.push(RegionWithLeader::new(meta, Some(leader)));
+        }
+
+        let contains_unchanged_ver_id = new_regions.iter().any(|region| region.ver_id() == ver_id);
+        let advances_epoch = !contains_unchanged_ver_id
+            && new_regions.iter().any(|region| {
+                let r_ver = region.ver_id();
+                r_ver.id != ver_id.id || r_ver.conf_ver > ver_id.conf_ver || r_ver.ver > ver_id.ver
+            });
+        if !advances_epoch {
+            self.invalidate_region_cache(ver_id).await;
+            return EpochNotMatchOutcome::Invalidated;
+        }
+
+        let mut cache = self.region_cache.write().await;
+        cache.invalidate_region(&ver_id);
+        for region in new_regions {
+            let _ = cache.insert_region(region, true);
+        }
+        EpochNotMatchOutcome::Updated
     }
 
     pub async fn invalidate_store_cache(&self, store_id: StoreId) -> Option<Store> {
@@ -467,6 +619,7 @@ mod test {
     use async_trait::async_trait;
     use tokio::sync::Mutex;
 
+    use super::EpochNotMatchOutcome;
     use super::RegionCache;
     use crate::common::Error;
     use crate::pd::RetryClientTrait;
@@ -1138,5 +1291,371 @@ mod test {
             "before={before_ok}, after={after_ok}"
         );
         Ok(())
+    }
+
+    fn peer_with_role(
+        id: u64,
+        store_id: StoreId,
+        role: metapb::PeerRole,
+        is_witness: bool,
+    ) -> metapb::Peer {
+        metapb::Peer {
+            id,
+            store_id,
+            role: role.into(),
+            is_witness,
+        }
+    }
+
+    fn meta_region(
+        id: RegionId,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        conf_ver: u64,
+        version: u64,
+        peers: Vec<metapb::Peer>,
+    ) -> metapb::Region {
+        metapb::Region {
+            id,
+            start_key,
+            end_key,
+            region_epoch: Some(RegionEpoch { conf_ver, version }),
+            peers,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_on_region_epoch_not_match_split_updates_cache_and_leader_hint() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(retry_client.clone());
+
+        let old_leader = peer_with_role(11, 41, metapb::PeerRole::Voter, false);
+        let old_meta = meta_region(
+            1,
+            vec![],
+            vec![100],
+            1,
+            1,
+            vec![
+                old_leader.clone(),
+                peer_with_role(12, 42, metapb::PeerRole::Voter, false),
+            ],
+        );
+        let old_region = RegionWithLeader::new(old_meta, Some(old_leader));
+        let old_ver = old_region.ver_id();
+        cache.add_region(old_region).await;
+
+        let child_left = meta_region(
+            1,
+            vec![],
+            vec![50],
+            1,
+            2,
+            vec![
+                peer_with_role(101, 41, metapb::PeerRole::Voter, false),
+                peer_with_role(102, 42, metapb::PeerRole::Voter, false),
+                peer_with_role(103, 43, metapb::PeerRole::Voter, false),
+            ],
+        );
+        let child_right = meta_region(
+            2,
+            vec![50],
+            vec![100],
+            1,
+            2,
+            vec![
+                peer_with_role(201, 42, metapb::PeerRole::Voter, true),
+                peer_with_role(202, 44, metapb::PeerRole::Learner, false),
+                peer_with_role(203, 43, metapb::PeerRole::Voter, false),
+                peer_with_role(204, 41, metapb::PeerRole::Voter, false),
+            ],
+        );
+
+        let outcome = cache
+            .on_region_epoch_not_match(old_ver.clone(), Some(42), vec![child_left, child_right])
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+        assert!(cache.get_cached_region_by_ver_id(&old_ver).await.is_none());
+
+        let left = cache.get_region_by_key(&vec![10].into()).await?;
+        assert_eq!(left.id(), 1);
+        assert_eq!(left.ver_id().ver, 2);
+        assert_eq!(left.leader.as_ref().map(|p| p.store_id), Some(42));
+
+        // Store 42 is a witness on child_right, so fallback picks first electable voter (store 43).
+        let right = cache.get_region_by_key(&vec![60].into()).await?;
+        assert_eq!(right.id(), 2);
+        assert_eq!(right.ver_id().ver, 2);
+        assert_eq!(right.leader.as_ref().map(|p| p.store_id), Some(43));
+
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_region_epoch_not_match_merge_evicts_both_including_tail() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(retry_client.clone());
+
+        let p1 = peer_with_role(11, 41, metapb::PeerRole::Voter, false);
+        let p2 = peer_with_role(21, 42, metapb::PeerRole::Voter, false);
+        let p3 = peer_with_role(31, 43, metapb::PeerRole::Voter, false);
+        let r1 = RegionWithLeader::new(
+            meta_region(1, vec![], vec![10], 1, 1, vec![p1.clone()]),
+            Some(p1),
+        );
+        let r2 = RegionWithLeader::new(
+            meta_region(2, vec![10], vec![20], 1, 1, vec![p2.clone()]),
+            Some(p2),
+        );
+        let r3 = RegionWithLeader::new(
+            meta_region(3, vec![20], vec![], 1, 1, vec![p3.clone()]),
+            Some(p3),
+        );
+        let r1_ver = r1.ver_id();
+        let r2_ver = r2.ver_id();
+        let r3_ver = r3.ver_id();
+        cache.add_region(r1).await;
+        cache.add_region(r2).await;
+        cache.add_region(r3).await;
+
+        // First merge: R1 + R2 -> R1([0, 20), ver=2); R3 remains untouched.
+        let merged_12 = meta_region(
+            1,
+            vec![],
+            vec![20],
+            1,
+            2,
+            vec![
+                peer_with_role(101, 41, metapb::PeerRole::Voter, false),
+                peer_with_role(102, 42, metapb::PeerRole::Voter, false),
+            ],
+        );
+        let outcome = cache
+            .on_region_epoch_not_match(r1_ver.clone(), Some(42), vec![merged_12])
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+        assert!(cache.get_cached_region_by_ver_id(&r1_ver).await.is_none());
+        assert!(cache.get_cached_region_by_ver_id(&r2_ver).await.is_none());
+        assert!(cache.get_cached_region_by_ver_id(&r3_ver).await.is_some());
+
+        let m12_ver = {
+            let left = cache.get_region_by_key(&vec![5].into()).await?;
+            let right = cache.get_region_by_key(&vec![15].into()).await?;
+            assert_eq!(left.id(), 1);
+            assert_eq!(left, right);
+            assert_eq!(left.leader.as_ref().map(|p| p.store_id), Some(42));
+            left.ver_id()
+        };
+
+        // Second merge into unbounded tail: R1(v2) + R3(v1) -> R3([0, []), ver=3).
+        let merged_all = meta_region(
+            3,
+            vec![],
+            vec![],
+            1,
+            3,
+            vec![peer_with_role(301, 43, metapb::PeerRole::Voter, false)],
+        );
+        let outcome = cache
+            .on_region_epoch_not_match(m12_ver.clone(), Some(42), vec![merged_all])
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+        assert!(cache.get_cached_region_by_ver_id(&m12_ver).await.is_none());
+        assert!(cache.get_cached_region_by_ver_id(&r3_ver).await.is_none());
+        {
+            let guard = cache.region_cache.read().await;
+            assert_eq!(guard.ver_id_to_region.len(), 1);
+            assert_eq!(guard.key_to_ver_id.len(), 1);
+            assert_eq!(guard.id_to_ver_id.len(), 1);
+        }
+
+        let low = cache.get_region_by_key(&vec![5].into()).await?;
+        let high = cache.get_region_by_key(&vec![25].into()).await?;
+        assert_eq!(low.id(), 3);
+        assert_eq!(low.ver_id().ver, 3);
+        assert_eq!(low, high);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_region_epoch_not_match_tikv_behind_preserves_cache() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(retry_client.clone());
+
+        let leader = peer_with_role(11, 41, metapb::PeerRole::Voter, false);
+        let cached = RegionWithLeader::new(
+            meta_region(1, vec![], vec![100], 10, 10, vec![leader.clone()]),
+            Some(leader.clone()),
+        );
+        let cached_ver = cached.ver_id();
+        cache.add_region(cached.clone()).await;
+
+        let stale_ver = meta_region(1, vec![], vec![100], 10, 9, vec![leader.clone()]);
+        assert_eq!(
+            cache
+                .on_region_epoch_not_match(cached_ver.clone(), Some(41), vec![stale_ver])
+                .await,
+            EpochNotMatchOutcome::TikvBehind
+        );
+
+        let stale_conf = meta_region(1, vec![], vec![100], 9, 10, vec![leader]);
+        assert_eq!(
+            cache
+                .on_region_epoch_not_match(cached_ver.clone(), Some(41), vec![stale_conf])
+                .await,
+            EpochNotMatchOutcome::TikvBehind
+        );
+
+        let missing_epoch = metapb::Region {
+            id: 1,
+            start_key: vec![],
+            end_key: vec![100],
+            region_epoch: None,
+            peers: vec![peer_with_role(11, 41, metapb::PeerRole::Voter, false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            cache
+                .on_region_epoch_not_match(cached_ver.clone(), Some(41), vec![missing_epoch])
+                .await,
+            EpochNotMatchOutcome::TikvBehind
+        );
+
+        assert_eq!(
+            cache.get_cached_region_by_ver_id(&cached_ver).await,
+            Some(cached)
+        );
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_region_epoch_not_match_does_not_regress_concurrent_newer_epoch() -> Result<()>
+    {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(retry_client.clone());
+
+        let leader = peer_with_role(11, 41, metapb::PeerRole::Voter, false);
+        let old_ver = meta_region(1, vec![], vec![100], 1, 1, vec![leader.clone()]);
+        let old_ver_id = RegionWithLeader::new(old_ver, Some(leader.clone())).ver_id();
+
+        // Concurrent updater already installed v5 split regions into the cache.
+        let r1_v5 = RegionWithLeader::new(
+            meta_region(1, vec![], vec![50], 1, 5, vec![leader.clone()]),
+            Some(leader.clone()),
+        );
+        let r2_v5 = RegionWithLeader::new(
+            meta_region(2, vec![50], vec![100], 1, 5, vec![leader.clone()]),
+            Some(leader.clone()),
+        );
+        cache.add_region(r1_v5.clone()).await;
+        cache.add_region(r2_v5.clone()).await;
+
+        let delayed_left = meta_region(1, vec![], vec![50], 1, 2, vec![leader.clone()]);
+        let delayed_right = meta_region(2, vec![50], vec![100], 1, 2, vec![leader.clone()]);
+        let outcome = cache
+            .on_region_epoch_not_match(
+                old_ver_id.clone(),
+                Some(41),
+                vec![delayed_left, delayed_right],
+            )
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+
+        assert_eq!(cache.get_region_by_key(&vec![10].into()).await?, r1_v5);
+        assert_eq!(cache.get_region_by_key(&vec![60].into()).await?, r2_v5);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+
+        // Concurrent updater already installed a merged v6 region covering [0, 100).
+        let merged_v6 = RegionWithLeader::new(
+            meta_region(9, vec![], vec![100], 1, 6, vec![leader.clone()]),
+            Some(leader.clone()),
+        );
+        cache.add_region(merged_v6.clone()).await;
+        let outcome = cache
+            .on_region_epoch_not_match(
+                old_ver_id,
+                Some(41),
+                vec![
+                    meta_region(1, vec![], vec![50], 1, 2, vec![leader.clone()]),
+                    meta_region(2, vec![50], vec![100], 1, 2, vec![leader]),
+                ],
+            )
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+        assert_eq!(cache.get_region_by_key(&vec![10].into()).await?, merged_v6);
+        assert_eq!(cache.get_region_by_key(&vec![60].into()).await?, merged_v6);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_region_epoch_not_match_empty_or_invalid_invalidates_cache() {
+        let cases = [
+            // Empty current_regions
+            vec![],
+            // Empty peers
+            vec![meta_region(2, vec![], vec![100], 1, 2, vec![])],
+            // Only witness and learner peers (no electable voter)
+            vec![meta_region(
+                2,
+                vec![],
+                vec![100],
+                1,
+                2,
+                vec![
+                    peer_with_role(21, 41, metapb::PeerRole::Voter, true),
+                    peer_with_role(22, 42, metapb::PeerRole::Learner, false),
+                ],
+            )],
+            // Invalid range (start_key >= end_key)
+            vec![meta_region(
+                2,
+                vec![50],
+                vec![50],
+                1,
+                2,
+                vec![peer_with_role(21, 41, metapb::PeerRole::Voter, false)],
+            )],
+            // Missing region_epoch for another region id
+            vec![metapb::Region {
+                id: 2,
+                start_key: vec![],
+                end_key: vec![100],
+                region_epoch: None,
+                peers: vec![peer_with_role(21, 41, metapb::PeerRole::Voter, false)],
+                ..Default::default()
+            }],
+            // Unchanged epoch for the same ver_id (non-advancing)
+            vec![meta_region(
+                1,
+                vec![],
+                vec![100],
+                1,
+                1,
+                vec![peer_with_role(11, 41, metapb::PeerRole::Voter, false)],
+            )],
+        ];
+
+        for current_regions in cases {
+            let retry_client = Arc::new(MockRetryClient::default());
+            let cache = RegionCache::new(retry_client);
+            let leader = peer_with_role(11, 41, metapb::PeerRole::Voter, false);
+            let cached = RegionWithLeader::new(
+                meta_region(1, vec![], vec![100], 1, 1, vec![leader.clone()]),
+                Some(leader),
+            );
+            let ver_id = cached.ver_id();
+            cache.add_region(cached).await;
+
+            let outcome = cache
+                .on_region_epoch_not_match(ver_id.clone(), Some(41), current_regions)
+                .await;
+            assert_eq!(outcome, EpochNotMatchOutcome::Invalidated);
+            assert!(cache.get_cached_region_by_ver_id(&ver_id).await.is_none());
+        }
     }
 }

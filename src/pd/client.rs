@@ -24,6 +24,8 @@ use crate::region::RegionId;
 use crate::region::RegionVerId;
 use crate::region::RegionWithLeader;
 use crate::region::StoreId;
+use crate::region_cache::is_tikv_behind;
+use crate::region_cache::EpochNotMatchOutcome;
 use crate::region_cache::RegionCache;
 use crate::store::liveness::ProbeOutcome;
 use crate::store::KvConnect;
@@ -306,6 +308,24 @@ pub trait PdClient: Send + Sync + 'static {
     async fn invalidate_region_cache(&self, ver_id: RegionVerId);
 
     async fn invalidate_store_cache(&self, store_id: StoreId);
+
+    /// Handle an `EpochNotMatch` error using TiKV's `current_regions` payload.
+    ///
+    /// Cache-backed clients update their local [`RegionCache`] directly without a PD round-trip
+    /// when `current_regions` advances the epoch, preserve the cache when TiKV is behind
+    /// `ver_id`, and invalidate `ver_id` when `current_regions` is empty or unusable.
+    async fn on_region_epoch_not_match(
+        &self,
+        ver_id: RegionVerId,
+        _responding_store_id: Option<StoreId>,
+        current_regions: Vec<metapb::Region>,
+    ) -> EpochNotMatchOutcome {
+        if is_tikv_behind(&ver_id, &current_regions) {
+            return EpochNotMatchOutcome::TikvBehind;
+        }
+        self.invalidate_region_cache(ver_id).await;
+        EpochNotMatchOutcome::Invalidated
+    }
 }
 
 /// This client converts requests for the logical TiKV cluster into requests
@@ -492,6 +512,22 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         if let Some(store) = store {
             self.invalidate_kv_client_cache(&store.address).await;
         }
+    }
+
+    async fn on_region_epoch_not_match(
+        &self,
+        ver_id: RegionVerId,
+        responding_store_id: Option<StoreId>,
+        current_regions: Vec<metapb::Region>,
+    ) -> EpochNotMatchOutcome {
+        on_region_epoch_not_match_with_codec(
+            &self.region_cache,
+            self.enable_codec,
+            ver_id,
+            responding_store_id,
+            current_regions,
+        )
+        .await
     }
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
@@ -708,6 +744,39 @@ async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
         }
         Err(e) => Err(e),
     }
+}
+
+async fn on_region_epoch_not_match_with_codec<C: RetryClientTrait>(
+    region_cache: &RegionCache<C>,
+    enable_codec: bool,
+    ver_id: RegionVerId,
+    responding_store_id: Option<StoreId>,
+    current_regions: Vec<metapb::Region>,
+) -> EpochNotMatchOutcome {
+    if enable_codec
+        && !current_regions.is_empty()
+        && !is_tikv_behind(&ver_id, &current_regions)
+        && current_regions
+            .iter()
+            .any(|region| !is_valid_encoded_region_range(&region.start_key, &region.end_key))
+    {
+        region_cache.invalidate_region_cache(ver_id).await;
+        return EpochNotMatchOutcome::Invalidated;
+    }
+    region_cache
+        .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+        .await
+}
+
+fn is_valid_encoded_region_range(start_key: &[u8], end_key: &[u8]) -> bool {
+    let valid_key = |key: &[u8]| {
+        if key.is_empty() {
+            return true;
+        }
+        let mut buf = key.to_vec();
+        codec::decode_bytes_in_place(&mut buf, false).is_ok()
+    };
+    valid_key(start_key) && valid_key(end_key)
 }
 
 fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
@@ -1060,6 +1129,245 @@ pub mod test {
             StoreLiveness::new(Arc::new(|_| async { Some(Liveness::Reachable) }.boxed()))
         });
         assert!(!client2.set_liveness_runtime(tokio::runtime::Handle::current()));
+    }
+
+    #[tokio::test]
+    async fn test_on_region_epoch_not_match_with_codec_validation_and_decode() {
+        #[derive(Default)]
+        struct NoPdRpcRetryClient {
+            get_region_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RetryClientTrait for NoPdRpcRetryClient {
+            async fn get_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
+                self.get_region_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("unexpected PD get_region call")
+            }
+
+            async fn get_prev_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
+                unreachable!("unexpected PD get_prev_region call")
+            }
+
+            async fn get_region_by_id(
+                self: Arc<Self>,
+                _region_id: RegionId,
+            ) -> Result<RegionWithLeader> {
+                unreachable!("unexpected PD get_region_by_id call")
+            }
+
+            async fn get_store(self: Arc<Self>, _id: StoreId) -> Result<metapb::Store> {
+                unreachable!("unexpected PD get_store call")
+            }
+
+            async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
+                unreachable!("unexpected PD get_all_stores call")
+            }
+
+            async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+                unreachable!("unexpected PD get_timestamp call")
+            }
+
+            async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
+                unreachable!("unexpected PD get_timestamp_silent call")
+            }
+
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+                unreachable!("unexpected PD update_safepoint call")
+            }
+
+            async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
+                unreachable!("unexpected PD load_keyspace call")
+            }
+        }
+
+        let retry = Arc::new(NoPdRpcRetryClient::default());
+        let region_cache = RegionCache::new(retry.clone());
+
+        let peer_41 = metapb::Peer {
+            id: 101,
+            store_id: 41,
+            ..Default::default()
+        };
+        let peer_42 = metapb::Peer {
+            id: 102,
+            store_id: 42,
+            ..Default::default()
+        };
+        let initial = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![peer_41.clone()],
+                ..Default::default()
+            },
+            Some(peer_41.clone()),
+        );
+        let initial_ver = initial.ver_id();
+        region_cache.add_region(initial).await;
+
+        let encoded_split: Vec<u8> = Key::from(b"m".to_vec()).to_encoded().into();
+        let split_left = metapb::Region {
+            id: 1,
+            start_key: vec![],
+            end_key: encoded_split.clone(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![peer_41.clone(), peer_42.clone()],
+            ..Default::default()
+        };
+        let split_right = metapb::Region {
+            id: 2,
+            start_key: encoded_split,
+            end_key: vec![],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![peer_42, peer_41.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            on_region_epoch_not_match_with_codec(
+                &region_cache,
+                true,
+                initial_ver.clone(),
+                Some(42),
+                vec![split_left, split_right],
+            )
+            .await,
+            EpochNotMatchOutcome::Updated
+        );
+        assert!(region_cache
+            .get_cached_region_by_ver_id(&initial_ver)
+            .await
+            .is_none());
+
+        let left_raw = region_cache
+            .get_region_by_key(&Key::from(b"a".to_vec()).to_encoded())
+            .await
+            .unwrap();
+        let left_decoded = PdRpcClient::<MockKvConnect>::decode_region(left_raw, true).unwrap();
+        assert_eq!(left_decoded.id(), 1);
+        assert_eq!(left_decoded.start_key(), Key::EMPTY);
+        assert_eq!(left_decoded.end_key(), Key::from(b"m".to_vec()));
+        assert_eq!(left_decoded.leader.unwrap().store_id, 42);
+
+        let right_raw = region_cache
+            .get_region_by_key(&Key::from(b"z".to_vec()).to_encoded())
+            .await
+            .unwrap();
+        let right_decoded = PdRpcClient::<MockKvConnect>::decode_region(right_raw, true).unwrap();
+        assert_eq!(right_decoded.id(), 2);
+        assert_eq!(right_decoded.start_key(), Key::from(b"m".to_vec()));
+        assert_eq!(right_decoded.end_key(), Key::EMPTY);
+        assert_eq!(right_decoded.leader.as_ref().unwrap().store_id, 42);
+        assert_eq!(retry.get_region_calls.load(Ordering::SeqCst), 0);
+
+        // TiKV-behind still preserves the newer cached epoch under enable_codec = true.
+        let right_ver = right_decoded.ver_id();
+        let behind = metapb::Region {
+            id: 2,
+            start_key: b"raw".to_vec(),
+            end_key: vec![],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 1,
+            }),
+            peers: vec![peer_41],
+            ..Default::default()
+        };
+        assert_eq!(
+            on_region_epoch_not_match_with_codec(
+                &region_cache,
+                true,
+                right_ver.clone(),
+                Some(41),
+                vec![behind],
+            )
+            .await,
+            EpochNotMatchOutcome::TikvBehind
+        );
+        assert!(region_cache
+            .get_cached_region_by_ver_id(&right_ver)
+            .await
+            .is_some());
+
+        // Non-encoded boundaries under enable_codec invalidate cleanly without poisoning decode_region.
+        let malformed = metapb::Region {
+            id: 2,
+            start_key: b"raw".to_vec(),
+            end_key: vec![],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 3,
+            }),
+            peers: vec![metapb::Peer {
+                id: 201,
+                store_id: 41,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            on_region_epoch_not_match_with_codec(
+                &region_cache,
+                true,
+                right_ver.clone(),
+                Some(41),
+                vec![malformed.clone()],
+            )
+            .await,
+            EpochNotMatchOutcome::Invalidated
+        );
+        assert!(region_cache
+            .get_cached_region_by_ver_id(&right_ver)
+            .await
+            .is_none());
+
+        // Under enable_codec = false, raw boundaries are stored as-is.
+        let raw_v2 = RegionWithLeader::new(
+            metapb::Region {
+                id: 3,
+                start_key: b"raw".to_vec(),
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 301,
+                    store_id: 41,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 301,
+                store_id: 41,
+                ..Default::default()
+            }),
+        );
+        let raw_v2_ver = raw_v2.ver_id();
+        region_cache.add_region(raw_v2).await;
+        assert_eq!(
+            on_region_epoch_not_match_with_codec(
+                &region_cache,
+                false,
+                raw_v2_ver,
+                Some(41),
+                vec![metapb::Region { id: 3, ..malformed }],
+            )
+            .await,
+            EpochNotMatchOutcome::Updated
+        );
     }
 
     #[tokio::test]

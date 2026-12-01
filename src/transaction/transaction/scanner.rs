@@ -2476,6 +2476,13 @@ mod tests {
             self.cache.get_region_by_id(id).await
         }
 
+        async fn cached_region_for_ver_id(
+            &self,
+            ver_id: &RegionVerId,
+        ) -> crate::Result<Option<RegionWithLeader>> {
+            Ok(self.cache.get_cached_region_by_ver_id(ver_id).await)
+        }
+
         async fn all_stores(&self) -> crate::Result<Vec<Store>> {
             Ok(vec![Store::new(Arc::new(self.kv.clone()))])
         }
@@ -2513,6 +2520,17 @@ mod tests {
             store_id: crate::region::StoreId,
         ) -> crate::Result<Vec<metapb::StoreLabel>> {
             self.cache.get_store_labels(store_id).await
+        }
+
+        async fn on_region_epoch_not_match(
+            &self,
+            ver_id: RegionVerId,
+            responding_store_id: Option<crate::region::StoreId>,
+            current_regions: Vec<metapb::Region>,
+        ) -> crate::region_cache::EpochNotMatchOutcome {
+            self.cache
+                .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+                .await
         }
     }
 
@@ -5647,5 +5665,411 @@ mod tests {
         assert!(lock_events
             .iter()
             .all(|e| e.store_id == 41 && !e.replica_read));
+    }
+
+    fn scanner_region_with_peer(
+        id: RegionId,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        conf_ver: u64,
+        version: u64,
+        store_id: crate::region::StoreId,
+    ) -> RegionWithLeader {
+        let peer = metapb::Peer {
+            id: id * 10 + store_id,
+            store_id,
+            ..Default::default()
+        };
+        RegionWithLeader::new(
+            metapb::Region {
+                id,
+                start_key,
+                end_key,
+                region_epoch: Some(metapb::RegionEpoch { conf_ver, version }),
+                peers: vec![peer.clone()],
+                ..Default::default()
+            },
+            Some(peer),
+        )
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_epoch_not_match_split_scans_both_children_without_backoff_or_pd_calls(
+        #[case] reverse: bool,
+    ) {
+        let mut data = BTreeMap::new();
+        for (k, v) in [
+            (b"a0".as_slice(), b"va0".as_slice()),
+            (b"a1", b"va1"),
+            (b"z0", b"vz0"),
+            (b"z1", b"vz1"),
+        ] {
+            data.insert(k.to_vec(), v.to_vec());
+        }
+        let expected: Vec<KvPair> = if !reverse {
+            data.iter()
+                .map(|(k, v)| KvPair::new(k.clone(), v.clone()))
+                .collect()
+        } else {
+            data.iter()
+                .rev()
+                .map(|(k, v)| KvPair::new(k.clone(), v.clone()))
+                .collect()
+        };
+
+        let child_left = scanner_region_with_peer(1, vec![], b"m".to_vec(), 1, 2, 101);
+        let child_right = scanner_region_with_peer(2, b"m".to_vec(), vec![], 1, 2, 102);
+
+        let dispatches = Arc::new(Mutex::new(Vec::<(u64, u64, u64)>::new()));
+        let dispatches_c = dispatches.clone();
+        let data_c = data.clone();
+        let left_meta = child_left.region.clone();
+        let right_meta = child_right.region.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            let ctx = scan.context.as_ref().unwrap();
+            let ver = ctx.region_epoch.as_ref().unwrap().version;
+            let store_id = ctx.peer.as_ref().unwrap().store_id;
+            dispatches_c
+                .lock()
+                .unwrap()
+                .push((ctx.region_id, ver, store_id));
+            if ver < 2 {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![left_meta.clone(), right_meta.clone()],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+
+        let r1 = scanner_region_with_peer(1, vec![], vec![], 1, 1, 101);
+        let r1_ver = r1.ver_id();
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions: Mutex::new(vec![r1]),
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone())),
+            kv,
+        });
+
+        // Pre-warm the single parent region before scanning (1 PD lookup total).
+        let _ = pd_client.region_for_key(&Key::EMPTY).await.unwrap();
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+
+        let retry_opts = crate::RetryOptions::new(
+            crate::Backoff::no_jitter_backoff(50, 100, 3),
+            crate::Backoff::no_backoff(),
+        );
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry_opts),
+            Keyspace::Disable,
+        );
+
+        let start = tokio::time::Instant::now();
+        let mut scanner = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default()
+                .reverse(reverse)
+                .batch_size(10),
+        );
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retry_pd.get_prev_region_calls.load(Ordering::SeqCst), 0);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r1_ver)
+            .await
+            .unwrap()
+            .is_none());
+
+        let log = dispatches.lock().unwrap().clone();
+        if !reverse {
+            assert_eq!(log, vec![(1, 1, 101), (1, 2, 101), (2, 2, 102)]);
+        } else {
+            assert_eq!(log, vec![(1, 1, 101), (2, 2, 102), (1, 2, 101)]);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_epoch_not_match_merge_evicts_children_without_backoff_or_pd_calls(
+        #[case] reverse: bool,
+    ) {
+        let mut data = BTreeMap::new();
+        for (k, v) in [(b"a0".as_slice(), b"va0".as_slice()), (b"z0", b"vz0")] {
+            data.insert(k.to_vec(), v.to_vec());
+        }
+        let expected: Vec<KvPair> = if !reverse {
+            data.iter()
+                .map(|(k, v)| KvPair::new(k.clone(), v.clone()))
+                .collect()
+        } else {
+            data.iter()
+                .rev()
+                .map(|(k, v)| KvPair::new(k.clone(), v.clone()))
+                .collect()
+        };
+
+        let merged = scanner_region_with_peer(2, vec![], vec![], 1, 2, 103);
+        let merged_meta = merged.region.clone();
+        let data_c = data.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            let ver = scan
+                .context
+                .as_ref()
+                .unwrap()
+                .region_epoch
+                .as_ref()
+                .unwrap()
+                .version;
+            if ver < 2 {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![merged_meta.clone()],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+
+        let r1 = scanner_region_with_peer(1, vec![], b"m".to_vec(), 1, 1, 101);
+        let r2 = scanner_region_with_peer(2, b"m".to_vec(), vec![], 1, 1, 102);
+        let r1_ver = r1.ver_id();
+        let r2_ver = r2.ver_id();
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions: Mutex::new(vec![r1, r2]),
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone())),
+            kv,
+        });
+
+        // Pre-warm both pre-merge regions (2 PD calls).
+        let _ = pd_client.region_for_key(&vec![b'a'].into()).await.unwrap();
+        let _ = pd_client.region_for_key(&vec![b'z'].into()).await.unwrap();
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 2);
+
+        let retry_opts = crate::RetryOptions::new(
+            crate::Backoff::no_jitter_backoff(50, 100, 3),
+            crate::Backoff::no_backoff(),
+        );
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry_opts),
+            Keyspace::Disable,
+        );
+
+        let start = tokio::time::Instant::now();
+        let mut scanner = txn.owned_scanner(
+            (..).into(),
+            super::ScanOptions::default()
+                .reverse(reverse)
+                .batch_size(10),
+        );
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(retry_pd.get_prev_region_calls.load(Ordering::SeqCst), 0);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r1_ver)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(pd_client
+            .cached_region_for_ver_id(&r2_ver)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            pd_client
+                .region_for_key(&Key::EMPTY)
+                .await
+                .unwrap()
+                .ver_id(),
+            merged.ver_id()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_epoch_not_match_tikv_behind_backs_off_and_preserves_cache() {
+        let mut data = BTreeMap::new();
+        data.insert(b"k1".to_vec(), b"v1".to_vec());
+
+        let behind_meta = scanner_region_with_peer(1, vec![], vec![], 10, 9, 101).region;
+        let first_err = Arc::new(AtomicBool::new(true));
+        let err_flag = first_err.clone();
+        let data_c = data.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            if err_flag.swap(false, Ordering::SeqCst) {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![behind_meta.clone()],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+
+        let cached = scanner_region_with_peer(1, vec![], vec![], 10, 10, 101);
+        let cached_ver = cached.ver_id();
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions: Mutex::new(vec![cached]),
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone())),
+            kv,
+        });
+        let _ = pd_client.region_for_key(&Key::EMPTY).await.unwrap();
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+
+        let retry_opts = crate::RetryOptions::new(
+            crate::Backoff::no_jitter_backoff(5, 100, 3),
+            crate::Backoff::no_backoff(),
+        );
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry_opts),
+            Keyspace::Disable,
+        );
+
+        let start = tokio::time::Instant::now();
+        let mut scanner = txn.owned_scanner((..).into(), super::ScanOptions::default());
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(got, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert!(start.elapsed() >= Duration::from_millis(5));
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pd_client
+                .cached_region_for_ver_id(&cached_ver)
+                .await
+                .unwrap()
+                .map(|r| r.ver_id().ver),
+            Some(10)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kv_scanner_epoch_not_match_empty_current_regions_invalidates_and_backs_off() {
+        let mut data = BTreeMap::new();
+        data.insert(b"k1".to_vec(), b"v1".to_vec());
+
+        let first_err = Arc::new(AtomicBool::new(true));
+        let err_flag = first_err.clone();
+        let data_c = data.clone();
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
+            let ver = scan
+                .context
+                .as_ref()
+                .unwrap()
+                .region_epoch
+                .as_ref()
+                .unwrap()
+                .version;
+            if ver == 1 && err_flag.swap(false, Ordering::SeqCst) {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            Ok(Box::new(mock_scan_response(&data_c, scan)) as Box<dyn Any>)
+        });
+
+        let v1 = scanner_region_with_peer(1, vec![], vec![], 1, 1, 101);
+        let v1_ver = v1.ver_id();
+        let v2 = scanner_region_with_peer(1, vec![], vec![], 1, 2, 102);
+        let retry_pd = Arc::new(TestRetryPdClient {
+            regions: Mutex::new(vec![v1]),
+            get_region_calls: AtomicUsize::new(0),
+            get_prev_region_calls: AtomicUsize::new(0),
+            get_store_calls: AtomicUsize::new(0),
+        });
+        let pd_client = Arc::new(RegionCacheBackedPdClient {
+            cache: Arc::new(crate::region_cache::RegionCache::new(retry_pd.clone())),
+            kv,
+        });
+        let _ = pd_client.region_for_key(&Key::EMPTY).await.unwrap();
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+
+        // Update PD to version 2 before scanning hits EpochNotMatch(empty).
+        *retry_pd.regions.lock().unwrap() = vec![v2.clone()];
+
+        let retry_opts = crate::RetryOptions::new(
+            crate::Backoff::no_jitter_backoff(5, 100, 3),
+            crate::Backoff::no_backoff(),
+        );
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry_opts),
+            Keyspace::Disable,
+        );
+
+        let start = tokio::time::Instant::now();
+        let mut scanner = txn.owned_scanner((..).into(), super::ScanOptions::default());
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(got, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
+        assert!(start.elapsed() >= Duration::from_millis(5));
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 2);
+        assert!(pd_client
+            .cached_region_for_ver_id(&v1_ver)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            pd_client
+                .region_for_key(&Key::EMPTY)
+                .await
+                .unwrap()
+                .ver_id(),
+            v2.ver_id()
+        );
     }
 }
