@@ -645,9 +645,15 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
     }
 }
 
-/// Default TSO retry sleep budget in milliseconds (`client-go` `transaction.TsoMaxBackoff`,
+/// Base TSO retry sleep budget in milliseconds (`client-go` `transaction.TsoMaxBackoff`,
 /// `txnkv/transaction/2pc.go:1619`).
 pub const TSO_MAX_BACKOFF_MS: u64 = 15_000;
+
+/// Effective default TSO retry sleep budget in milliseconds matching `client-go`
+/// `NewBackofferWithVars(context.Background(), transaction.TsoMaxBackoff, nil)` where
+/// `kv.DefaultVars.BackOffWeight = 2` multiplies `maxSleep` to `30_000 ms`
+/// (`config/retry/backoff.go:87, 108-109`, `tikv/kv.go:404, 474`).
+pub const TSO_DEFAULT_BACKOFF_MS: u64 = TSO_MAX_BACKOFF_MS * 2;
 
 // go: client-go tikv.KVStore.getTimestampWithRetry L2
 async fn get_timestamp_with_retry<F, Fut>(mut fetch: F) -> Result<Timestamp>
@@ -655,7 +661,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Timestamp>>,
 {
-    let mut bo = Backoff::time_budget(TSO_MAX_BACKOFF_MS).start();
+    let mut bo = Backoff::time_budget(TSO_DEFAULT_BACKOFF_MS).start();
     loop {
         match fetch().await {
             Ok(ts) => return Ok(ts),
@@ -957,9 +963,12 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(ts)
     }
 
-    // go: client-go tikv.KVStore.getTimestampWithRetry L2
+    // go: client-go oracle.pdOracle.GetTimestampAsync L2
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
-        let ts = get_timestamp_with_retry(|| self.pd.clone().get_timestamp_silent()).await?;
+        // Matches `client-go` `oracle/oracles/pd.go:236-250`: `GetTimestampAsync().Wait()`
+        // issues a single PD TSO attempt without `TsoMaxBackoff` `BoPDRPC` retries so TiDB's
+        // `txnFuture.wait` -> `store.Begin` fallback does not run `getTimestampWithRetry` twice.
+        let ts = self.pd.clone().get_timestamp_silent().await?;
         // client-go `tsFuture.Wait` → `setLastTS` (oracle/oracles/pd.go:244).
         self.get_or_init_low_resolution_ts().set_last_ts(&ts);
         Ok(ts)
@@ -3032,7 +3041,7 @@ pub mod test {
 
     #[tokio::test(start_paused = true)]
     async fn test_get_timestamp_with_retry_exhausts_pd_rpc_budget_and_recovers() {
-        // 1. Always failing PD -> exhausts TSO_MAX_BACKOFF_MS as BackoffType::PdRpc.
+        // 1. Always failing PD -> exhausts TSO_DEFAULT_BACKOFF_MS (30 s) as BackoffType::PdRpc.
         let attempts = Arc::new(AtomicUsize::new(0));
         let start = tokio::time::Instant::now();
         let err = get_timestamp_with_retry(|| {
@@ -3047,13 +3056,13 @@ pub mod test {
         .await
         .unwrap_err();
         assert!(
-            start.elapsed() >= std::time::Duration::from_millis(TSO_MAX_BACKOFF_MS),
-            "expected at least TSO_MAX_BACKOFF_MS sleep, got {:?}",
+            start.elapsed() >= std::time::Duration::from_millis(TSO_DEFAULT_BACKOFF_MS),
+            "expected at least TSO_DEFAULT_BACKOFF_MS sleep, got {:?}",
             start.elapsed()
         );
         assert!(
-            attempts.load(Ordering::SeqCst) >= 6,
-            "expected multiple PdRpc backoff attempts, got {}",
+            attempts.load(Ordering::SeqCst) >= 12,
+            "expected multiple PdRpc backoff attempts across 30s budget, got {}",
             attempts.load(Ordering::SeqCst)
         );
         match err {
