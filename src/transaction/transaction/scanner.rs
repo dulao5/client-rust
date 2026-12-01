@@ -3564,7 +3564,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn kv_scanner_key_not_in_region_reloads_region_only_without_backoff() {
+    async fn kv_scanner_key_not_in_region_reloads_region_only_with_region_miss_backoff() {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = calls.clone();
         let marker = "scan-key-not-in-region";
@@ -3609,9 +3609,12 @@ mod tests {
         let mut scanner = txn.owned_scanner((..).into(), super::ScanOptions::default());
 
         #[cfg(feature = "client-go-metrics")]
-        let err_before = {
+        let (bo_before, err_before) = {
             crate::metrics::register();
-            scan_region_err_metric_count("key_not_in_region", "101")
+            (
+                scan_backoff_metric_samples("regionMiss"),
+                scan_region_err_metric_count("key_not_in_region", "101"),
+            )
         };
         let log_start = crate::util::log::test_logger::checkpoint();
         let start = tokio::time::Instant::now();
@@ -3621,15 +3624,16 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 2);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert!(start.elapsed() > Duration::ZERO);
 
         let records = crate::util::log::test_logger::since(log_start);
         assert!(
-            !records
-                .iter()
-                .any(|r| r.message == "retry later"
-                    && r.kv("error").is_some_and(|e| e.contains(marker))),
-            "KeyNotInRegion must not log backoff/retry later"
+            records.iter().any(|r| r.level == log::Level::Debug
+                && r.message == "retry later"
+                && r.kv("type") == Some("regionMiss")
+                && r.kv("error").is_some_and(|e| e.contains(marker))),
+            "KeyNotInRegion should log retry later with type=regionMiss"
         );
         assert!(
             records.iter().any(|r| r.level == log::Level::Error
@@ -3638,7 +3642,10 @@ mod tests {
             "KeyNotInRegion should log an error record"
         );
         #[cfg(feature = "client-go-metrics")]
-        assert!(scan_region_err_metric_count("key_not_in_region", "101") > err_before);
+        {
+            assert!(scan_backoff_metric_samples("regionMiss") > bo_before);
+            assert!(scan_region_err_metric_count("key_not_in_region", "101") > err_before);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3680,7 +3687,8 @@ mod tests {
                 ref last,
             } if matches!(**last, crate::Error::RegionError(ref re) if re.key_not_in_region.is_some())
         ));
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        // RegionMiss (2 + 4 + 8 = 14ms >= 10ms) -> 4 PD region reloads, store cache kept.
+        assert_eq!(start.elapsed(), Duration::from_millis(14));
         assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 4);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 1);
     }

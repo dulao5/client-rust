@@ -1316,7 +1316,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_key_not_in_region_invalidates_region_only_without_backoff() {
+    async fn test_key_not_in_region_invalidates_region_only_and_hands_back_for_region_miss_backoff()
+    {
         let r470 = make_region(470, vec![], vec![10], 1, 41);
         let updated_r470 = make_region(470, vec![], vec![20], 2, 41);
         let mock_pd = Arc::new(CachedMockPd {
@@ -1353,9 +1354,12 @@ mod tests {
         *mock_pd.regions_by_key.lock().unwrap() = vec![updated_r470.clone()];
 
         #[cfg(feature = "client-go-metrics")]
-        let err_before = {
+        let (bo_before, err_before) = {
             metrics::register();
-            cop_region_err_metric_count("key_not_in_region", "41")
+            (
+                cop_backoff_metric_samples("regionMiss"),
+                cop_region_err_metric_count("key_not_in_region", "41"),
+            )
         };
         let log_start = crate::util::log::test_logger::checkpoint();
         let start = tokio::time::Instant::now();
@@ -1369,12 +1373,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(res
-            .resp
-            .region_error
-            .as_ref()
-            .and_then(|e| e.key_not_in_region.as_ref())
-            .is_some());
+        let region_err = res.resp.region_error.expect("region error handed back");
+        assert!(region_err.key_not_in_region.is_some());
+        // `CopSender::send` itself returns `(false, nil)`-equivalent without sleeping so the
+        // outer `handleCopResponse` caller performs a single `BoRegionMiss` sleep before relocating.
         assert_eq!(backoff.total_sleep_ms(), 0);
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert!(pd_client
@@ -1383,6 +1385,33 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
+
+        // `handle_region_error` returns `Ok(false)` on `KeyNotInRegion` (never `Ok(true)`).
+        let region_store = pd_client
+            .clone()
+            .map_region_to_store(r470.clone())
+            .await
+            .unwrap();
+        let resolved = handle_region_error(
+            pd_client.clone(),
+            &CopRr1ErrKind::KeyNotInRegion.to_errorpb("direct-check"),
+            region_store,
+        )
+        .await
+        .unwrap();
+        assert!(!resolved, "KeyNotInRegion must return Ok(false)");
+
+        // Outer caller (`handleCopResponse`) sleeps `RegionMiss` before re-locating and resending.
+        CopSender::<RegionCachePdClient>::backoff(
+            &mut backoff,
+            BackoffType::RegionMiss,
+            Error::RegionError(Box::new(region_err)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backoff.total_sleep_ms(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert!(start.elapsed() > Duration::ZERO);
 
         let fresh_locs = sender
             .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
@@ -1404,16 +1433,16 @@ mod tests {
         assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(backoff.total_sleep_ms(), 0);
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(backoff.total_sleep_ms(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
 
         let records = crate::util::log::test_logger::since(log_start);
         assert!(
-            !records
-                .iter()
-                .any(|r| r.message == "retry later"
-                    && r.kv("error").is_some_and(|e| e.contains(marker))),
-            "KeyNotInRegion must not log backoff/retry later"
+            records.iter().any(|r| r.level == log::Level::Debug
+                && r.message == "retry later"
+                && r.kv("type") == Some("regionMiss")
+                && r.kv("error").is_some_and(|e| e.contains(marker))),
+            "KeyNotInRegion caller backoff should log retry later with type=regionMiss"
         );
         assert!(
             records.iter().any(|r| r.level == log::Level::Error
@@ -1422,7 +1451,10 @@ mod tests {
             "KeyNotInRegion should log an error record"
         );
         #[cfg(feature = "client-go-metrics")]
-        assert!(cop_region_err_metric_count("key_not_in_region", "41") > err_before);
+        {
+            assert!(cop_backoff_metric_samples("regionMiss") > bo_before);
+            assert!(cop_region_err_metric_count("key_not_in_region", "41") > err_before);
+        }
     }
 
     #[rstest::rstest]

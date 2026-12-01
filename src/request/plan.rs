@@ -1363,11 +1363,13 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
     } else if let Some(epoch_not_match) = &e.epoch_not_match {
         on_region_epoch_not_match(pd_client.clone(), region_store, epoch_not_match.clone()).await
     } else if e.key_not_in_region.is_some() {
-        // client-go `region_request.go:1910-1914`: invalidate region cache only (keep store
-        // cache and connection intact) and retry without sleeping.
+        // client-go `region_request.go:1910-1914`: log error, invalidate region cache only
+        // (keep store cache and connection intact), and return `Ok(false)` so
+        // `retry_on_region_error` / outer callers sleep with `BoRegionMiss` before relocating
+        // (`snapshot.go:557-568,858-868`, `scan.go:274-287`, TiDB `coprocessor.go:1556/1703`).
         error!(region:? = ver_id, error:? = e; "tikv reports KeyNotInRegion");
         pd_client.invalidate_region_cache(ver_id).await;
-        Ok(true)
+        Ok(false)
     } else if e.stale_command.is_some() || e.region_not_found.is_some() {
         pd_client.invalidate_region_cache(ver_id).await;
         Ok(false)
@@ -1393,6 +1395,13 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         // backoff and may run the one-shot follower probe for ServerIsBusy(0).
         Ok(false)
     } else if is_terminal_region_error(e) {
+        // `client-go` (`region_request.go:1870-1897`) fails immediately without invalidating
+        // caches or backing off on Leader-mode `FlashbackInProgress` / `FlashbackNotPrepared`,
+        // formatting `"region %d is in flashback progress, FlashbackStartTS is %d"` /
+        // `"region %d is not prepared for the flashback"` (surfaced as MySQL 1105 in TiDB).
+        // Downstream `tidb-rs` (`driver/error.rs`) maps `Error::RegionError` and should
+        // format these two variants accordingly instead of falling through to
+        // `RegionUnavailable`.
         Err(Error::RegionError(Box::new(e.clone())))
     } else {
         debug!(
@@ -3553,7 +3562,7 @@ mod test {
     #[case(MultiRegionReadKind::Get, 2, b"ok")]
     #[case(MultiRegionReadKind::BatchGet, 3, b"okok")]
     #[tokio::test(start_paused = true)]
-    async fn retryable_multi_region_key_not_in_region_reloads_region_only_without_backoff(
+    async fn retryable_multi_region_key_not_in_region_reloads_region_only_with_region_miss_backoff(
         #[case] read_kind: MultiRegionReadKind,
         #[case] expected_region_calls: usize,
         #[case] expected_value: &[u8],
@@ -3625,19 +3634,24 @@ mod test {
         *pd_for_hook.retry.regions.lock().unwrap() = new_regions;
 
         #[cfg(feature = "client-go-metrics")]
-        let err_before = {
+        let (bo_before, err_before) = {
             metrics::register();
-            region_err_metric_count("key_not_in_region", "41")
+            (
+                backoff_metric_samples("regionMiss"),
+                region_err_metric_count("key_not_in_region", "41"),
+            )
         };
         let log_start = crate::util::log::test_logger::checkpoint();
         let start = tokio::time::Instant::now();
         let bo = Backoff::time_budget(20_000).start();
 
-        let got = run_multi_region_read(pd_client.clone(), read_kind, bo, None)
+        let got = run_multi_region_read(pd_client.clone(), read_kind, bo.clone(), None)
             .await
             .unwrap();
         assert_eq!(got, expected_value);
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(bo.total_sleep_ms(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(2));
+        assert!(start.elapsed() > Duration::ZERO);
         assert_eq!(
             pd_client.retry.get_region_calls.load(Ordering::SeqCst),
             expected_region_calls
@@ -3646,9 +3660,11 @@ mod test {
 
         let records = crate::util::log::test_logger::since(log_start);
         assert!(
-            !records.iter().any(|r| r.message == "retry later"
+            records.iter().any(|r| r.level == log::Level::Debug
+                && r.message == "retry later"
+                && r.kv("type") == Some("regionMiss")
                 && r.kv("error").is_some_and(|e| e.contains(&marker))),
-            "KeyNotInRegion must not log backoff/retry later"
+            "KeyNotInRegion should log retry later with type=regionMiss"
         );
         assert!(
             records.iter().any(|r| r.level == log::Level::Error
@@ -3657,7 +3673,10 @@ mod test {
             "KeyNotInRegion should log an error record"
         );
         #[cfg(feature = "client-go-metrics")]
-        assert!(region_err_metric_count("key_not_in_region", "41") > err_before);
+        {
+            assert!(backoff_metric_samples("regionMiss") > bo_before);
+            assert!(region_err_metric_count("key_not_in_region", "41") > err_before);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3674,9 +3693,14 @@ mod test {
         let pd_client = PlanCachePdClient::new(vec![rr1_region(1, vec![], vec![20], 1, 41)], kv);
         let start = tokio::time::Instant::now();
         let bo = Backoff::time_budget(10).start();
-        let err = run_multi_region_read(pd_client.clone(), MultiRegionReadKind::Get, bo, None)
-            .await
-            .unwrap_err();
+        let err = run_multi_region_read(
+            pd_client.clone(),
+            MultiRegionReadKind::Get,
+            bo.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             err,
             Error::BackoffExhausted {
@@ -3684,7 +3708,9 @@ mod test {
                 ref last,
             } if matches!(**last, Error::RegionError(ref re) if re.key_not_in_region.is_some())
         ));
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        // RegionMiss (2 + 4 + 8 = 14ms >= 10ms) -> 4 PD region reloads, store cache kept.
+        assert_eq!(bo.total_sleep_ms(), 14);
+        assert_eq!(start.elapsed(), Duration::from_millis(14));
         assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 4);
         assert_eq!(pd_client.retry.get_store_calls.load(Ordering::SeqCst), 1);
     }
