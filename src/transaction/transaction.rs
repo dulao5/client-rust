@@ -508,9 +508,13 @@ impl<PdC: PdClient> Transaction<PdC> {
             .map(KvPair::into_key))
     }
 
-    /// A [`CopSender`](crate::CopSender) reading at the transaction's timestamp.
+    /// A [`CopSender`](crate::CopSender) reading at the transaction's timestamp, inheriting its
+    /// configured [`ReplicaRead`] policy.
     pub fn cop_sender(&self) -> Result<super::CopSender<PdC>> {
-        super::CopSender::new(self.rpc.clone(), self.keyspace, self.timestamp.clone())
+        Ok(
+            super::CopSender::new(self.rpc.clone(), self.keyspace, self.timestamp.clone())?
+                .with_replica_read(self.options.replica_read.clone()),
+        )
     }
 
     /// Create an owned streaming scanner over `range` with `options`.

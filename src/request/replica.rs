@@ -206,6 +206,7 @@ impl ReplicaSelector {
     const LEADER_BUSY_PROBE_THRESHOLD: u8 = 2;
 
     /// Build a selector for `region` in [`ReplicaReadType::Leader`] mode.
+    #[cfg(test)]
     pub(crate) fn new(region: RegionWithLeader, is_read_req: bool) -> Self {
         Self::new_with_mode(region, is_read_req, ReplicaRead::leader())
     }

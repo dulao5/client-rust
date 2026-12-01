@@ -180,6 +180,8 @@ pub use crate::transaction::CheckLevel;
 #[doc(inline)]
 pub use crate::transaction::Client as TransactionClient;
 #[doc(inline)]
+pub use crate::transaction::CopSendOptions;
+#[doc(inline)]
 pub use crate::transaction::CopSender;
 #[doc(inline)]
 pub use crate::transaction::KVScanner;

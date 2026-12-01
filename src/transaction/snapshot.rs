@@ -141,9 +141,10 @@ impl Snapshot {
         self.transaction.replica_read()
     }
 
-    /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp: one
-    /// coprocessor RPC per region with client-go `SendReqCtx` semantics, for callers that
-    /// build and schedule the tasks themselves.
+    /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp, inheriting its
+    /// configured [`ReplicaRead`] policy: one coprocessor RPC per region with
+    /// client-go `SendReqCtx` semantics, for callers that build and schedule the tasks
+    /// themselves.
     pub fn cop_sender(&self) -> Result<crate::CopSender> {
         self.transaction.cop_sender()
     }
