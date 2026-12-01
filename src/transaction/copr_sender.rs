@@ -22,9 +22,12 @@
 //!   is returned without invalidating the region cache so the outer caller backs off
 //!   `BoRegionMiss` once and retries with the default timeout;
 //! - gRPC errors and region errors client-go retries in place (`NotLeader`, `ServerIsBusy`,
-//!   `ReadIndexNotReady`, `ProposalInMergingMode`, `RegionNotInitialized`, TiKV-behind
-//!   `EpochNotMatch`, follower `RegionNotFound`, follower `FlashbackInProgress`) are retried via
-//!   [`ReplicaSelector`], charged to the caller's [`Backoff`];
+//!   `ReadIndexNotReady`, `ProposalInMergingMode`, `RegionNotInitialized`, `StaleCommand`,
+//!   TiKV-behind `EpochNotMatch`, follower `RegionNotFound`, follower `FlashbackInProgress`) are
+//!   retried via [`ReplicaSelector`] (with `StaleCommand` retrying the leader up to 10 attempts or
+//!   stepping across candidates in non-Leader mode with zero backoff and zero cache invalidation,
+//!   only invalidating + returning fake `EpochNotMatch` if all candidates exhaust); charged waits
+//!   draw from the caller's [`Backoff`];
 //! - the region errors client-go hands back (TiKV-ahead or empty `EpochNotMatch`, leader
 //!   `RegionNotFound`, `KeyNotInRegion`, `StoreNotMatch`, out-of-region `NotLeader` hints, unknown
 //!   ones) update the cache (including inserting `EpochNotMatch.current_regions` without a PD
@@ -544,6 +547,7 @@ impl<PdC: PdClient> CopSender<PdC> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // go: client-go locate.RegionRequestSender.onRegionError L2
     async fn handle_cop_region_error(
         &self,
         bo: &mut Backoff,
@@ -761,16 +765,19 @@ impl<PdC: PdClient> CopSender<PdC> {
         }
 
         if region_error.stale_command.is_some() {
-            let t = metrics::backoff_type_for_region_error(&region_error);
-            let resolved =
-                handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
-            if !resolved {
-                Self::backoff(bo, t, Error::RegionError(Box::new(region_error))).await?;
-            }
-            return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            })));
+            // client-go `region_request.go:1969-1981`: with a replica selector active,
+            // `StaleCommand` neither sleeps nor invalidates the cached region; retry in place via
+            // `ReplicaSelector` (leader up to `MAX_REPLICA_ATTEMPT = 10` then voters in Leader
+            // mode, or next untried peer in non-Leader modes), invalidating only if all
+            // candidates exhaust in `finish_exhausted_round`.
+            metrics::region_error(&region_error, target.peer.store_id);
+            debug!(
+                region:? = ver_id,
+                store_id = target.peer.store_id;
+                "tikv reports `StaleCommand`"
+            );
+            selector.on_stale_command();
+            return Ok(RegionErrOutcome::ContinueRound);
         }
 
         let _ = handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
@@ -1502,11 +1509,11 @@ mod tests {
         async fn on_region_epoch_not_match(
             &self,
             ver_id: RegionVerId,
-            responding_store_id: Option<crate::region::StoreId>,
+            leader_hint_store_id: Option<crate::region::StoreId>,
             current_regions: Vec<metapb::Region>,
         ) -> EpochNotMatchOutcome {
             self.cache
-                .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+                .on_region_epoch_not_match(ver_id, leader_hint_store_id, current_regions)
                 .await
         }
     }
@@ -3768,6 +3775,277 @@ mod tests {
         assert_eq!(backoff.total_sleep_ms(), 0);
         assert!(pd_client
             .cached_region_for_ver_id(&r470.ver_id())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cop_stale_command_retries_in_place_without_backoff_or_cache_invalidation() {
+        // 1. Leader mode: leader 41 returns StaleCommand twice, then NotLeader(Some(42)) ->
+        // retries with 0 sleeps, 0 cache invalidation, and 0 PD calls.
+        let r480 = make_multi_region(480, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let peer_42 = r480
+            .region
+            .peers
+            .iter()
+            .find(|p| p.store_id == 42)
+            .unwrap()
+            .clone();
+        let peer_42_hint = peer_42.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let (mock_pd, pd_client, sender, recorded) = setup_cached_sender(
+            vec![r480.clone()],
+            Default::default(),
+            None,
+            move |attempt, _| {
+                let step = calls_hook.fetch_add(1, Ordering::SeqCst);
+                if step < 2 {
+                    assert_eq!(attempt.store_id, 41);
+                    region_err(errorpb::Error {
+                        stale_command: Some(Default::default()),
+                        ..Default::default()
+                    })
+                } else if step == 2 {
+                    assert_eq!(attempt.store_id, 41);
+                    region_err(errorpb::Error {
+                        not_leader: Some(errorpb::NotLeader {
+                            region_id: 480,
+                            leader: Some(peer_42_hint.clone()),
+                        }),
+                        ..Default::default()
+                    })
+                } else {
+                    ok("recovered-from-stale-command")
+                }
+            },
+        );
+        let mut backoff = bo();
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![10])])
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let res = sender
+            .send(
+                &mut backoff,
+                &r480.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"recovered-from-stale-command");
+        assert_eq!(res.rpc_ctx.unwrap().store_id, 42);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            pd_client
+                .cached_region_for_ver_id(&r480.ver_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .leader
+                .unwrap()
+                .store_id,
+            42
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 4);
+
+        // 2. Leader mode fallback after 10 leader attempts on StaleCommand: steps to voter 42
+        // (`replica_read = false`) and updates leader without invalidation or backoff.
+        let r481 = make_multi_region(481, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let (mock_pd2, pd_client2, sender2, recorded2) = setup_cached_sender(
+            vec![r481.clone()],
+            Default::default(),
+            None,
+            move |attempt, _| {
+                if attempt.store_id == 41 {
+                    region_err(errorpb::Error {
+                        stale_command: Some(Default::default()),
+                        ..Default::default()
+                    })
+                } else {
+                    ok("follower-became-leader")
+                }
+            },
+        );
+        let mut backoff2 = bo();
+        sender2
+            .locate_key_ranges(&mut backoff2, &[(vec![1], vec![10])])
+            .await
+            .unwrap();
+        let start2 = tokio::time::Instant::now();
+        let res2 = sender2
+            .send(
+                &mut backoff2,
+                &r481.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.resp.data, b"follower-became-leader");
+        assert_eq!(res2.rpc_ctx.unwrap().store_id, 42);
+        assert_eq!(start2.elapsed(), Duration::ZERO);
+        assert_eq!(backoff2.total_sleep_ms(), 0);
+        assert_eq!(mock_pd2.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        {
+            let attempts2 = recorded2.lock().unwrap();
+            assert_eq!(attempts2.len(), 11);
+            assert!(attempts2[..10]
+                .iter()
+                .all(|a| a.store_id == 41 && !a.replica_read));
+            assert_eq!(attempts2[10].store_id, 42);
+            assert!(!attempts2[10].replica_read);
+        }
+        assert_eq!(
+            pd_client2
+                .cached_region_for_ver_id(&r481.ver_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .leader
+                .unwrap()
+                .store_id,
+            42
+        );
+
+        // 3. Follower mode: first follower returns StaleCommand -> immediately steps to next peer
+        // (`maxAttempt = 1`), 0 sleeps, 0 cache invalidation.
+        let r482 = make_multi_region(482, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let first_follower_seen = Arc::new(AtomicUsize::new(0));
+        let ff_hook = first_follower_seen.clone();
+        let (mock_pd3, pd_client3, base_sender3, recorded3) =
+            setup_cached_sender(vec![r482.clone()], Default::default(), None, move |_, _| {
+                if ff_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    region_err(errorpb::Error {
+                        stale_command: Some(Default::default()),
+                        ..Default::default()
+                    })
+                } else {
+                    ok("next-replica-ok")
+                }
+            });
+        let sender3 = base_sender3.with_replica_read(ReplicaRead::follower());
+        let mut backoff3 = bo();
+        sender3
+            .locate_key_ranges(&mut backoff3, &[(vec![1], vec![10])])
+            .await
+            .unwrap();
+        let start3 = tokio::time::Instant::now();
+        let res3 = sender3
+            .send(
+                &mut backoff3,
+                &r482.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res3.resp.data, b"next-replica-ok");
+        assert_eq!(start3.elapsed(), Duration::ZERO);
+        assert_eq!(backoff3.total_sleep_ms(), 0);
+        assert_eq!(mock_pd3.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert!(pd_client3
+            .cached_region_for_ver_id(&r482.ver_id())
+            .await
+            .unwrap()
+            .is_some());
+        {
+            let attempts3 = recorded3.lock().unwrap();
+            assert_eq!(attempts3.len(), 2);
+            assert_ne!(attempts3[0].store_id, attempts3[1].store_id);
+        }
+
+        // 4. Infinite StaleCommand on ALL replicas exhausts bounded attempts (10 leader + 2 followers
+        // in Leader mode; 3 peers in Follower mode), invalidates cache once, and returns
+        // pseudo EpochNotMatch with ZERO inner sleeps.
+        for mode in [ReplicaRead::leader(), ReplicaRead::follower()] {
+            let r483 = make_multi_region(483, vec![], vec![20], 1, &[41, 42, 43], 41);
+            let expected_attempts = if mode == ReplicaRead::leader() { 12 } else { 3 };
+            let (mock_pd4, pd_client4, base_sender4, recorded4) =
+                setup_cached_sender(vec![r483.clone()], Default::default(), None, move |_, _| {
+                    region_err(errorpb::Error {
+                        stale_command: Some(Default::default()),
+                        ..Default::default()
+                    })
+                });
+            let sender4 = base_sender4.with_replica_read(mode);
+            let mut backoff4 = bo();
+            sender4
+                .locate_key_ranges(&mut backoff4, &[(vec![1], vec![10])])
+                .await
+                .unwrap();
+            let start4 = tokio::time::Instant::now();
+            let res4 = sender4
+                .send(
+                    &mut backoff4,
+                    &r483.ver_id(),
+                    coprocessor::Request::default(),
+                    crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            assert!(res4
+                .resp
+                .region_error
+                .as_ref()
+                .and_then(|e| e.epoch_not_match.as_ref())
+                .is_some());
+            assert!(res4.rpc_ctx.is_none());
+            assert_eq!(start4.elapsed(), Duration::ZERO);
+            assert_eq!(backoff4.total_sleep_ms(), 0);
+            assert_eq!(mock_pd4.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+            assert!(pd_client4
+                .cached_region_for_ver_id(&r483.ver_id())
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(recorded4.lock().unwrap().len(), expected_attempts);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cop_region_not_found_leader_mode_invalidates_without_inner_sleep() {
+        let r484 = make_multi_region(484, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let (mock_pd, pd_client, sender, recorded) =
+            setup_cached_sender(vec![r484.clone()], Default::default(), None, move |_, _| {
+                region_err(errorpb::Error {
+                    region_not_found: Some(errorpb::RegionNotFound { region_id: 484 }),
+                    ..Default::default()
+                })
+            });
+        let mut backoff = bo();
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![10])])
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let res = sender
+            .send(
+                &mut backoff,
+                &r484.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(res
+            .resp
+            .region_error
+            .as_ref()
+            .and_then(|e| e.region_not_found.as_ref())
+            .is_some());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r484.ver_id())
             .await
             .unwrap()
             .is_none());

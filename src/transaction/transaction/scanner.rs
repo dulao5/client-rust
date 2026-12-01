@@ -2525,11 +2525,11 @@ mod tests {
         async fn on_region_epoch_not_match(
             &self,
             ver_id: RegionVerId,
-            responding_store_id: Option<crate::region::StoreId>,
+            leader_hint_store_id: Option<crate::region::StoreId>,
             current_regions: Vec<metapb::Region>,
         ) -> crate::region_cache::EpochNotMatchOutcome {
             self.cache
-                .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+                .on_region_epoch_not_match(ver_id, leader_hint_store_id, current_regions)
                 .await
         }
     }
