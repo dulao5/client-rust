@@ -169,19 +169,81 @@ pub struct Connection {
     security_mgr: Arc<SecurityManager>,
 }
 
+// go: pd/client servicediscovery.pdServiceDiscovery.initRetry L2
+async fn init_retry<T, F, Fut>(max_retries: usize, retry_interval: Duration, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let attempts = max_retries.max(1);
+    let mut ticker = if !retry_interval.is_zero() {
+        let mut iv = tokio::time::interval(retry_interval);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate tick at t=0 so subsequent ticks align with `retry_interval`
+        // (matching Go `time.NewTicker(time.Second)`).
+        iv.tick().await;
+        Some(iv)
+    } else {
+        None
+    };
+
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) => last_err = Some(err),
+        }
+        if attempt + 1 < attempts {
+            if let Some(iv) = ticker.as_mut() {
+                iv.tick().await;
+            }
+        }
+    }
+    Err(last_err.expect("attempts >= 1"))
+}
+
 impl Connection {
     pub fn new(security_mgr: Arc<SecurityManager>) -> Connection {
         Connection { security_mgr }
     }
 
-    pub async fn connect_cluster(
+    // go: pd/client servicediscovery.pdServiceDiscovery.Init L2
+    pub async fn connect_cluster_with_retry(
         &self,
         endpoints: &[String],
         timeout: Duration,
+        max_retries: usize,
+        retry_interval: Duration,
     ) -> Result<Cluster> {
-        let members = self.validate_endpoints(endpoints, timeout).await?;
-        let (client, keyspace_client, members) = self.try_connect_leader(&members, timeout).await?;
+        if endpoints.is_empty() {
+            return Err(Error::PdClientError(
+                "PD endpoints list is empty".to_owned(),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(endpoints.len());
+        for ep in endpoints {
+            if !seen.insert(ep) {
+                return Err(internal_err!("duplicated PD endpoint {}", ep));
+            }
+        }
+
+        let members = init_retry(max_retries, retry_interval, || {
+            self.validate_endpoints(endpoints, timeout)
+        })
+        .await?;
+        let (client, keyspace_client, members) =
+            init_retry(max_retries, retry_interval, || async {
+                match self.try_connect_leader(&members, timeout).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        warn!(error:% = e; "[pd] failed to update member");
+                        Err(e)
+                    }
+                }
+            })
+            .await?;
         let id = members.header.as_ref().unwrap().cluster_id;
+        info!("cluster-id" = id; "[pd] init cluster id");
         let tso = TimestampOracle::new(id, &client)?;
         let cluster = Cluster {
             id,
@@ -212,6 +274,7 @@ impl Connection {
         Ok(())
     }
 
+    // go: pd/client servicediscovery.pdServiceDiscovery.initClusterID L2
     async fn validate_endpoints(
         &self,
         endpoints: &[String],
@@ -228,9 +291,10 @@ impl Connection {
 
             let (_, _, resp) = match self.connect(ep, timeout).await {
                 Ok(resp) => resp,
-                // Ignore failed PD node.
+                // Ignore failed PD node and let `init_retry` retry across transient failures /
+                // TLS mismatches (matching Go `pd/client` `initClusterID`).
                 Err(e) => {
-                    warn!(endpoint = ep.as_str(), error:? = e; "PD endpoint failed to respond");
+                    warn!(url = ep.as_str(), error:% = e; "[pd] failed to get cluster id");
                     continue;
                 }
             };
@@ -621,5 +685,111 @@ mod tests {
         );
 
         accept.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_connect_cluster_with_retry_exhausts_and_logs_pd_warn() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
+
+        // Simulate a plaintext-vs-TLS mismatch server: accepts TCP, writes a non-HTTP/2 TLS alert
+        // byte sequence, and immediately closes the connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_task = accepted.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let conn = Connection::new(Arc::new(SecurityManager::default()));
+
+        // Static invalid input (duplicated endpoint) fails fast without retrying.
+        let Err(dup_err) = conn
+            .connect_cluster_with_retry(
+                &[endpoint.clone(), endpoint.clone()],
+                Duration::from_millis(200),
+                5,
+                Duration::from_secs(10),
+            )
+            .await
+        else {
+            panic!("duplicated endpoint must fail fast");
+        };
+        assert!(dup_err.to_string().contains("duplicated PD endpoint"));
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+        // Mismatched PD retries `max_retries` times at `retry_interval`, emitting Go's warn log.
+        let log_start = crate::util::log::test_logger::checkpoint();
+        let start = Instant::now();
+        let Err(err) = conn
+            .connect_cluster_with_retry(
+                std::slice::from_ref(&endpoint),
+                Duration::from_millis(300),
+                3,
+                Duration::from_millis(60),
+            )
+            .await
+        else {
+            panic!("mismatched PD must fail after exhausting retries");
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "expected at least 2 retry intervals (120ms nominal), took {elapsed:?}"
+        );
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 3,
+            "expected at least 3 TCP connection attempts across 3 retries, got {}",
+            accepted.load(Ordering::SeqCst)
+        );
+        assert!(matches!(err, Error::PdClientError(_)));
+
+        let records = crate::util::log::test_logger::since(log_start);
+        let pd_warns: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r.level == log::Level::Warn
+                    && r.message == "[pd] failed to get cluster id"
+                    && r.kv("url") == Some(endpoint.as_str())
+            })
+            .collect();
+        assert_eq!(
+            pd_warns.len(),
+            3,
+            "expected 3 '[pd] failed to get cluster id' warnings, got {:?}",
+            records
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_init_retry_recovers_after_transient_failures() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let val = init_retry(5, Duration::from_millis(10), || {
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Err(Error::PdClientError(
+                        "transient TLS/startup error".to_owned(),
+                    ))
+                } else {
+                    Ok(77u64)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(val, 77);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

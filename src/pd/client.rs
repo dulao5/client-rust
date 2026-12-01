@@ -1023,7 +1023,15 @@ impl PdRpcClient<TikvConnect, Cluster> {
                 .with_connection_count(config.grpc_connection_count)
                 .with_batch_config(config.batch.clone())
             },
-            |security_mgr| RetryClient::connect(pd_endpoints, security_mgr, config.timeout),
+            |security_mgr| {
+                RetryClient::connect_with_retry(
+                    pd_endpoints,
+                    security_mgr,
+                    config.timeout,
+                    config.pd_init_max_retries,
+                    config.pd_init_retry_interval,
+                )
+            },
             enable_codec,
         )
         .await

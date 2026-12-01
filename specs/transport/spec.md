@@ -57,7 +57,33 @@ Reference: `client-go` commit `c3b50791b9fb` (`internal/client/client.go`, `conf
 
 ---
 
-## 3. Traceability Matrix
+## 3. PD Startup Connection & TLS Retry Parity (`tidb-rs#624`)
+
+### 3.1 `pd/client` behavior
+
+- `pd/client` (`opt/option.go:28`, `servicediscovery/pd_service_discovery.go:474-526, 814-839`):
+  - Defaults `maxInitClusterRetries = 100` (configurable via `opt.WithMaxRetryTimes`).
+  - `pdServiceDiscovery.Init()` wraps `initClusterID` and `updateMember` in `initRetry(f)` using a `1s` ticker (`time.NewTicker(time.Second)`) up to `MaxRetryTimes` attempts.
+  - On each failed `GetMembers` probe during `initClusterID` (including TLS handshake failure on wrong CA or plaintext/TLS mismatch, connection refused, or timeout), logs `log.Warn("[pd] failed to get cluster id", zap.String("url", url), errs.ZapError(err))` and keeps retrying. On success, logs `log.Info("[pd] init cluster id", zap.Uint64("cluster-id", c.clusterID))`.
+  - Static invalid TLS file paths (unreadable/malformed CA/cert/key) still fail fast before `initRetry` during `SecurityOption.ToTLSConfig()`.
+
+### 3.2 `client-rust` implementation
+
+- **`Config` (`src/config.rs`)**:
+  - Adds `pd_init_max_retries: usize` (default `100`, `DEFAULT_PD_INIT_MAX_RETRIES`, `with_pd_init_max_retries` clamped to `>= 1`) and `pd_init_retry_interval: Duration` (default `1s`, `DEFAULT_PD_INIT_RETRY_INTERVAL`, `with_pd_init_retry_interval`).
+- **`Connection::connect_cluster_with_retry` (`src/pd/cluster.rs`, wired from `RetryClient::connect_with_retry` and `PdRpcClient::connect`)**:
+  - Validates static endpoint input (non-empty, no duplicate endpoints) before retrying.
+  - Wraps both `validate_endpoints` (`initClusterID`) and `try_connect_leader` (`updateMember`) in `init_retry(max_retries, retry_interval, ...)` using `tokio::time::interval` with `MissedTickBehavior::Delay` (matching Go's 1-buffered `time.NewTicker(time.Second)` — 1 attempt/sec on fast TLS errors, no extra 1 s sleep after a 3 s timeout).
+  - Emits `warn!(url = ep.as_str(), error:% = e; "[pd] failed to get cluster id")` per failed endpoint probe, `warn!(error:% = e; "[pd] failed to update member")` per failed leader connect, and `info!("cluster-id" = id; "[pd] init cluster id")` on success.
+  - Because `SecurityManager::tls_channel` reloads CA/cert/key files on each connect attempt, replacing a wrong CA file on disk during the 100-attempt startup window lets the client recover automatically without restarting.
+
+### 3.3 Known differences
+
+1. **Trailing tick on final failure**: Go's `initRetry` waits one final `1s` tick after the 100th failed attempt before returning the error, whereas `client-rust` returns immediately after the final attempt (`attempt + 1 == attempts`).
+
+---
+
+## 4. Traceability Matrix
 
 | Reference | Location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
@@ -67,3 +93,4 @@ Reference: `client-go` commit `c3b50791b9fb` (`internal/client/client.go`, `conf
 | `tikv.KVStore.getTimestampWithRetry` / `TsoMaxBackoff` | `tikv/kv.go:404,474,504-525`, `txnkv/transaction/2pc.go:1619` | `src/pd/client.rs` `TSO_MAX_BACKOFF_MS`, `get_timestamp_with_retry`, `PdRpcClient::{get_timestamp,get_timestamp_silent}` | L2 | `15_000 ms` `BackoffType::PdRpc` sleep budget -> `Error::BackoffExhausted { kind: PdRpc }` |
 | `locate.RegionCache.loadRegion` / `loadRegionByID` | `internal/locate/region_cache.go:2137,2190` | `src/region_cache.rs` `RegionCache::{retry_pd_rpc,read_through_region_by_key,read_through_region_by_end_key,read_through_region_by_id}`, `src/request/plan.rs` `single_plan_handler`, `src/transaction/transaction/scanner.rs` `fetch_remote_page` | L2 | Retries `Error::is_pd_rpc_error()` region lookup failures under `BackoffType::PdRpc` (`DEFAULT_PD_RPC_BACKOFF_MS = 20_000 ms`) |
 | `locate.Store.initResolve` | `internal/locate/store_cache.go:472` | `src/region_cache.rs` `RegionCache::{read_through_store_by_id,read_through_all_stores}` | L2 | Foreground store loads retry under `BackoffType::PdRpc`; background 10 s refresh loop fails fast per tick |
+| `pd/client` `opt.maxInitClusterRetries` / `pdServiceDiscovery.{Init,initRetry,initClusterID}` | `opt/option.go:28`, `servicediscovery/pd_service_discovery.go:474-526,814-839` | `src/config.rs` `DEFAULT_PD_INIT_MAX_RETRIES`/`DEFAULT_PD_INIT_RETRY_INTERVAL`, `src/pd/cluster.rs` `init_retry`/`connect_cluster_with_retry`/`validate_endpoints` | L2 | Retries PD startup `GetMembers` + leader connect up to 100 times at 1 s ticker with `[pd] failed to get cluster id` WARN log |
