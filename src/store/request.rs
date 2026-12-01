@@ -8,6 +8,7 @@ use tonic::transport::Channel;
 use tonic::IntoRequest;
 
 use crate::proto::kvrpcpb;
+use crate::proto::metapb;
 use crate::proto::tikvpb::tikv_client::TikvClient;
 use crate::store::batch::BatchCmd;
 use crate::store::batch::BatchRespCmd;
@@ -42,7 +43,28 @@ pub trait Request: Any + Sync + Send + 'static {
     ) -> Result<Box<dyn Any>>;
     fn label(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
-    fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()>;
+    /// Whether this request is a transactional KV read eligible for `Context.replica_read`
+    /// (client-go `isReadReq`, `internal/locate/replica_selector.go:599-607`:
+    /// `Get`, `BatchGet`, `Scan`, `Cop` / `BatchCop` / `CopStream`).
+    fn is_read_req(&self) -> bool {
+        false
+    }
+    /// Set the routing target (`Context.region_id`, `region_epoch`, `peer`, `replica_read`,
+    /// `stale_read = false`) on this request.
+    ///
+    /// Defense-in-depth: `replica_read` is forced to `false` when `!self.is_read_req()`.
+    fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool);
+    fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
+        let leader_peer = leader.leader.as_ref().ok_or(Error::LeaderNotFound {
+            region: leader.ver_id(),
+        })?;
+        self.set_target(leader, leader_peer, false);
+        Ok(())
+    }
+    fn has_replica_read(&self) -> bool {
+        false
+    }
+    fn clear_replica_read(&mut self) {}
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion);
     /// Set `Context.resolved_locks` / `Context.committed_locks` (client-go: the request's
     /// `ResolvedLocks` / `CommittedLocks`, filled in `ClientHelper.SendReqCtx`). Requests
@@ -161,6 +183,23 @@ no_wall_time!(
     MvccGetByKeyResponse
 );
 
+/// Write routing target fields onto `Context`, enforcing that `replica_read` is never
+/// enabled on non-read requests and always clearing `stale_read`.
+pub(crate) fn apply_target_to_context(
+    ctx: &mut Option<kvrpcpb::Context>,
+    region: &RegionWithLeader,
+    peer: &metapb::Peer,
+    replica_read: bool,
+    is_read_req: bool,
+) {
+    let ctx = ctx.get_or_insert_with(kvrpcpb::Context::default);
+    ctx.region_id = region.region.id;
+    ctx.region_epoch = region.region.region_epoch.clone();
+    ctx.peer = Some(peer.clone());
+    ctx.replica_read = replica_read && is_read_req;
+    ctx.stale_read = false;
+}
+
 /// The store a request is addressed to (`Context.peer.store_id`; client-go labels its RPC
 /// metrics with it), 0 if not routed yet.
 pub(crate) fn context_store_id(ctx: Option<&kvrpcpb::Context>) -> u64 {
@@ -169,10 +208,10 @@ pub(crate) fn context_store_id(ctx: Option<&kvrpcpb::Context>) -> u64 {
 
 macro_rules! impl_request {
     ($name: ident, $resp: ident, $fun: ident, $label: literal, $cmd: ident) => {
-        impl_request!(@impl $name, $resp, $fun, $label, $cmd, {});
+        impl_request!(@impl $name, $resp, $fun, $label, $cmd, false, {});
     };
     ($name: ident, $resp: ident, $fun: ident, $label: literal, $cmd: ident, batch $batch: ident) => {
-        impl_request!(@impl $name, $resp, $fun, $label, $cmd, {
+        impl_request!(@impl $name, $resp, $fun, $label, $cmd, false, {
             fn batch_cmd(&self, timeout: Duration) -> Option<(BatchCmd, Duration)> {
                 let mut request = self.clone();
                 let timeout = with_deadline(&mut request.context, timeout);
@@ -203,7 +242,39 @@ macro_rules! impl_request {
             }
         });
     };
-    (@impl $name: ident, $resp: ident, $fun: ident, $label: literal, $cmd: ident, { $($batch_fns: tt)* }) => {
+    ($name: ident, $resp: ident, $fun: ident, $label: literal, $cmd: ident, read, batch $batch: ident) => {
+        impl_request!(@impl $name, $resp, $fun, $label, $cmd, true, {
+            fn batch_cmd(&self, timeout: Duration) -> Option<(BatchCmd, Duration)> {
+                let mut request = self.clone();
+                let timeout = with_deadline(&mut request.context, timeout);
+                Some((BatchCmd::$batch(request), timeout))
+            }
+
+            fn batch_response(
+                &self,
+                result: std::result::Result<BatchRespCmd, tonic::Status>,
+                elapsed: Duration,
+            ) -> Result<Box<dyn Any>> {
+                let result = result.and_then(|cmd| match cmd {
+                    BatchRespCmd::$batch(resp) => Ok(resp),
+                    _ => Err(tonic::Status::internal("mismatched batch response")),
+                });
+                let wall_ns = result.as_ref().map_or(0, |r| {
+                    <kvrpcpb::$resp as TikvWallTime>::tikv_wall_time_ns(r)
+                });
+                crate::metrics::rpc(
+                    crate::metrics::CmdType::$cmd,
+                    context_store_id(self.context.as_ref()),
+                    elapsed,
+                    wall_ns,
+                );
+                result
+                    .map(|r| Box::new(r) as Box<dyn Any>)
+                    .map_err(Error::from)
+            }
+        });
+    };
+    (@impl $name: ident, $resp: ident, $fun: ident, $label: literal, $cmd: ident, $is_read: expr, { $($batch_fns: tt)* }) => {
         #[async_trait]
         impl Request for kvrpcpb::$name {
             async fn dispatch(
@@ -239,15 +310,34 @@ macro_rules! impl_request {
                 self
             }
 
-            fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
-                let ctx = self.context.get_or_insert(kvrpcpb::Context::default());
-                let leader_peer = leader.leader.as_ref().ok_or(Error::LeaderNotFound {
-                    region: leader.ver_id(),
-                })?;
-                ctx.region_id = leader.region.id;
-                ctx.region_epoch = leader.region.region_epoch.clone();
-                ctx.peer = Some(leader_peer.clone());
-                Ok(())
+            fn is_read_req(&self) -> bool {
+                $is_read
+            }
+
+            fn set_target(
+                &mut self,
+                region: &RegionWithLeader,
+                peer: &metapb::Peer,
+                replica_read: bool,
+            ) {
+                let is_read_req = self.is_read_req();
+                apply_target_to_context(
+                    &mut self.context,
+                    region,
+                    peer,
+                    replica_read,
+                    is_read_req,
+                );
+            }
+
+            fn has_replica_read(&self) -> bool {
+                self.context.as_ref().is_some_and(|c| c.replica_read)
+            }
+
+            fn clear_replica_read(&mut self) {
+                if let Some(ctx) = self.context.as_mut() {
+                    ctx.replica_read = false;
+                }
             }
 
             fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
@@ -338,8 +428,8 @@ impl_request!(
     RawCoprocessor
 );
 
-impl_request!(GetRequest, GetResponse, kv_get, "kv_get", Get, batch Get);
-impl_request!(ScanRequest, ScanResponse, kv_scan, "kv_scan", Scan, batch Scan);
+impl_request!(GetRequest, GetResponse, kv_get, "kv_get", Get, read, batch Get);
+impl_request!(ScanRequest, ScanResponse, kv_scan, "kv_scan", Scan, read, batch Scan);
 impl_request!(
     PrewriteRequest,
     PrewriteResponse,
@@ -357,7 +447,7 @@ impl_request!(
     BatchGetResponse,
     kv_batch_get,
     "kv_batch_get",
-    BatchGet, batch BatchGet);
+    BatchGet, read, batch BatchGet);
 impl_request!(
     BatchRollbackRequest,
     BatchRollbackResponse,
@@ -453,9 +543,133 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
         self
     }
 
+    fn set_target(
+        &mut self,
+        _region: &RegionWithLeader,
+        _peer: &metapb::Peer,
+        _replica_read: bool,
+    ) {
+    }
+
     fn set_leader(&mut self, _leader: &RegionWithLeader) -> Result<()> {
         Ok(())
     }
 
     fn set_api_version(&mut self, _api_version: kvrpcpb::ApiVersion) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::metapb::RegionEpoch;
+
+    fn sample_region_and_peer() -> (RegionWithLeader, metapb::Peer) {
+        let leader = metapb::Peer {
+            id: 1,
+            store_id: 41,
+            ..Default::default()
+        };
+        let follower = metapb::Peer {
+            id: 2,
+            store_id: 44,
+            ..Default::default()
+        };
+        let region = RegionWithLeader::new(
+            metapb::Region {
+                id: 7,
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 3,
+                    version: 9,
+                }),
+                peers: vec![leader.clone(), follower.clone()],
+                ..Default::default()
+            },
+            Some(leader),
+        );
+        (region, follower)
+    }
+
+    #[test]
+    fn is_read_req_and_set_target_enforce_read_only_and_clear_stale_read() {
+        let (region, follower) = sample_region_and_peer();
+
+        let mut get_req = kvrpcpb::GetRequest {
+            context: Some(kvrpcpb::Context {
+                stale_read: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(get_req.is_read_req());
+        get_req.set_target(&region, &follower, true);
+        let ctx = get_req.context.as_ref().unwrap();
+        assert_eq!(ctx.region_id, 7);
+        assert_eq!(ctx.region_epoch.as_ref().map(|e| e.version), Some(9));
+        assert_eq!(ctx.peer.as_ref(), Some(&follower));
+        assert!(ctx.replica_read);
+        assert!(!ctx.stale_read);
+
+        let mut batch_get_req = kvrpcpb::BatchGetRequest::default();
+        assert!(batch_get_req.is_read_req());
+        batch_get_req.set_target(&region, &follower, true);
+        assert!(batch_get_req.has_replica_read());
+        assert!(!batch_get_req.context.as_ref().unwrap().stale_read);
+
+        let mut scan_req = kvrpcpb::ScanRequest::default();
+        assert!(scan_req.is_read_req());
+        scan_req.set_target(&region, &follower, false);
+        assert!(!scan_req.has_replica_read());
+        assert!(!scan_req.context.as_ref().unwrap().stale_read);
+
+        let mut copr_req = crate::transaction::coprocessor::CoprocessorRpc {
+            inner: Default::default(),
+            timeout: Duration::from_secs(1),
+        };
+        assert!(copr_req.is_read_req());
+        copr_req.set_target(&region, &follower, true);
+        assert!(copr_req.has_replica_read());
+        assert!(!copr_req.inner.context.as_ref().unwrap().stale_read);
+
+        // Writes, 2PC, lock-resolver, and Raw requests never enable replica_read.
+        let mut prewrite = kvrpcpb::PrewriteRequest {
+            context: Some(kvrpcpb::Context {
+                replica_read: true,
+                stale_read: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!prewrite.is_read_req());
+        prewrite.set_target(&region, &follower, true);
+        let prewrite_ctx = prewrite.context.as_ref().unwrap();
+        assert_eq!(prewrite_ctx.peer.as_ref(), Some(&follower));
+        assert!(!prewrite_ctx.replica_read);
+        assert!(!prewrite_ctx.stale_read);
+
+        let mut commit = kvrpcpb::CommitRequest::default();
+        assert!(!commit.is_read_req());
+        commit.set_target(&region, &follower, true);
+        assert!(!commit.has_replica_read());
+
+        let mut check_txn = kvrpcpb::CheckTxnStatusRequest::default();
+        assert!(!check_txn.is_read_req());
+        check_txn.set_target(&region, &follower, true);
+        assert!(!check_txn.has_replica_read());
+
+        let mut raw_get = kvrpcpb::RawGetRequest::default();
+        assert!(!raw_get.is_read_req());
+        raw_get.set_target(&region, &follower, true);
+        assert!(!raw_get.has_replica_read());
+
+        let mut raw_copr = kvrpcpb::RawCoprocessorRequest::default();
+        assert!(!raw_copr.is_read_req());
+        raw_copr.set_target(&region, &follower, true);
+        assert!(!raw_copr.has_replica_read());
+
+        assert!(!kvrpcpb::ResolveLockRequest::default().is_read_req());
+        assert!(!kvrpcpb::ScanLockRequest::default().is_read_req());
+        assert!(!kvrpcpb::PessimisticLockRequest::default().is_read_req());
+        assert!(!kvrpcpb::RawPutRequest::default().is_read_req());
+        assert!(!kvrpcpb::StoreSafeTsRequest::default().is_read_req());
+    }
 }

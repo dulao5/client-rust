@@ -537,8 +537,17 @@ impl Request for RawCoprocessorRequest {
         self.inner.as_any()
     }
 
-    fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
-        self.inner.set_leader(leader)
+    fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
+        self.inner
+            .set_target(region, peer, replica_read && self.is_read_req());
+    }
+
+    fn has_replica_read(&self) -> bool {
+        self.inner.has_replica_read()
+    }
+
+    fn clear_replica_read(&mut self) {
+        self.inner.clear_replica_read();
     }
 
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {

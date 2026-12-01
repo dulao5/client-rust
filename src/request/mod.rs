@@ -171,9 +171,7 @@ mod test {
                 self
             }
 
-            fn set_leader(&mut self, _: &RegionWithLeader) -> Result<()> {
-                Ok(())
-            }
+            fn set_target(&mut self, _: &RegionWithLeader, _: &metapb::Peer, _: bool) {}
 
             fn set_api_version(&mut self, _: kvrpcpb::ApiVersion) {}
         }
@@ -263,9 +261,7 @@ mod test {
                 self
             }
 
-            fn set_leader(&mut self, _: &RegionWithLeader) -> Result<()> {
-                Ok(())
-            }
+            fn set_target(&mut self, _: &RegionWithLeader, _: &metapb::Peer, _: bool) {}
 
             fn set_api_version(&mut self, _: kvrpcpb::ApiVersion) {}
         }
@@ -357,9 +353,7 @@ mod test {
                 self
             }
 
-            fn set_leader(&mut self, _: &RegionWithLeader) -> Result<()> {
-                Ok(())
-            }
+            fn set_target(&mut self, _: &RegionWithLeader, _: &metapb::Peer, _: bool) {}
 
             fn set_api_version(&mut self, _: kvrpcpb::ApiVersion) {}
         }
@@ -561,9 +555,7 @@ mod test {
                 self
             }
 
-            fn set_leader(&mut self, _: &RegionWithLeader) -> Result<()> {
-                Ok(())
-            }
+            fn set_target(&mut self, _: &RegionWithLeader, _: &metapb::Peer, _: bool) {}
 
             fn set_api_version(&mut self, _: kvrpcpb::ApiVersion) {}
         }
@@ -846,9 +838,7 @@ mod test {
                 self
             }
 
-            fn set_leader(&mut self, _: &RegionWithLeader) -> Result<()> {
-                Ok(())
-            }
+            fn set_target(&mut self, _: &RegionWithLeader, _: &metapb::Peer, _: bool) {}
 
             fn set_api_version(&mut self, _: kvrpcpb::ApiVersion) {}
         }
