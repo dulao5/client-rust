@@ -51,6 +51,10 @@ thiserror = "1"
 tokio = { version = "1.21", features = ["sync", "rt-multi-thread", "macros"] }
 tonic = { version = "0.12", features = ["tls", "gzip"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+socket2 = { version = "0.5", features = ["all"] }
+
 [dev-dependencies]
 clap = "2"
 env_logger = "0.10"

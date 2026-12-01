@@ -199,6 +199,31 @@ impl SecurityManager {
         self.keepalive_timeout
     }
 
+    fn resolved_tcp_keepalive(&self) -> Option<Duration> {
+        if !self.keepalive_time.is_zero() {
+            // Unix socket TCP keepalive takes integer seconds (0 fails with EINVAL), whereas
+            // HTTP/2 keepalive supports sub-second intervals.
+            Some(self.keepalive_time.max(Duration::from_secs(1)))
+        } else {
+            Some(DEFAULT_GRPC_KEEPALIVE_TIME)
+        }
+    }
+
+    /// Resolved Linux `TCP_USER_TIMEOUT` value matching `grpc-go`
+    /// (`internal/transport/http2_client.go:270-275`).
+    ///
+    /// When HTTP/2 keepalive is enabled (`keepalive_time > 0`) and `keepalive_timeout > 0`,
+    /// returns `Some(keepalive_timeout.max(1ms))`. When keepalive is disabled or
+    /// `keepalive_timeout` is zero, returns `None` so the OS default (`0`) is left untouched.
+    // go: client-go grpc-go/internal/transport.newHTTP2Client L2
+    pub(crate) fn resolved_tcp_user_timeout(&self) -> Option<Duration> {
+        if self.keepalive_time.is_zero() || self.keepalive_timeout.is_zero() {
+            None
+        } else {
+            Some(self.keepalive_timeout.max(Duration::from_millis(1)))
+        }
+    }
+
     /// Connect to gRPC server using TLS connection. If TLS is not configured, use normal connection.
     pub async fn connect<Factory, Client>(
         &self,
@@ -240,9 +265,36 @@ impl SecurityManager {
             Some(timeout) => channel.connect_timeout(timeout),
             None => channel,
         };
-        let ch = channel.connect().await?;
+        let ch = self.connect_endpoint(channel, timeout).await?;
 
         Ok(factory(ch))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn connect_endpoint(
+        &self,
+        endpoint: Endpoint,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<Channel, tonic::transport::Error> {
+        if let Some(user_timeout) = self.resolved_tcp_user_timeout() {
+            let connector = TcpUserTimeoutConnector::new(
+                self.resolved_tcp_keepalive(),
+                timeout,
+                Some(user_timeout),
+            );
+            endpoint.connect_with_connector(connector).await
+        } else {
+            endpoint.connect().await
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    async fn connect_endpoint(
+        &self,
+        endpoint: Endpoint,
+        _timeout: Option<Duration>,
+    ) -> std::result::Result<Channel, tonic::transport::Error> {
+        endpoint.connect().await
     }
 
     pub(crate) async fn build_endpoint(&self, addr: &str) -> Result<Endpoint> {
@@ -301,25 +353,106 @@ impl SecurityManager {
     }
 
     fn endpoint(&self, addr: String) -> Result<Endpoint> {
-        let mut endpoint = Channel::from_shared(addr)?;
+        let mut endpoint = Channel::from_shared(addr)?.tcp_keepalive(self.resolved_tcp_keepalive());
         if !self.keepalive_time.is_zero() {
-            // Unix socket TCP keepalive takes integer seconds (0 fails with EINVAL), whereas
-            // HTTP/2 keepalive supports sub-second intervals. Do NOT set `keep_alive_while_idle(true)`:
-            // rely on tonic/hyper's default `false`, matching client-go (`PermitWithoutStream: false`)
-            // and PD's etcd gRPC enforcement policy (`MinTime = 5s`, `PermitWithoutStream = false`),
-            // which otherwise sends `GOAWAY ENHANCE_YOUR_CALM (too_many_pings)` on idle channels.
-            endpoint = endpoint
-                .tcp_keepalive(Some(self.keepalive_time.max(Duration::from_secs(1))))
-                .http2_keep_alive_interval(self.keepalive_time);
+            // Do NOT set `keep_alive_while_idle(true)`: rely on tonic/hyper's default `false`,
+            // matching client-go (`PermitWithoutStream: false`) and PD's etcd gRPC enforcement
+            // policy (`MinTime = 5s`, `PermitWithoutStream = false`), which otherwise sends
+            // `GOAWAY ENHANCE_YOUR_CALM (too_many_pings)` on idle channels.
+            endpoint = endpoint.http2_keep_alive_interval(self.keepalive_time);
             if !self.keepalive_timeout.is_zero() {
                 endpoint = endpoint.keep_alive_timeout(self.keepalive_timeout);
             }
-        } else {
-            endpoint = endpoint.tcp_keepalive(Some(DEFAULT_GRPC_KEEPALIVE_TIME));
         }
         Ok(endpoint)
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod linux_tcp_user_timeout {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+    use tonic::codegen::Service;
+    use tonic::transport::Uri;
+
+    /// Wraps hyper's `HttpConnector` to apply Linux `TCP_USER_TIMEOUT` on every newly opened TCP
+    /// socket (including reconnects), matching `grpc-go`'s `newHTTP2Client`
+    /// (`internal/transport/http2_client.go:270-275`).
+    #[derive(Clone)]
+    pub(super) struct TcpUserTimeoutConnector {
+        inner: HttpConnector,
+        tcp_user_timeout: Option<Duration>,
+    }
+
+    impl TcpUserTimeoutConnector {
+        pub(super) fn new(
+            tcp_keepalive: Option<Duration>,
+            connect_timeout: Option<Duration>,
+            tcp_user_timeout: Option<Duration>,
+        ) -> Self {
+            // Mirror `tonic::transport::Endpoint::connect` defaults (`tcp_nodelay = true`, matching
+            // Go's `net.Dial` default) so DNS resolution, non-HTTP URI handling (`https://`),
+            // TCP_NODELAY, TCP keepalive, and connect timeout match.
+            let mut inner = HttpConnector::new();
+            inner.enforce_http(false);
+            inner.set_nodelay(true);
+            inner.set_keepalive(tcp_keepalive);
+            inner.set_connect_timeout(connect_timeout);
+            Self {
+                inner,
+                tcp_user_timeout,
+            }
+        }
+    }
+
+    // go: client-go grpc-go/internal/syscall.SetTCPUserTimeout L1
+    fn apply_tcp_user_timeout(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+        socket2::SockRef::from(stream).set_tcp_user_timeout(Some(timeout))
+    }
+
+    impl Service<Uri> for TcpUserTimeoutConnector {
+        type Response = TokioIo<TcpStream>;
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+        type Future =
+            Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            self.inner.poll_ready(cx).map_err(Into::into)
+        }
+
+        // go: client-go grpc-go/internal/transport.newHTTP2Client L2
+        fn call(&mut self, dst: Uri) -> Self::Future {
+            let fut = self.inner.call(dst);
+            let tcp_user_timeout = self.tcp_user_timeout;
+            Box::pin(async move {
+                let io = fut.await?;
+                if let Some(timeout) = tcp_user_timeout {
+                    apply_tcp_user_timeout(io.inner(), timeout).map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!("failed to set TCP_USER_TIMEOUT={timeout:?}: {err}"),
+                        )
+                    })?;
+                }
+                Ok(io)
+            })
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use linux_tcp_user_timeout::TcpUserTimeoutConnector;
 
 #[cfg(test)]
 mod tests {
@@ -964,5 +1097,107 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
             res
         );
         let _ = rpc.await;
+    }
+
+    #[test]
+    fn test_resolved_tcp_user_timeout() {
+        let default_mgr = SecurityManager::default();
+        assert_eq!(
+            default_mgr.resolved_tcp_user_timeout(),
+            Some(DEFAULT_GRPC_KEEPALIVE_TIMEOUT)
+        );
+
+        let custom_mgr = SecurityManager::default()
+            .with_keepalive(Duration::from_secs(10), Duration::from_millis(750));
+        assert_eq!(
+            custom_mgr.resolved_tcp_user_timeout(),
+            Some(Duration::from_millis(750))
+        );
+
+        let sub_ms_mgr = SecurityManager::default()
+            .with_keepalive(Duration::from_secs(1), Duration::from_micros(500));
+        assert_eq!(
+            sub_ms_mgr.resolved_tcp_user_timeout(),
+            Some(Duration::from_millis(1))
+        );
+
+        let disabled_time =
+            SecurityManager::default().with_keepalive(Duration::ZERO, Duration::from_secs(3));
+        assert_eq!(disabled_time.resolved_tcp_user_timeout(), None);
+
+        let disabled_timeout =
+            SecurityManager::default().with_keepalive(Duration::from_secs(10), Duration::ZERO);
+        assert_eq!(disabled_timeout.resolved_tcp_user_timeout(), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn test_linux_tcp_user_timeout_socket_option() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                held.push(stream);
+            }
+            held
+        });
+
+        let uri: tonic::transport::Uri = format!("http://{addr}").parse().unwrap();
+
+        // 1. Default keepalive timeout (3 s) sets kernel TCP_USER_TIMEOUT = 3000 ms and
+        //    preserves tonic/Go's TCP_NODELAY = true default.
+        let mut conn_3s = TcpUserTimeoutConnector::new(
+            Some(DEFAULT_GRPC_KEEPALIVE_TIME),
+            Some(Duration::from_secs(5)),
+            Some(DEFAULT_GRPC_KEEPALIVE_TIMEOUT),
+        );
+        future::poll_fn(|cx| conn_3s.poll_ready(cx)).await.unwrap();
+        let io_3s = conn_3s.call(uri.clone()).await.unwrap();
+        assert!(
+            io_3s.inner().nodelay().unwrap(),
+            "TCP_NODELAY must remain enabled to match tonic::Endpoint and Go net.Dial defaults"
+        );
+        assert_eq!(
+            socket2::SockRef::from(io_3s.inner())
+                .tcp_user_timeout()
+                .unwrap(),
+            Some(Duration::from_secs(3))
+        );
+
+        // 2. Custom timeout (750 ms) sets kernel TCP_USER_TIMEOUT = 750 ms.
+        let mut conn_custom = TcpUserTimeoutConnector::new(
+            Some(Duration::from_secs(1)),
+            None,
+            Some(Duration::from_millis(750)),
+        );
+        future::poll_fn(|cx| conn_custom.poll_ready(cx))
+            .await
+            .unwrap();
+        let io_custom = conn_custom.call(uri.clone()).await.unwrap();
+        assert_eq!(
+            socket2::SockRef::from(io_custom.inner())
+                .tcp_user_timeout()
+                .unwrap(),
+            Some(Duration::from_millis(750))
+        );
+
+        // 3. Disabled (`None`) leaves kernel TCP_USER_TIMEOUT unset (`None` / 0 ms).
+        let mut conn_none =
+            TcpUserTimeoutConnector::new(Some(DEFAULT_GRPC_KEEPALIVE_TIME), None, None);
+        future::poll_fn(|cx| conn_none.poll_ready(cx))
+            .await
+            .unwrap();
+        let io_none = conn_none.call(uri).await.unwrap();
+        assert_eq!(
+            socket2::SockRef::from(io_none.inner())
+                .tcp_user_timeout()
+                .unwrap(),
+            None
+        );
+
+        drop((io_3s, io_custom, io_none));
+        let _ = accept.await.unwrap();
     }
 }
