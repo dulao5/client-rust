@@ -700,6 +700,8 @@ const fn go_curve(t: BackoffType) -> (u64, u64, Jitter) {
         BackoffType::StaleCommand => (2, 1000, Jitter::No),
         // BoTxnNotFound (config.go:133).
         BackoffType::TxnNotFound => (2, 500, Jitter::No),
+        // BoMaxRegionNotInitialized (config.go:137).
+        BackoffType::RegionNotInitialized => (2, 1000, Jitter::No),
     }
 }
 
@@ -887,6 +889,19 @@ mod test {
             let d = ms(b.next_delay_for(BackoffType::ServerBusy));
             assert!(v / 2 <= d && d < v, "{d} not in [{}, {v})", v / 2);
         }
+        // regionScheduling 2/500 ms, no jitter.
+        let region_scheduling: Vec<u64> = (0..10)
+            .map(|_| ms(b.next_delay_for(BackoffType::RegionScheduling)))
+            .collect();
+        assert_eq!(region_scheduling, [2, 4, 8, 16, 32, 64, 128, 256, 500, 500]);
+        // regionNotInitialized 2/1000 ms, no jitter.
+        let region_not_init: Vec<u64> = (0..11)
+            .map(|_| ms(b.next_delay_for(BackoffType::RegionNotInitialized)))
+            .collect();
+        assert_eq!(
+            region_not_init,
+            [2, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 1000]
+        );
         // regionMiss went on from where it was.
         assert_eq!(ms(b.next_delay_for(BackoffType::RegionMiss)), 500);
         // `next_delay_duration` is regionMiss.
