@@ -1,6 +1,7 @@
 use crate::transaction::sync_client::safe_block_on;
 use crate::{
-    transaction::Mutation, BoundRange, Key, KvPair, Result, Timestamp, Transaction, Value,
+    transaction::Mutation, BoundRange, Key, KvPair, ReplicaRead, Result, Timestamp, Transaction,
+    Value,
 };
 use std::sync::Arc;
 
@@ -123,5 +124,26 @@ impl SyncTransaction {
     /// Send a heart beat message to keep the transaction alive.
     pub fn send_heart_beat(&mut self) -> Result<u64> {
         safe_block_on(&self.runtime, self.inner.send_heart_beat())
+    }
+
+    /// Set the replica-read routing policy for subsequent read operations on this transaction.
+    pub fn set_replica_read(&mut self, replica_read: ReplicaRead) {
+        self.inner.set_replica_read(replica_read);
+    }
+
+    /// Return the currently configured replica-read routing policy.
+    pub fn replica_read(&self) -> &ReplicaRead {
+        self.inner.replica_read()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_transaction_exposes_replica_read_accessors() {
+        let _: fn(&mut SyncTransaction, ReplicaRead) = SyncTransaction::set_replica_read;
+        let _: fn(&SyncTransaction) -> &ReplicaRead = SyncTransaction::replica_read;
     }
 }

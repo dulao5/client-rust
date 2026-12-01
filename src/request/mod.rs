@@ -24,6 +24,8 @@ pub use self::plan::ResponseWithShard;
 pub use self::plan::RetryableMultiRegion;
 pub use self::plan_builder::PlanBuilder;
 pub use self::plan_builder::SingleKey;
+pub use self::replica::ReplicaRead;
+pub use self::replica::ReplicaReadType;
 pub use self::shard::Batchable;
 pub use self::shard::HasNextBatch;
 pub use self::shard::NextBatch;
