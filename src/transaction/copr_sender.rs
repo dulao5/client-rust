@@ -22,12 +22,13 @@
 //!   is returned without invalidating the region cache so the outer caller backs off
 //!   `BoRegionMiss` once and retries with the default timeout;
 //! - gRPC errors and region errors client-go retries in place (`NotLeader`, `ServerIsBusy`,
-//!   `ReadIndexNotReady`, `ProposalInMergingMode`, `RegionNotInitialized`, follower
-//!   `RegionNotFound`, follower `FlashbackInProgress`) are retried via [`ReplicaSelector`],
-//!   charged to the caller's [`Backoff`];
-//! - the region errors client-go hands back (`EpochNotMatch`, leader `RegionNotFound`,
-//!   `KeyNotInRegion`, `StoreNotMatch`, out-of-region `NotLeader` hints, unknown ones) update the
-//!   cache and are returned in the response without sleeping here, so the caller backs off
+//!   `ReadIndexNotReady`, `ProposalInMergingMode`, `RegionNotInitialized`, TiKV-behind
+//!   `EpochNotMatch`, follower `RegionNotFound`, follower `FlashbackInProgress`) are retried via
+//!   [`ReplicaSelector`], charged to the caller's [`Backoff`];
+//! - the region errors client-go hands back (TiKV-ahead or empty `EpochNotMatch`, leader
+//!   `RegionNotFound`, `KeyNotInRegion`, `StoreNotMatch`, out-of-region `NotLeader` hints, unknown
+//!   ones) update the cache (including inserting `EpochNotMatch.current_regions` without a PD
+//!   round-trip) and are returned in the response without sleeping here, so the caller backs off
 //!   `BoRegionMiss` once and re-splits its ranges; terminal ones (`RaftEntryTooLarge`,
 //!   `MaxTimestampNotSynced`, leader `FlashbackInProgress`, `FlashbackNotPrepared`) return `Err`;
 //! - the request's lock hints ([`ReadLockHints`]) are attached to every RPC, as
@@ -55,6 +56,7 @@ use crate::proto::kvrpcpb;
 use crate::proto::metapb;
 use crate::region::RegionVerId;
 use crate::region::StoreId;
+use crate::region_cache::EpochNotMatchOutcome;
 use crate::request::plan::check_store_liveness;
 use crate::request::plan::grpc_error_action;
 use crate::request::plan::handle_region_error;
@@ -62,6 +64,7 @@ use crate::request::plan::is_deadline_exceeded_server_is_busy;
 use crate::request::plan::is_grpc_deadline_exceeded;
 use crate::request::plan::is_grpc_error;
 use crate::request::plan::load_selector_store_labels;
+use crate::request::plan::on_region_epoch_not_match;
 use crate::request::plan::GrpcErrorAction;
 use crate::request::replica::ReplicaRead;
 use crate::request::replica::ReplicaSelector;
@@ -718,6 +721,34 @@ impl<PdC: PdClient> CopSender<PdC> {
             return Ok(RegionErrOutcome::RetryNextRound);
         }
 
+        if let Some(epoch_not_match) = region_error.epoch_not_match.as_ref() {
+            metrics::region_error(&region_error, target.peer.store_id);
+            match on_region_epoch_not_match(
+                self.pd_client.clone(),
+                region_store,
+                epoch_not_match.clone(),
+            )
+            .await?
+            {
+                EpochNotMatchOutcome::TikvBehind => {
+                    Self::backoff(
+                        bo,
+                        BackoffType::RegionMiss,
+                        Error::RegionError(Box::new(region_error)),
+                    )
+                    .await?;
+                    return Ok(self.next_round_after_in_place_backoff(selector));
+                }
+                EpochNotMatchOutcome::Updated | EpochNotMatchOutcome::Invalidated => {
+                    resp.region_error = Some(region_error);
+                    return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
+                        resp,
+                        rpc_ctx,
+                    })));
+                }
+            }
+        }
+
         if region_error.read_index_not_ready.is_some()
             || region_error.proposal_in_merging_mode.is_some()
             || region_error.region_not_initialized.is_some()
@@ -726,21 +757,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             let _ =
                 handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
             Self::backoff(bo, t, Error::RegionError(Box::new(region_error))).await?;
-            if selector.is_non_leader_mode()
-                && !selector.has_deadline_error()
-                && !selector.has_untried_candidate(|s| self.liveness(s))
-            {
-                selector.reset_round();
-            }
-            if selector.has_deadline_error()
-                && !selector.has_untried_candidate(|s| self.liveness(s))
-            {
-                return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                    resp: epoch_not_match_resp(),
-                    rpc_ctx: None,
-                })));
-            }
-            return Ok(RegionErrOutcome::RetryNextRound);
+            return Ok(self.next_round_after_in_place_backoff(selector));
         }
 
         if region_error.stale_command.is_some() {
@@ -762,6 +779,25 @@ impl<PdC: PdClient> CopSender<PdC> {
             resp,
             rpc_ctx,
         })))
+    }
+
+    fn next_round_after_in_place_backoff(
+        &self,
+        selector: &mut ReplicaSelector,
+    ) -> RegionErrOutcome {
+        if selector.is_non_leader_mode()
+            && !selector.has_deadline_error()
+            && !selector.has_untried_candidate(|s| self.liveness(s))
+        {
+            selector.reset_round();
+        }
+        if selector.has_deadline_error() && !selector.has_untried_candidate(|s| self.liveness(s)) {
+            return RegionErrOutcome::Done(Box::new(CopSendResult {
+                resp: epoch_not_match_resp(),
+                rpc_ctx: None,
+            }));
+        }
+        RegionErrOutcome::RetryNextRound
     }
 
     async fn finish_exhausted_round(
@@ -1461,6 +1497,17 @@ mod tests {
 
         async fn invalidate_store_cache(&self, store_id: crate::region::StoreId) {
             self.cache.invalidate_store_cache(store_id).await;
+        }
+
+        async fn on_region_epoch_not_match(
+            &self,
+            ver_id: RegionVerId,
+            responding_store_id: Option<crate::region::StoreId>,
+            current_regions: Vec<metapb::Region>,
+        ) -> EpochNotMatchOutcome {
+            self.cache
+                .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+                .await
         }
     }
 
@@ -3415,5 +3462,314 @@ mod tests {
         assert!(attempts[0].replica_read);
         assert_eq!(attempts[0].resolved_locks, vec![50]);
         assert_eq!(attempts[0].committed_locks, vec![60]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cop_epoch_not_match_split_updates_cache_without_pd_calls_or_inner_sleep() {
+        let r470 = make_multi_region(470, vec![], vec![20], 1, &[41, 42], 41);
+        let child_left = make_multi_region(470, vec![], vec![10], 2, &[42, 41], 42);
+        let child_right = make_multi_region(471, vec![10], vec![20], 2, &[43], 43);
+
+        let left_meta = child_left.region.clone();
+        let right_meta = child_right.region.clone();
+        let (mock_pd, pd_client, sender, recorded) = setup_cached_sender(
+            vec![r470.clone()],
+            Default::default(),
+            None,
+            move |_attempt, cop| {
+                let ctx = cop.context.as_ref().unwrap();
+                if ctx.region_epoch.as_ref().unwrap().version < 2 {
+                    return region_err(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![left_meta.clone(), right_meta.clone()],
+                        }),
+                        ..Default::default()
+                    });
+                }
+                ok(&format!("region-{}", ctx.region_id))
+            },
+        );
+
+        let mut backoff = bo();
+        let initial_locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![18])])
+            .await
+            .unwrap();
+        assert_eq!(initial_locs.len(), 1);
+        assert_eq!(initial_locs[0].ver_id, r470.ver_id());
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+
+        let start = tokio::time::Instant::now();
+        let res = sender
+            .send(
+                &mut backoff,
+                &r470.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(res
+            .resp
+            .region_error
+            .as_ref()
+            .and_then(|e| e.epoch_not_match.as_ref())
+            .is_some());
+        // Must perform zero inner sleeps so outer tidb-rs never double-sleeps.
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r470.ver_id())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Subsequent range location after split hits the updated RegionCache with 0 extra PD calls.
+        let split_locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![18])])
+            .await
+            .unwrap();
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(split_locs.len(), 2);
+        assert_eq!(split_locs[0].ver_id, child_left.ver_id());
+        assert_eq!(split_locs[1].ver_id, child_right.ver_id());
+
+        // Child left uses responding store 41 (not peer[0] = 42) as initial leader; child right uses 43.
+        let res_left = sender
+            .send(
+                &mut backoff,
+                &split_locs[0].ver_id,
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_left.resp.data, b"region-470");
+        assert_eq!(res_left.rpc_ctx.unwrap().store_id, 41);
+
+        let res_right = sender
+            .send(
+                &mut backoff,
+                &split_locs[1].ver_id,
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_right.resp.data, b"region-471");
+        assert_eq!(res_right.rpc_ctx.unwrap().store_id, 43);
+
+        let log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[1].store_id, 41);
+        assert_eq!(log[2].store_id, 43);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cop_epoch_not_match_merge_evicts_both_children_without_pd_calls() {
+        let r470 = make_multi_region(470, vec![], vec![10], 1, &[41], 41);
+        let r471 = make_multi_region(471, vec![10], vec![], 1, &[42], 42);
+        let merged = make_multi_region(471, vec![], vec![], 2, &[43], 43);
+
+        let merged_meta = merged.region.clone();
+        let (mock_pd, pd_client, sender, _recorded) = setup_cached_sender(
+            vec![r470.clone(), r471.clone()],
+            Default::default(),
+            None,
+            move |_attempt, cop| {
+                let ctx = cop.context.as_ref().unwrap();
+                if ctx.region_epoch.as_ref().unwrap().version < 2 {
+                    return region_err(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![merged_meta.clone()],
+                        }),
+                        ..Default::default()
+                    });
+                }
+                ok("merged-ok")
+            },
+        );
+
+        let mut backoff = bo();
+        let initial_locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![25])])
+            .await
+            .unwrap();
+        assert_eq!(initial_locs.len(), 2);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
+
+        let start = tokio::time::Instant::now();
+        let res = sender
+            .send(
+                &mut backoff,
+                &r470.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(res
+            .resp
+            .region_error
+            .as_ref()
+            .and_then(|e| e.epoch_not_match.as_ref())
+            .is_some());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r470.ver_id())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(pd_client
+            .cached_region_for_ver_id(&r471.ver_id())
+            .await
+            .unwrap()
+            .is_none());
+
+        let merged_locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![25])])
+            .await
+            .unwrap();
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(merged_locs.len(), 1);
+        assert_eq!(merged_locs[0].ver_id, merged.ver_id());
+
+        let ok_res = sender
+            .send(
+                &mut backoff,
+                &merged_locs[0].ver_id,
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.resp.data, b"merged-ok");
+        assert_eq!(ok_res.rpc_ctx.unwrap().store_id, 43);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cop_epoch_not_match_tikv_behind_sleeps_once_and_retries_in_place() {
+        let cached = make_multi_region(470, vec![], vec![20], 10, &[41], 41);
+        let behind = make_multi_region(470, vec![], vec![20], 9, &[41], 41).region;
+
+        let first_err = Arc::new(AtomicUsize::new(0));
+        let err_count = first_err.clone();
+        let (mock_pd, pd_client, sender, recorded) = setup_cached_sender(
+            vec![cached.clone()],
+            Default::default(),
+            None,
+            move |_attempt, _cop| {
+                if err_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return region_err(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![behind.clone()],
+                        }),
+                        ..Default::default()
+                    });
+                }
+                ok("caught-up")
+            },
+        );
+
+        let mut backoff = Backoff::no_jitter_backoff(5, 100, 3);
+        let locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![10])])
+            .await
+            .unwrap();
+        assert_eq!(locs[0].ver_id, cached.ver_id());
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+
+        let start = tokio::time::Instant::now();
+        let res = sender
+            .send(
+                &mut backoff,
+                &cached.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"caught-up");
+        assert!(res.resp.region_error.is_none());
+        assert!(start.elapsed() >= Duration::from_millis(5));
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pd_client
+                .cached_region_for_ver_id(&cached.ver_id())
+                .await
+                .unwrap()
+                .map(|r| r.ver_id().ver),
+            Some(10)
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_cop_epoch_not_match_empty_or_invalid_invalidates_without_inner_sleep(
+        #[case] empty_current_regions: bool,
+    ) {
+        let r470 = make_multi_region(470, vec![], vec![20], 1, &[41], 41);
+        let invalid_regions = if empty_current_regions {
+            vec![]
+        } else {
+            vec![metapb::Region {
+                id: 471,
+                start_key: vec![],
+                end_key: vec![20],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 2,
+                }),
+                peers: vec![],
+                ..Default::default()
+            }]
+        };
+
+        let (_mock_pd, pd_client, sender, _recorded) = setup_cached_sender(
+            vec![r470.clone()],
+            Default::default(),
+            None,
+            move |_attempt, _cop| {
+                region_err(errorpb::Error {
+                    epoch_not_match: Some(errorpb::EpochNotMatch {
+                        current_regions: invalid_regions.clone(),
+                    }),
+                    ..Default::default()
+                })
+            },
+        );
+
+        let mut backoff = bo();
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![10])])
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let res = sender
+            .send(
+                &mut backoff,
+                &r470.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(res
+            .resp
+            .region_error
+            .as_ref()
+            .and_then(|e| e.epoch_not_match.as_ref())
+            .is_some());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(backoff.total_sleep_ms(), 0);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r470.ver_id())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

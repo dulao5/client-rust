@@ -29,6 +29,7 @@ use crate::proto::metapb;
 use crate::proto::pdpb::Timestamp;
 use crate::region::StoreId;
 use crate::region::{RegionVerId, RegionWithLeader};
+use crate::region_cache::EpochNotMatchOutcome;
 use crate::request::shard::HasNextBatch;
 use crate::request::NextBatch;
 use crate::request::Shardable;
@@ -1682,6 +1683,24 @@ pub(crate) async fn retry_on_region_error<PdC: PdClient>(
         return Ok(());
     }
     let backoff_type = metrics::backoff_type_for_region_error(&error);
+    if error.epoch_not_match.is_some() && !force_sleep {
+        // When `current_regions` updates the cache directly, retry immediately without charging
+        // or sleeping `BoRegionMiss` (matching client-go `snapshot.go` / `scan.go` / `2pc.go`).
+        if handle_region_error(pd_client, &error, region_store).await? {
+            return Ok(());
+        }
+        let Some(step) = backoff.next_step(backoff_type, None) else {
+            on_exhausted();
+            return Err(
+                backoff.exhausted_for(Some(backoff_type), Error::RegionError(Box::new(error)))
+            );
+        };
+        let err_for_backoff = Error::RegionError(Box::new(error));
+        backoff
+            .finish_step(backoff_type, step, &err_for_backoff)
+            .await;
+        return Ok(());
+    }
     let Some(step) = backoff.next_step(backoff_type, None) else {
         on_exhausted();
         return Err(backoff.exhausted_for(Some(backoff_type), Error::RegionError(Box::new(error))));
@@ -1736,7 +1755,11 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         }
         Ok(false)
     } else if let Some(epoch_not_match) = &e.epoch_not_match {
-        on_region_epoch_not_match(pd_client.clone(), region_store, epoch_not_match.clone()).await
+        Ok(matches!(
+            on_region_epoch_not_match(pd_client.clone(), region_store, epoch_not_match.clone())
+                .await?,
+            EpochNotMatchOutcome::Updated
+        ))
     } else if e.key_not_in_region.is_some() {
         // client-go `region_request.go:1910-1914`: log error, invalidate region cache only
         // (keep store cache and connection intact), and return `Ok(false)` so
@@ -1800,36 +1823,16 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
     pd_client: Arc<PdC>,
     region_store: RegionStore,
     error: EpochNotMatch,
-) -> Result<bool> {
+) -> Result<EpochNotMatchOutcome> {
     let ver_id = region_store.region_with_leader.ver_id();
-    if error.current_regions.is_empty() {
-        pd_client.invalidate_region_cache(ver_id).await;
-        return Ok(true);
-    }
-
-    for r in error.current_regions {
-        if r.id == region_store.region_with_leader.id() {
-            let region_epoch = r.region_epoch.unwrap();
-            let returned_conf_ver = region_epoch.conf_ver;
-            let returned_version = region_epoch.version;
-            let current_region_epoch = region_store
-                .region_with_leader
-                .region
-                .region_epoch
-                .clone()
-                .unwrap();
-            let current_conf_ver = current_region_epoch.conf_ver;
-            let current_version = current_region_epoch.version;
-
-            // Find whether the current region is ahead of TiKV's. If so, backoff.
-            if returned_conf_ver < current_conf_ver || returned_version < current_version {
-                return Ok(false);
-            }
-        }
-    }
-    // TODO: finer grained processing
-    pd_client.invalidate_region_cache(ver_id).await;
-    Ok(false)
+    let responding_store_id = region_store
+        .region_with_leader
+        .leader
+        .as_ref()
+        .map(|peer| peer.store_id);
+    Ok(pd_client
+        .on_region_epoch_not_match(ver_id, responding_store_id, error.current_regions)
+        .await)
 }
 
 impl<P: Plan, PdC: PdClient> Clone for RetryableMultiRegion<P, PdC> {
@@ -3568,6 +3571,13 @@ mod test {
             self.cache.get_region_by_id(id).await
         }
 
+        async fn cached_region_for_ver_id(
+            &self,
+            ver_id: &RegionVerId,
+        ) -> Result<Option<RegionWithLeader>> {
+            Ok(self.cache.get_cached_region_by_ver_id(ver_id).await)
+        }
+
         async fn all_stores(&self) -> Result<Vec<Store>> {
             Ok(vec![Store::new(Arc::new(self.kv.clone()))])
         }
@@ -3601,6 +3611,17 @@ mod test {
 
         async fn store_labels(&self, store_id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
             self.cache.get_store_labels(store_id).await
+        }
+
+        async fn on_region_epoch_not_match(
+            &self,
+            ver_id: RegionVerId,
+            responding_store_id: Option<StoreId>,
+            current_regions: Vec<metapb::Region>,
+        ) -> EpochNotMatchOutcome {
+            self.cache
+                .on_region_epoch_not_match(ver_id, responding_store_id, current_regions)
+                .await
         }
     }
 
@@ -6463,5 +6484,409 @@ mod test {
         );
         // Round 2 falls back to follower with default timeout (deadline_ms == 0).
         assert!(rec[3].replica_read && rec[3].deadline_ms == 0 && rec[3].rpc_timeout_ms == 30_000);
+    }
+
+    #[rstest::rstest]
+    #[case(MultiRegionReadKind::Get)]
+    #[case(MultiRegionReadKind::BatchGet)]
+    #[tokio::test(start_paused = true)]
+    async fn epoch_not_match_split_updates_cache_without_backoff_or_pd_calls(
+        #[case] read_kind: MultiRegionReadKind,
+    ) {
+        use std::sync::Mutex;
+
+        // Child 1 lists store 42 before store 41 so the test proves responding_store_id (41)
+        // overrides peer order as the initial work leader; child 2 is hosted on store 43.
+        let split_left = metapb::Region {
+            id: 1,
+            start_key: vec![],
+            end_key: vec![10],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![
+                metapb::Peer {
+                    id: 102,
+                    store_id: 42,
+                    ..Default::default()
+                },
+                metapb::Peer {
+                    id: 101,
+                    store_id: 41,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let split_right = metapb::Region {
+            id: 2,
+            start_key: vec![10],
+            end_key: vec![20],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![metapb::Peer {
+                id: 203,
+                store_id: 43,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        for use_no_backoff in [false, true] {
+            let dispatches = Arc::new(Mutex::new(Vec::<(u64, u64, u64, Vec<Vec<u8>>)>::new()));
+            let dispatches_hook = dispatches.clone();
+            let left = split_left.clone();
+            let right = split_right.clone();
+            let kv =
+                crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+                    let (ctx, keys) = if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                        (get.context.clone().unwrap(), vec![get.key.clone()])
+                    } else if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                        (bg.context.clone().unwrap(), bg.keys.clone())
+                    } else {
+                        panic!("unexpected request");
+                    };
+                    let ver = ctx.region_epoch.as_ref().unwrap().version;
+                    let store_id = ctx.peer.as_ref().unwrap().store_id;
+                    dispatches_hook
+                        .lock()
+                        .unwrap()
+                        .push((ctx.region_id, ver, store_id, keys));
+                    if ver < 2 {
+                        return Ok(rr4_region_err_response(
+                            req,
+                            errorpb::Error {
+                                epoch_not_match: Some(errorpb::EpochNotMatch {
+                                    current_regions: vec![left.clone(), right.clone()],
+                                }),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    rr4_kv_ok_value(req, b"ok", &Mutex::new(Vec::new()))
+                        .unwrap()
+                        .1
+                });
+
+            let pd_client = PlanCachePdClient::new(
+                vec![multi_peer_region(1, vec![], vec![20], 1, &[41, 42])],
+                kv,
+            );
+            let old_ver = pd_client
+                .region_for_key(&vec![2u8].into())
+                .await
+                .unwrap()
+                .ver_id();
+            assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+
+            let bo = if use_no_backoff {
+                Backoff::no_backoff()
+            } else {
+                Backoff::time_budget(20_000).start()
+            };
+            let start = tokio::time::Instant::now();
+            let got = run_multi_region_read_with_mode(
+                pd_client.clone(),
+                read_kind,
+                bo.clone(),
+                None,
+                ReplicaRead::leader(),
+            )
+            .await
+            .unwrap();
+            let expected_val = match read_kind {
+                MultiRegionReadKind::Get => b"ok".to_vec(),
+                MultiRegionReadKind::BatchGet => b"okok".to_vec(),
+            };
+            assert_eq!(got, expected_val);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(bo.total_sleep_ms(), 0);
+            assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+            assert!(pd_client
+                .cached_region_for_ver_id(&old_ver)
+                .await
+                .unwrap()
+                .is_none());
+
+            let log = dispatches.lock().unwrap().clone();
+            match read_kind {
+                MultiRegionReadKind::Get => {
+                    assert_eq!(
+                        log,
+                        vec![(1, 1, 41, vec![vec![2]]), (1, 2, 41, vec![vec![2]]),]
+                    );
+                }
+                MultiRegionReadKind::BatchGet => {
+                    assert_eq!(log[0], (1, 1, 41, vec![vec![2], vec![15]]));
+                    let mut retries = log[1..].to_vec();
+                    retries.sort_by_key(|entry| entry.0);
+                    assert_eq!(
+                        retries,
+                        vec![(1, 2, 41, vec![vec![2]]), (2, 2, 43, vec![vec![15]]),]
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn epoch_not_match_merge_evicts_both_regions_without_backoff_or_pd_calls() {
+        use std::sync::Mutex;
+
+        let merged_r2 = metapb::Region {
+            id: 2,
+            start_key: vec![],
+            end_key: vec![],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![metapb::Peer {
+                id: 203,
+                store_id: 43,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let dispatches = Arc::new(Mutex::new(Vec::<(u64, u64, u64, Vec<Vec<u8>>)>::new()));
+        let dispatches_hook = dispatches.clone();
+        let merged = merged_r2.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+            let bg = req
+                .downcast_ref::<kvrpcpb::BatchGetRequest>()
+                .expect("batch get");
+            let ctx = bg.context.as_ref().unwrap();
+            let ver = ctx.region_epoch.as_ref().unwrap().version;
+            let store_id = ctx.peer.as_ref().unwrap().store_id;
+            dispatches_hook
+                .lock()
+                .unwrap()
+                .push((ctx.region_id, ver, store_id, bg.keys.clone()));
+            if ver < 2 {
+                return Ok(rr4_region_err_response(
+                    req,
+                    errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![merged.clone()],
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            rr4_kv_ok_value(req, b"ok", &Mutex::new(Vec::new()))
+                .unwrap()
+                .1
+        });
+
+        let r1 = multi_peer_region(1, vec![], vec![10], 1, &[41]);
+        let r2 = multi_peer_region(2, vec![10], vec![], 1, &[42]);
+        let r1_ver = r1.ver_id();
+        let r2_ver = r2.ver_id();
+        let pd_client = PlanCachePdClient::new(vec![r1, r2], kv);
+
+        let bo = Backoff::time_budget(20_000).start();
+        let start = tokio::time::Instant::now();
+        let got = run_multi_region_read_with_mode(
+            pd_client.clone(),
+            MultiRegionReadKind::BatchGet,
+            bo.clone(),
+            None,
+            ReplicaRead::leader(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, b"okok");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(bo.total_sleep_ms(), 0);
+        // Initial cold load fetched R1 and R2 (2 calls); merge retry made 0 extra PD calls.
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 2);
+        assert!(pd_client
+            .cached_region_for_ver_id(&r1_ver)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(pd_client
+            .cached_region_for_ver_id(&r2_ver)
+            .await
+            .unwrap()
+            .is_none());
+
+        let log = dispatches.lock().unwrap();
+        let merged_attempts: Vec<_> = log
+            .iter()
+            .filter(|entry| entry.0 == 2 && entry.1 == 2)
+            .cloned()
+            .collect();
+        assert!(!merged_attempts.is_empty());
+        assert!(merged_attempts.iter().all(|entry| entry.2 == 43));
+    }
+
+    #[rstest::rstest]
+    #[case(MultiRegionReadKind::Get)]
+    #[case(MultiRegionReadKind::BatchGet)]
+    #[tokio::test(start_paused = true)]
+    async fn epoch_not_match_tikv_behind_backs_off_and_preserves_cache(
+        #[case] read_kind: MultiRegionReadKind,
+    ) {
+        let behind_region = metapb::Region {
+            id: 1,
+            start_key: vec![],
+            end_key: vec![20],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 9,
+            }),
+            peers: vec![metapb::Peer {
+                id: 11,
+                store_id: 41,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let first_behind = Arc::new(AtomicBool::new(true));
+        let first_flag = first_behind.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+            if first_flag.swap(false, Ordering::SeqCst) {
+                return Ok(rr4_region_err_response(
+                    req,
+                    errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![behind_region.clone()],
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            rr4_kv_ok_value(req, b"ok", &std::sync::Mutex::new(Vec::new()))
+                .unwrap()
+                .1
+        });
+
+        let cached_region = multi_peer_region(1, vec![], vec![20], 10, &[41]);
+        let cached_ver = cached_region.ver_id();
+        let pd_client = PlanCachePdClient::new(vec![cached_region], kv);
+        let bo = Backoff::no_jitter_backoff(5, 100, 3);
+        let start = tokio::time::Instant::now();
+        let got = run_multi_region_read_with_mode(
+            pd_client.clone(),
+            read_kind,
+            bo,
+            None,
+            ReplicaRead::leader(),
+        )
+        .await
+        .unwrap();
+        let expected_val = match read_kind {
+            MultiRegionReadKind::Get => b"ok".to_vec(),
+            MultiRegionReadKind::BatchGet => b"okok".to_vec(),
+        };
+        assert_eq!(got, expected_val);
+        assert!(start.elapsed() >= Duration::from_millis(5));
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pd_client
+                .cached_region_for_ver_id(&cached_ver)
+                .await
+                .unwrap()
+                .map(|r| r.ver_id().ver),
+            Some(10)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test(start_paused = true)]
+    async fn epoch_not_match_empty_or_invalid_invalidates_and_backs_off(
+        #[case] empty_current_regions: bool,
+    ) {
+        let pd_regions = vec![multi_peer_region(1, vec![], vec![20], 1, &[41])];
+        let invalid_regions = if empty_current_regions {
+            vec![]
+        } else {
+            vec![metapb::Region {
+                id: 2,
+                start_key: vec![],
+                end_key: vec![20],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 2,
+                }),
+                peers: vec![],
+                ..Default::default()
+            }]
+        };
+        let returned_err = Arc::new(AtomicBool::new(false));
+        let err_flag = returned_err.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+            let get = req.downcast_ref::<kvrpcpb::GetRequest>().expect("get");
+            let ver = get
+                .context
+                .as_ref()
+                .unwrap()
+                .region_epoch
+                .as_ref()
+                .unwrap()
+                .version;
+            if ver == 1 && !err_flag.swap(true, Ordering::SeqCst) {
+                return Ok(rr4_region_err_response(
+                    req,
+                    errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: invalid_regions.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            rr4_kv_ok_value(req, b"ok", &std::sync::Mutex::new(Vec::new()))
+                .unwrap()
+                .1
+        });
+
+        let pd_client = PlanCachePdClient::new(pd_regions, kv);
+        let stale_ver = pd_client
+            .region_for_key(&vec![2u8].into())
+            .await
+            .unwrap()
+            .ver_id();
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+
+        // Update PD to serve version 2 once the cached version 1 region is invalidated.
+        *pd_client.retry.regions.lock().unwrap() =
+            vec![multi_peer_region(1, vec![], vec![20], 2, &[42])];
+
+        let bo = Backoff::no_jitter_backoff(5, 100, 3);
+        let start = tokio::time::Instant::now();
+        let got = run_multi_region_read_with_mode(
+            pd_client.clone(),
+            MultiRegionReadKind::Get,
+            bo,
+            None,
+            ReplicaRead::leader(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, b"ok");
+        assert!(start.elapsed() >= Duration::from_millis(5));
+        assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 2);
+        assert!(pd_client
+            .cached_region_for_ver_id(&stale_ver)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            pd_client
+                .region_for_key(&vec![2u8].into())
+                .await
+                .unwrap()
+                .ver_id()
+                .ver,
+            2
+        );
     }
 }
