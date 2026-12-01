@@ -81,6 +81,38 @@ impl Cluster {
         req.send(&mut self.client, timeout).await
     }
 
+    // go: client-go pd.client.ScanRegions L2
+    pub async fn scan_regions(
+        &mut self,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: i32,
+        timeout: Duration,
+    ) -> Result<pdpb::ScanRegionsResponse> {
+        let mut req = pd_request!(self.id, pdpb::ScanRegionsRequest);
+        req.start_key = start_key;
+        req.end_key = end_key;
+        req.limit = limit;
+        req.send(&mut self.client, timeout).await
+    }
+
+    // go: client-go pd.client.BatchScanRegions L2
+    pub async fn batch_scan_regions(
+        &mut self,
+        ranges: Vec<pdpb::KeyRange>,
+        limit: i32,
+        contain_all_key_range: bool,
+        need_buckets: bool,
+        timeout: Duration,
+    ) -> Result<pdpb::BatchScanRegionsResponse> {
+        let mut req = pd_request!(self.id, pdpb::BatchScanRegionsRequest);
+        req.ranges = ranges;
+        req.limit = limit;
+        req.contain_all_key_range = contain_all_key_range;
+        req.need_buckets = need_buckets;
+        req.send(&mut self.client, timeout).await
+    }
+
     pub async fn get_store(
         &mut self,
         id: u64,
@@ -382,7 +414,7 @@ trait PdMessage: Sized {
         req.set_timeout(timeout);
         let response = Self::rpc(req, client).await?;
 
-        if let Some(err) = &response.header().error {
+        if let Some(err) = response.header().and_then(|h| h.error.as_ref()) {
             Err(internal_err!(err.message))
         } else {
             Ok(response)
@@ -420,6 +452,26 @@ impl PdMessage for pdpb::GetRegionByIdRequest {
 
     async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
         Ok(client.get_region_by_id(req).await?.into_inner())
+    }
+}
+
+#[async_trait]
+impl PdMessage for pdpb::ScanRegionsRequest {
+    type Client = pdpb::pd_client::PdClient<Channel>;
+    type Response = pdpb::ScanRegionsResponse;
+
+    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
+        Ok(client.scan_regions(req).await?.into_inner())
+    }
+}
+
+#[async_trait]
+impl PdMessage for pdpb::BatchScanRegionsRequest {
+    type Client = pdpb::pd_client::PdClient<Channel>;
+    type Response = pdpb::BatchScanRegionsResponse;
+
+    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
+        Ok(client.batch_scan_regions(req).await?.into_inner())
     }
 }
 
@@ -464,35 +516,47 @@ impl PdMessage for keyspacepb::LoadKeyspaceRequest {
 }
 
 trait PdResponse {
-    fn header(&self) -> &pdpb::ResponseHeader;
+    fn header(&self) -> Option<&pdpb::ResponseHeader>;
 }
 
 impl PdResponse for pdpb::GetStoreResponse {
-    fn header(&self) -> &pdpb::ResponseHeader {
-        self.header.as_ref().unwrap()
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
     }
 }
 
 impl PdResponse for pdpb::GetRegionResponse {
-    fn header(&self) -> &pdpb::ResponseHeader {
-        self.header.as_ref().unwrap()
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
+    }
+}
+
+impl PdResponse for pdpb::ScanRegionsResponse {
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
+    }
+}
+
+impl PdResponse for pdpb::BatchScanRegionsResponse {
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
     }
 }
 
 impl PdResponse for pdpb::GetAllStoresResponse {
-    fn header(&self) -> &pdpb::ResponseHeader {
-        self.header.as_ref().unwrap()
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
     }
 }
 
 impl PdResponse for pdpb::UpdateGcSafePointResponse {
-    fn header(&self) -> &pdpb::ResponseHeader {
-        self.header.as_ref().unwrap()
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
     }
 }
 
 impl PdResponse for keyspacepb::LoadKeyspaceResponse {
-    fn header(&self) -> &pdpb::ResponseHeader {
-        self.header.as_ref().unwrap()
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
     }
 }

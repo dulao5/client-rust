@@ -10,6 +10,7 @@ pub use self::client::PdRpcClient;
 pub use self::cluster::Cluster;
 pub use self::cluster::Connection;
 pub use self::low_resolution_ts::LowResolutionTs;
+pub(crate) use self::retry::is_unimplemented_error;
 pub use self::retry::RetryClient;
 pub use self::retry::RetryClientTrait;
 pub use self::safe_ts::SafeTsCache;

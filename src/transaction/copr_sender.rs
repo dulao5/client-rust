@@ -82,7 +82,6 @@ use crate::transaction::resolve_locks_for_read;
 use crate::transaction::LockBackoff;
 use crate::transaction::ReadLockHints;
 use crate::Error;
-use crate::Key;
 use crate::Result;
 use crate::Timestamp;
 use crate::TimestampExt;
@@ -241,38 +240,24 @@ impl<PdC: PdClient> CopSender<PdC> {
     /// client-go `RegionCache.BatchLocateKeyRanges`: the regions `ranges` cover, in key order,
     /// each once. For each range: the region holding its start key, then the following ones
     /// until a region contains the end key by end (an empty end key: to the last region).
+    // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
     pub async fn locate_key_ranges(
         &self,
-        _bo: &mut Backoff,
+        bo: &mut Backoff,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<RegionLocation>> {
-        let mut out: Vec<RegionLocation> = Vec::new();
-        for (start, end) in ranges {
-            let mut key = start.clone();
-            loop {
-                let region = self
-                    .pd_client
-                    .region_for_key(&Key::from(key.clone()))
-                    .await?;
-                let ver_id = region.ver_id();
-                let region_end = region.region.end_key.clone();
-                if out.last().is_none_or(|l| l.ver_id != ver_id) {
-                    out.push(RegionLocation {
-                        ver_id,
-                        start_key: region.region.start_key.clone(),
-                        end_key: region_end.clone(),
-                    });
-                }
-                // ContainsByEnd(end): start < end <= region end.
-                let contains_by_end = region.region.start_key.as_slice() < end.as_slice()
-                    && (region_end.is_empty() || end.as_slice() <= region_end.as_slice());
-                if contains_by_end || region_end.is_empty() {
-                    break;
-                }
-                key = region_end;
-            }
-        }
-        Ok(out)
+        let regions = self
+            .pd_client
+            .batch_locate_key_ranges_with_backoff(bo, ranges)
+            .await?;
+        Ok(regions
+            .into_iter()
+            .map(|region| RegionLocation {
+                ver_id: region.ver_id(),
+                start_key: region.region.start_key,
+                end_key: region.region.end_key,
+            })
+            .collect())
     }
 
     /// client-go `RegionCache.GetTiKVRPCContext` (`internal/locate/region_cache.go:915-1001`) for
@@ -970,6 +955,7 @@ mod tests {
     use crate::mock::DeadLeaderFixture;
     use crate::mock::MockKvClient;
     use crate::mock::MockPdClient;
+    use crate::Key;
 
     fn sender(pd: MockPdClient) -> CopSender<MockPdClient> {
         CopSender::new(Arc::new(pd), Keyspace::Disable, Timestamp::default()).unwrap()
@@ -1283,6 +1269,10 @@ mod tests {
         store_labels: Mutex<std::collections::HashMap<StoreId, Vec<metapb::StoreLabel>>>,
         get_region_by_key_calls: AtomicUsize,
         get_region_by_id_calls: AtomicUsize,
+        scan_regions_calls: AtomicUsize,
+        batch_scan_regions_calls: AtomicUsize,
+        unimplemented_batch_scan: std::sync::atomic::AtomicBool,
+        last_batch_ranges: Mutex<Vec<Vec<crate::proto::pdpb::KeyRange>>>,
         get_store_calls: AtomicUsize,
     }
 
@@ -1293,6 +1283,10 @@ mod tests {
                 store_labels: Mutex::new(std::collections::HashMap::new()),
                 get_region_by_key_calls: AtomicUsize::new(0),
                 get_region_by_id_calls: AtomicUsize::new(0),
+                scan_regions_calls: AtomicUsize::new(0),
+                batch_scan_regions_calls: AtomicUsize::new(0),
+                unimplemented_batch_scan: std::sync::atomic::AtomicBool::new(false),
+                last_batch_ranges: Mutex::new(Vec::new()),
                 get_store_calls: AtomicUsize::new(0),
             }
         }
@@ -1304,6 +1298,31 @@ mod tests {
             *self.store_labels.lock().unwrap() = labels;
             self
         }
+    }
+
+    fn scan_mock_regions_in_range(
+        regions: &[crate::region::RegionWithLeader],
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: i32,
+    ) -> Vec<crate::region::RegionWithLeader> {
+        let mut sorted = regions.to_vec();
+        sorted.sort_by(|a, b| a.region.start_key.cmp(&b.region.start_key));
+        let mut out = Vec::new();
+        for r in sorted {
+            let r_end = &r.region.end_key;
+            if !r_end.is_empty() && r_end.as_slice() <= start_key {
+                continue;
+            }
+            if !end_key.is_empty() && r.region.start_key.as_slice() >= end_key {
+                break;
+            }
+            out.push(r);
+            if limit > 0 && out.len() >= limit as usize {
+                break;
+            }
+        }
+        out
     }
 
     #[async_trait::async_trait]
@@ -1352,6 +1371,54 @@ mod tests {
         ) -> Result<crate::region::RegionWithLeader> {
             self.get_region_by_id_calls.fetch_add(1, Ordering::SeqCst);
             Err(Error::RegionNotFoundInResponse { region_id })
+        }
+
+        async fn scan_regions(
+            self: Arc<Self>,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            limit: i32,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.scan_regions_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.regions_by_key.lock().unwrap();
+            Ok(scan_mock_regions_in_range(
+                &guard, &start_key, &end_key, limit,
+            ))
+        }
+
+        async fn batch_scan_regions(
+            self: Arc<Self>,
+            ranges: Vec<crate::proto::pdpb::KeyRange>,
+            limit: i32,
+            _contain_all_key_range: bool,
+            _need_buckets: bool,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.batch_scan_regions_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_batch_ranges.lock().unwrap().push(ranges.clone());
+            if self.unimplemented_batch_scan.load(Ordering::SeqCst) {
+                return Err(Error::GrpcAPI(tonic::Status::unimplemented(
+                    "BatchScanRegions unimplemented",
+                )));
+            }
+            let guard = self.regions_by_key.lock().unwrap();
+            let mut out: Vec<crate::region::RegionWithLeader> = Vec::new();
+            for range in ranges {
+                let rem = if limit > 0 {
+                    let left = limit - out.len() as i32;
+                    if left <= 0 {
+                        break;
+                    }
+                    left
+                } else {
+                    limit
+                };
+                for r in scan_mock_regions_in_range(&guard, &range.start_key, &range.end_key, rem) {
+                    if out.last().is_none_or(|prev| prev.ver_id() != r.ver_id()) {
+                        out.push(r);
+                    }
+                }
+            }
+            Ok(out)
         }
 
         async fn get_store(self: Arc<Self>, id: crate::region::StoreId) -> Result<metapb::Store> {
@@ -1473,6 +1540,85 @@ mod tests {
             ver_id: &RegionVerId,
         ) -> Result<Option<crate::region::RegionWithLeader>> {
             Ok(self.cache.get_cached_region_by_ver_id(ver_id).await)
+        }
+
+        async fn scan_regions(
+            &self,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            limit: i32,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.cache
+                .scan_regions(None, start_key, end_key, limit, false)
+                .await
+        }
+
+        async fn batch_scan_regions(
+            &self,
+            key_ranges: Vec<crate::proto::pdpb::KeyRange>,
+            limit: i32,
+            contain_all_key_range: bool,
+            need_buckets: bool,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.cache
+                .batch_scan_regions(
+                    None,
+                    key_ranges,
+                    limit,
+                    crate::region_cache::BatchLoadOptions {
+                        need_leader: false,
+                        need_buckets,
+                        contain_all_key_range,
+                    },
+                )
+                .await
+        }
+
+        async fn batch_locate_key_ranges(
+            &self,
+            ranges: &[(Vec<u8>, Vec<u8>)],
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.cache
+                .batch_locate_key_ranges(
+                    None,
+                    ranges,
+                    crate::region_cache::BatchLoadOptions::default(),
+                )
+                .await
+        }
+
+        async fn batch_locate_key_ranges_with_backoff(
+            &self,
+            bo: &mut Backoff,
+            ranges: &[(Vec<u8>, Vec<u8>)],
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.cache
+                .batch_locate_key_ranges(
+                    Some(bo),
+                    ranges,
+                    crate::region_cache::BatchLoadOptions::default(),
+                )
+                .await
+        }
+
+        async fn locate_regions_in_range_batch(
+            &self,
+            start_key: &Key,
+            end_key: Option<&Key>,
+            limit: usize,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            let end_bytes: &[u8] = end_key.map_or(&[], Into::into);
+            self.cache
+                .locate_key_range_batch(
+                    start_key.as_ref(),
+                    end_bytes,
+                    limit.min(i32::MAX as usize) as i32,
+                )
+                .await
+        }
+
+        async fn prewarm_key_ranges(&self, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+            self.batch_locate_key_ranges(ranges).await.map(|_| ())
         }
 
         async fn all_stores(&self) -> Result<Vec<crate::store::Store>> {
@@ -1858,7 +2004,8 @@ mod tests {
         assert_eq!(res.resp.data, b"cop-ok");
         assert!(res.resp.region_error.is_none());
         assert_eq!(kv_calls.load(Ordering::SeqCst), 11);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backoff.total_sleep_ms(), expected_sleep_ms);
@@ -1934,7 +2081,8 @@ mod tests {
         }
         assert_eq!(kv_calls.load(Ordering::SeqCst), 4);
         assert_eq!(backoff.total_sleep_ms(), 14);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
     }
@@ -2049,7 +2197,8 @@ mod tests {
         assert_eq!(ok_res.resp.data, b"reloaded");
         assert!(ok_res.resp.region_error.is_none());
         assert_eq!(kv_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 2);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backoff.total_sleep_ms(), 2);
@@ -2116,7 +2265,8 @@ mod tests {
             "expected immediate RegionError, got {err:?}"
         );
         assert_eq!(kv_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mock_pd.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backoff.total_sleep_ms(), 0);
         assert_eq!(start.elapsed(), Duration::ZERO);
@@ -2802,7 +2952,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res3.resp.data, b"follower-failover-ok");
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
     }
 
     #[rstest::rstest]
@@ -2857,7 +3008,8 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
 
         let a1 = recorded.lock().unwrap().clone();
         assert_eq!(a1.len(), 3);
@@ -2880,7 +3032,8 @@ mod tests {
             .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
             .await
             .unwrap();
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         recorded.lock().unwrap().clear();
         let res2 = sender
             .send(
@@ -3103,7 +3256,8 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         let attempts = recorded.lock().unwrap();
         assert_eq!(attempts.len(), 2);
         assert_ne!(attempts[0].store_id, attempts[1].store_id);
@@ -3153,7 +3307,8 @@ mod tests {
         assert_eq!(res.rpc_ctx.unwrap().store_id, 41);
         assert_eq!(backoff.total_sleep_ms(), 0);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert!(pd_client
             .cached_region_for_ver_id(&region.ver_id())
             .await
@@ -3313,7 +3468,8 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
 
         let attempts = recorded.lock().unwrap();
         assert_eq!(attempts.len(), 4);
@@ -3504,7 +3660,8 @@ mod tests {
             .unwrap();
         assert_eq!(initial_locs.len(), 1);
         assert_eq!(initial_locs[0].ver_id, r470.ver_id());
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
 
         let start = tokio::time::Instant::now();
         let res = sender
@@ -3536,7 +3693,8 @@ mod tests {
             .locate_key_ranges(&mut backoff, &[(vec![1], vec![18])])
             .await
             .unwrap();
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(split_locs.len(), 2);
         assert_eq!(split_locs[0].ver_id, child_left.ver_id());
         assert_eq!(split_locs[1].ver_id, child_right.ver_id());
@@ -3603,7 +3761,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(initial_locs.len(), 2);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
 
         let start = tokio::time::Instant::now();
         let res = sender
@@ -3638,7 +3797,8 @@ mod tests {
             .locate_key_ranges(&mut backoff, &[(vec![1], vec![25])])
             .await
             .unwrap();
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(merged_locs.len(), 1);
         assert_eq!(merged_locs[0].ver_id, merged.ver_id());
 
@@ -3685,7 +3845,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(locs[0].ver_id, cached.ver_id());
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
 
         let start = tokio::time::Instant::now();
         let res = sender
@@ -3700,7 +3861,8 @@ mod tests {
         assert_eq!(res.resp.data, b"caught-up");
         assert!(res.resp.region_error.is_none());
         assert!(start.elapsed() >= Duration::from_millis(5));
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             pd_client
                 .cached_region_for_ver_id(&cached.ver_id())
@@ -3840,7 +4002,8 @@ mod tests {
         assert_eq!(res.rpc_ctx.unwrap().store_id, 42);
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(backoff.total_sleep_ms(), 0);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             pd_client
@@ -3892,7 +4055,8 @@ mod tests {
         assert_eq!(res2.rpc_ctx.unwrap().store_id, 42);
         assert_eq!(start2.elapsed(), Duration::ZERO);
         assert_eq!(backoff2.total_sleep_ms(), 0);
-        assert_eq!(mock_pd2.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd2.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd2.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         {
             let attempts2 = recorded2.lock().unwrap();
             assert_eq!(attempts2.len(), 11);
@@ -3949,7 +4113,8 @@ mod tests {
         assert_eq!(res3.resp.data, b"next-replica-ok");
         assert_eq!(start3.elapsed(), Duration::ZERO);
         assert_eq!(backoff3.total_sleep_ms(), 0);
-        assert_eq!(mock_pd3.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd3.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd3.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert!(pd_client3
             .cached_region_for_ver_id(&r482.ver_id())
             .await
@@ -3999,7 +4164,8 @@ mod tests {
             assert!(res4.rpc_ctx.is_none());
             assert_eq!(start4.elapsed(), Duration::ZERO);
             assert_eq!(backoff4.total_sleep_ms(), 0);
-            assert_eq!(mock_pd4.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(mock_pd4.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock_pd4.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
             assert!(pd_client4
                 .cached_region_for_ver_id(&r483.ver_id())
                 .await
@@ -4042,12 +4208,88 @@ mod tests {
             .is_some());
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(backoff.total_sleep_ms(), 0);
-        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(recorded.lock().unwrap().len(), 1);
         assert!(pd_client
             .cached_region_for_ver_id(&r484.ver_id())
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cop_locate_key_ranges_uses_batch_scan_partial_hits_and_fallback() {
+        let r1 = make_region(1, vec![], vec![10], 1, 41);
+        let r2 = make_region(2, vec![10], vec![20], 1, 42);
+        let r3 = make_region(3, vec![20], vec![30], 1, 43);
+        let r4 = make_region(4, vec![30], vec![], 1, 44);
+        let mock_pd = Arc::new(CachedMockPd::new(vec![
+            r1.clone(),
+            r2.clone(),
+            r3.clone(),
+            r4.clone(),
+        ]));
+        let pd_client = Arc::new(RegionCachePdClient::new(
+            crate::region_cache::RegionCache::new(mock_pd.clone()),
+            MockKvClient::default(),
+        ));
+        let sender =
+            CopSender::new(pd_client.clone(), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        // 1. Cold cache: 1 BatchScanRegions RPC, 0 get_region calls.
+        let mut backoff = bo();
+        let locs = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![15]), (vec![25], vec![35])])
+            .await
+            .unwrap();
+        assert_eq!(
+            locs.iter().map(|l| l.ver_id.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.scan_regions_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Warm repeat -> 0 PD calls.
+        let locs_warm = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![15]), (vec![25], vec![35])])
+            .await
+            .unwrap();
+        assert_eq!(locs_warm, locs);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Partial miss after middle invalidation -> requests only [10, 15).
+        pd_client.invalidate_region_cache(r2.ver_id()).await;
+        mock_pd.last_batch_ranges.lock().unwrap().clear();
+        let locs_partial = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![15]), (vec![25], vec![35])])
+            .await
+            .unwrap();
+        assert_eq!(locs_partial, locs);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            mock_pd.last_batch_ranges.lock().unwrap()[0],
+            vec![crate::proto::pdpb::KeyRange {
+                start_key: vec![10],
+                end_key: vec![15],
+            }]
+        );
+
+        // 4. Unimplemented BatchScanRegions falls back cleanly to ScanRegions.
+        mock_pd
+            .unimplemented_batch_scan
+            .store(true, Ordering::SeqCst);
+        pd_client.invalidate_region_cache(r1.ver_id()).await;
+        pd_client.invalidate_region_cache(r4.ver_id()).await;
+        let locs_fb = sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![15]), (vec![25], vec![35])])
+            .await
+            .unwrap();
+        assert_eq!(locs_fb, locs);
+        assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock_pd.scan_regions_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
     }
 }

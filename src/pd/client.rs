@@ -1,6 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -10,8 +11,11 @@ use futures::stream::BoxStream;
 use log::{info, warn};
 use tokio::sync::RwLock;
 
+use crate::backoff::Backoff;
 use crate::compat::stream_fn;
+use crate::internal_err;
 use crate::kv::codec;
+use crate::pd::is_unimplemented_error;
 use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
 use crate::pd::LowResolutionTs;
@@ -20,13 +24,16 @@ use crate::pd::SafeTsCache;
 use crate::proto::keyspacepb;
 use crate::proto::kvrpcpb;
 use crate::proto::metapb;
+use crate::proto::pdpb;
 use crate::region::RegionId;
 use crate::region::RegionVerId;
 use crate::region::RegionWithLeader;
 use crate::region::StoreId;
 use crate::region_cache::is_tikv_behind;
+use crate::region_cache::BatchLoadOptions;
 use crate::region_cache::EpochNotMatchOutcome;
 use crate::region_cache::RegionCache;
+use crate::region_cache::DEFAULT_REGIONS_PER_BATCH;
 use crate::store::liveness::ProbeOutcome;
 use crate::store::KvConnect;
 use crate::store::Liveness;
@@ -213,33 +220,215 @@ pub trait PdClient: Send + Sync + 'static {
         .boxed()
     }
 
+    /// Scan up to `limit` regions starting from `start_key` within `[start_key, end_key)`
+    /// (empty `end_key` means `+inf`; `limit <= 0` means unlimited).
+    ///
+    /// In transactional API, keys and returned regions are decoded (raw format).
+    // go: client-go pd.client.ScanRegions L2
+    async fn scan_regions(
+        &self,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: i32,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let mut regions = Vec::new();
+        let mut cur_start = start_key;
+        let max_regions = if limit > 0 {
+            Some(limit as usize)
+        } else {
+            None
+        };
+        loop {
+            if max_regions.is_some_and(|m| regions.len() >= m) {
+                break;
+            }
+            let region = self.region_for_key(&Key::from(cur_start.clone())).await?;
+            let region_end = region.region.end_key.clone();
+            let done = region_end.is_empty()
+                || (!end_key.is_empty() && region_end.as_slice() >= end_key.as_slice());
+            if !done && region_end <= cur_start {
+                return Err(internal_err!(
+                    "PD returned non-advancing region during scan_regions"
+                ));
+            }
+            regions.push(region);
+            if done {
+                break;
+            }
+            cur_start = region_end;
+        }
+        Ok(regions)
+    }
+
+    /// Batch scan up to `limit` regions covering `key_ranges`, automatically falling back to
+    /// [`PdClient::scan_regions`] when PD returns `Unimplemented`.
+    ///
+    /// In transactional API, keys and returned regions are decoded (raw format).
+    // go: client-go pd.client.BatchScanRegions L2
+    async fn batch_scan_regions(
+        &self,
+        key_ranges: Vec<pdpb::KeyRange>,
+        limit: i32,
+        _contain_all_key_range: bool,
+        _need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        if limit == 0 || key_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut remaining = limit;
+        let mut out = Vec::new();
+        let mut last_end: Option<Vec<u8>> = None;
+        for mut range in key_ranges {
+            if let Some(ref prev_end) = last_end {
+                if prev_end.is_empty() {
+                    break;
+                }
+                if !range.end_key.is_empty() && prev_end.as_slice() >= range.end_key.as_slice() {
+                    continue;
+                }
+                if prev_end.as_slice() > range.start_key.as_slice() {
+                    range.start_key = prev_end.clone();
+                }
+            }
+            let batch = self
+                .scan_regions(range.start_key, range.end_key, remaining)
+                .await?;
+            if let Some(last) = batch.last() {
+                last_end = Some(last.region.end_key.clone());
+            }
+            let batch_len = batch.len() as i32;
+            out.extend(batch);
+            if limit > 0 {
+                if batch_len >= remaining {
+                    break;
+                }
+                remaining -= batch_len;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Locate all regions covering `ranges` in key order (deduplicating regions that span
+    /// multiple ranges), checking cached entries first and batch-loading missing sub-ranges.
+    // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
+    async fn batch_locate_key_ranges(
+        &self,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<RegionWithLeader>> {
+        let mut out: Vec<RegionWithLeader> = Vec::new();
+        for (start, end) in ranges {
+            if !end.is_empty() && start >= end {
+                continue;
+            }
+            let mut key = start.clone();
+            loop {
+                let region = self.region_for_key(&Key::from(key.clone())).await?;
+                let ver_id = region.ver_id();
+                let region_end = region.region.end_key.clone();
+                if out.last().is_none_or(|l| l.ver_id() != ver_id) {
+                    out.push(region.clone());
+                }
+                if region.contains_by_end(&Key::from(end.clone())) || region_end.is_empty() {
+                    break;
+                }
+                if region_end <= key {
+                    return Err(internal_err!(
+                        "PD returned non-advancing region during batch_locate_key_ranges"
+                    ));
+                }
+                key = region_end;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Backoff-aware variant of [`PdClient::batch_locate_key_ranges`].
+    async fn batch_locate_key_ranges_with_backoff(
+        &self,
+        _bo: &mut Backoff,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<RegionWithLeader>> {
+        self.batch_locate_key_ranges(ranges).await
+    }
+
+    /// Locate a batch of up to `limit` regions starting from `start_key` up to `end_key` (`None`
+    /// = `+inf`), used by [`PdClient::regions_for_range`] for lazy batched range pagination.
+    async fn locate_regions_in_range_batch(
+        &self,
+        start_key: &Key,
+        _end_key: Option<&Key>,
+        _limit: usize,
+    ) -> Result<Vec<RegionWithLeader>> {
+        Ok(vec![self.region_for_key(start_key).await?])
+    }
+
+    /// Pre-warm cached regions for `ranges` before range grouping when backed by a region cache.
+    async fn prewarm_key_ranges(&self, _ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns a Stream which iterates over the contexts for each region covered by range.
+    // go: client-go locate.RegionCache.LocateKeyRange L2
     fn regions_for_range(
         self: Arc<Self>,
         range: BoundRange,
     ) -> BoxStream<'static, Result<RegionWithLeader>> {
         let (start_key, end_key) = range.into_keys();
-        stream_fn(Some(start_key), move |start_key| {
-            let end_key = end_key.clone();
-            let this = self.clone();
-            async move {
-                let start_key = match start_key {
-                    None => return Ok(None),
-                    Some(sk) => sk,
-                };
+        stream_fn(
+            (Some(start_key), VecDeque::<RegionWithLeader>::new()),
+            move |(mut cursor, mut buf)| {
+                let end_key = end_key.clone();
+                let this = self.clone();
+                async move {
+                    loop {
+                        if let Some(region) = buf.pop_front() {
+                            let region_end = region.end_key();
+                            if end_key
+                                .as_ref()
+                                .is_some_and(|x| x <= &region_end && !x.is_empty())
+                                || region_end.is_empty()
+                            {
+                                return Ok(Some(((None, VecDeque::new()), region)));
+                            }
+                            return Ok(Some(((cursor, buf), region)));
+                        }
 
-                let region = this.region_for_key(&start_key).await?;
-                let region_end = region.end_key();
-                if end_key
-                    .map(|x| x <= region_end && !x.is_empty())
-                    .unwrap_or(false)
-                    || region_end.is_empty()
-                {
-                    return Ok(Some((None, region)));
+                        let Some(cur_start) = cursor.take() else {
+                            return Ok(None);
+                        };
+                        let batch = this
+                            .locate_regions_in_range_batch(
+                                &cur_start,
+                                end_key.as_ref(),
+                                DEFAULT_REGIONS_PER_BATCH as usize,
+                            )
+                            .await?;
+                        if batch.is_empty() {
+                            return Err(internal_err!(
+                                "PD returned empty regions for range starting at {:?}",
+                                cur_start
+                            ));
+                        }
+                        let last_end = batch.last().unwrap().end_key();
+                        let done = end_key
+                            .as_ref()
+                            .is_some_and(|x| x <= &last_end && !x.is_empty())
+                            || last_end.is_empty();
+                        cursor = if done {
+                            None
+                        } else {
+                            if last_end <= cur_start {
+                                return Err(internal_err!(
+                                    "PD returned non-advancing region end key during regions_for_range"
+                                ));
+                            }
+                            Some(last_end)
+                        };
+                        buf.extend(batch);
+                    }
                 }
-                Ok(Some((Some(region_end), region)))
-            }
-        })
+            },
+        )
         .boxed()
     }
 
@@ -249,13 +438,20 @@ pub trait PdClient: Send + Sync + 'static {
         mut ranges: Vec<kvrpcpb::KeyRange>,
     ) -> BoxStream<'static, Result<(Vec<kvrpcpb::KeyRange>, RegionWithLeader)>> {
         ranges.reverse();
-        stream_fn(Some(ranges), move |ranges| {
+        stream_fn((false, Some(ranges)), move |(prewarmed, ranges)| {
             let this = self.clone();
             async move {
                 let mut ranges = match ranges {
                     None => return Ok(None),
                     Some(r) => r,
                 };
+
+                if !prewarmed && !ranges.is_empty() {
+                    let coalesced = coalesce_key_ranges(&ranges);
+                    if !coalesced.is_empty() {
+                        this.prewarm_key_ranges(&coalesced).await?;
+                    }
+                }
 
                 if let Some(range) = ranges.pop() {
                     let start_key: Key = range.start_key.clone().into();
@@ -267,7 +463,7 @@ pub trait PdClient: Send + Sync + 'static {
                     if !region_end.is_empty() && (end_key > region_end || end_key.is_empty()) {
                         grouped.push(make_key_range(start_key.into(), region_end.clone().into()));
                         ranges.push(make_key_range(region_end.into(), end_key.into()));
-                        return Ok(Some((Some(ranges), (grouped, region))));
+                        return Ok(Some(((true, Some(ranges)), (grouped, region))));
                     }
                     grouped.push(range);
 
@@ -282,11 +478,11 @@ pub trait PdClient: Send + Sync + 'static {
                             grouped
                                 .push(make_key_range(start_key.into(), region_end.clone().into()));
                             ranges.push(make_key_range(region_end.into(), end_key.into()));
-                            return Ok(Some((Some(ranges), (grouped, region))));
+                            return Ok(Some(((true, Some(ranges)), (grouped, region))));
                         }
                         grouped.push(range);
                     }
-                    Ok(Some((Some(ranges), (grouped, region))))
+                    Ok(Some(((true, Some(ranges)), (grouped, region))))
                 } else {
                     Ok(None)
                 }
@@ -295,12 +491,8 @@ pub trait PdClient: Send + Sync + 'static {
         .boxed()
     }
 
-    fn decode_region(mut region: RegionWithLeader, enable_codec: bool) -> Result<RegionWithLeader> {
-        if enable_codec {
-            codec::decode_bytes_in_place(&mut region.region.start_key, false)?;
-            codec::decode_bytes_in_place(&mut region.region.end_key, false)?;
-        }
-        Ok(region)
+    fn decode_region(region: RegionWithLeader, enable_codec: bool) -> Result<RegionWithLeader> {
+        decode_region_with_codec(region, enable_codec)
     }
 
     async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()>;
@@ -409,6 +601,140 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
             Some(region) => Self::decode_region(region, self.enable_codec).map(Some),
             None => Ok(None),
         }
+    }
+
+    // go: client-go locate.CodecPDClient.ScanRegions L2
+    async fn scan_regions(
+        &self,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: i32,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let enable_codec = self.enable_codec;
+        let (enc_start, enc_end) = encode_region_range(&start_key, &end_key, enable_codec);
+        let regions = self
+            .pd
+            .clone()
+            .scan_regions(enc_start, enc_end, limit)
+            .await?;
+        regions
+            .into_iter()
+            .map(|r| Self::decode_region(r, enable_codec))
+            .collect()
+    }
+
+    // go: client-go locate.CodecPDClient.BatchScanRegions L2
+    async fn batch_scan_regions(
+        &self,
+        key_ranges: Vec<pdpb::KeyRange>,
+        limit: i32,
+        contain_all_key_range: bool,
+        need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        if limit == 0 || key_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let enable_codec = self.enable_codec;
+        let enc_ranges: Vec<pdpb::KeyRange> = key_ranges
+            .iter()
+            .map(|r| {
+                let (start_key, end_key) =
+                    encode_region_range(&r.start_key, &r.end_key, enable_codec);
+                pdpb::KeyRange { start_key, end_key }
+            })
+            .collect();
+        match self
+            .pd
+            .clone()
+            .batch_scan_regions(enc_ranges, limit, contain_all_key_range, need_buckets)
+            .await
+        {
+            Ok(regions) => regions
+                .into_iter()
+                .map(|r| Self::decode_region(r, enable_codec))
+                .collect(),
+            Err(err) if is_unimplemented_error(&err) => {
+                // Fallback to ScanRegions on Unimplemented, keeping decoded key_ranges so
+                // `self.scan_regions` performs codec translation once.
+                let mut remaining = limit;
+                let mut out = Vec::with_capacity(key_ranges.len());
+                let mut last_end: Option<Vec<u8>> = None;
+                for mut range in key_ranges {
+                    if let Some(ref prev_end) = last_end {
+                        if prev_end.is_empty() {
+                            break;
+                        }
+                        if !range.end_key.is_empty()
+                            && prev_end.as_slice() >= range.end_key.as_slice()
+                        {
+                            continue;
+                        }
+                        if prev_end.as_slice() > range.start_key.as_slice() {
+                            range.start_key = prev_end.clone();
+                        }
+                    }
+                    let batch = self
+                        .scan_regions(range.start_key, range.end_key, remaining)
+                        .await?;
+                    if let Some(last) = batch.last() {
+                        last_end = Some(last.region.end_key.clone());
+                    }
+                    let batch_len = batch.len() as i32;
+                    out.extend(batch);
+                    if limit > 0 {
+                        if batch_len >= remaining {
+                            break;
+                        }
+                        remaining -= batch_len;
+                    }
+                }
+                Ok(out)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
+    async fn batch_locate_key_ranges(
+        &self,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<RegionWithLeader>> {
+        batch_locate_key_ranges_with_codec(&self.region_cache, self.enable_codec, None, ranges)
+            .await
+    }
+
+    // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
+    async fn batch_locate_key_ranges_with_backoff(
+        &self,
+        bo: &mut Backoff,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<RegionWithLeader>> {
+        batch_locate_key_ranges_with_codec(&self.region_cache, self.enable_codec, Some(bo), ranges)
+            .await
+    }
+
+    // go: client-go locate.RegionCache.LocateKeyRange L2
+    async fn locate_regions_in_range_batch(
+        &self,
+        start_key: &Key,
+        end_key: Option<&Key>,
+        limit: usize,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let enable_codec = self.enable_codec;
+        let end_bytes: &[u8] = end_key.map_or(&[], Into::into);
+        let (enc_start, enc_end) = encode_region_range(start_key.as_ref(), end_bytes, enable_codec);
+        let regions = self
+            .region_cache
+            .locate_key_range_batch(&enc_start, &enc_end, limit.min(i32::MAX as usize) as i32)
+            .await?;
+        regions
+            .into_iter()
+            .map(|r| Self::decode_region(r, enable_codec))
+            .collect()
+    }
+
+    async fn prewarm_key_ranges(&self, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        self.batch_locate_key_ranges(ranges).await.map(|_| ())
     }
 
     fn lock_resolver_state(&self) -> Option<&LockResolverState> {
@@ -790,6 +1116,93 @@ fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
     key_range.start_key = start_key;
     key_range.end_key = end_key;
     key_range
+}
+
+// go: client-go apicodec.EncodeRegionKey L1
+fn encode_region_key(key: &[u8], enable_codec: bool) -> Vec<u8> {
+    if enable_codec {
+        Key::from(key.to_vec()).to_encoded().into()
+    } else {
+        key.to_vec()
+    }
+}
+
+// go: client-go apicodec.EncodeRegionRange L1
+fn encode_region_range(start: &[u8], end: &[u8], enable_codec: bool) -> (Vec<u8>, Vec<u8>) {
+    let enc_start = encode_region_key(start, enable_codec);
+    let enc_end = if end.is_empty() {
+        Vec::new()
+    } else {
+        encode_region_key(end, enable_codec)
+    };
+    (enc_start, enc_end)
+}
+
+async fn batch_locate_key_ranges_with_codec<C: RetryClientTrait>(
+    region_cache: &RegionCache<C>,
+    enable_codec: bool,
+    bo: Option<&mut Backoff>,
+    ranges: &[(Vec<u8>, Vec<u8>)],
+) -> Result<Vec<RegionWithLeader>> {
+    let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)> = ranges
+        .iter()
+        .filter(|(start, end)| end.is_empty() || start < end)
+        .map(|(start, end)| encode_region_range(start, end, enable_codec))
+        .collect();
+    if encoded_ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let regions = region_cache
+        .batch_locate_key_ranges(bo, &encoded_ranges, BatchLoadOptions::default())
+        .await?;
+    regions
+        .into_iter()
+        .map(|r| decode_region_with_codec(r, enable_codec))
+        .collect()
+}
+
+fn decode_region_with_codec(
+    mut region: RegionWithLeader,
+    enable_codec: bool,
+) -> Result<RegionWithLeader> {
+    if enable_codec {
+        codec::decode_bytes_in_place(&mut region.region.start_key, false)?;
+        codec::decode_bytes_in_place(&mut region.region.end_key, false)?;
+    }
+    Ok(region)
+}
+
+fn end_key_lt(a: &[u8], b: &[u8]) -> bool {
+    match (a.is_empty(), b.is_empty()) {
+        (_, true) => !a.is_empty(),
+        (true, false) => false,
+        (false, false) => a < b,
+    }
+}
+
+fn coalesce_key_ranges(ranges: &[kvrpcpb::KeyRange]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut intervals: Vec<(Vec<u8>, Vec<u8>)> = ranges
+        .iter()
+        .filter(|r| r.end_key.is_empty() || r.start_key < r.end_key)
+        .map(|r| (r.start_key.clone(), r.end_key.clone()))
+        .collect();
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut merged: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if last.1.is_empty() || start.as_slice() <= last.1.as_slice() {
+                if end_key_lt(&last.1, &end) {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -1445,5 +1858,394 @@ pub mod test {
             format!("{err}").contains("both client certificate and private key"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_pd_rpc_client_batch_locate_regions_for_range_group_ranges_and_codec() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct RangePdServer {
+            addr: String,
+            encoded: bool,
+            unimplemented_batch: Arc<std::sync::atomic::AtomicBool>,
+            get_region_calls: Arc<AtomicUsize>,
+            scan_calls: Arc<AtomicUsize>,
+            batch_scan_calls: Arc<AtomicUsize>,
+            seen_batch_reqs: Arc<std::sync::Mutex<Vec<pdpb::BatchScanRegionsRequest>>>,
+        }
+
+        impl NamedService for RangePdServer {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct FnUnary<Req, Resp, F>(F, std::marker::PhantomData<fn(Req) -> Resp>);
+        impl<Req, Resp, F> UnaryService<Req> for FnUnary<Req, Resp, F>
+        where
+            F: FnMut(
+                tonic::Request<Req>,
+            ) -> std::result::Result<tonic::Response<Resp>, tonic::Status>,
+        {
+            type Response = Resp;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<Req>) -> Self::Future {
+                futures::future::ready((self.0)(req))
+            }
+        }
+
+        fn hdr() -> Option<pdpb::ResponseHeader> {
+            Some(pdpb::ResponseHeader {
+                cluster_id: 77,
+                ..Default::default()
+            })
+        }
+
+        fn make_regions(encoded: bool) -> Vec<pdpb::Region> {
+            let enc = |raw: &[u8]| -> Vec<u8> {
+                if raw.is_empty() || !encoded {
+                    raw.to_vec()
+                } else {
+                    Key::from(raw.to_vec()).to_encoded().into()
+                }
+            };
+            let specs = [
+                (1u64, b"" as &[u8], b"k1" as &[u8]),
+                (2u64, b"k1", b"k2"),
+                (3u64, b"k2", b"k3"),
+                (4u64, b"k3", b""),
+            ];
+            specs
+                .into_iter()
+                .map(|(id, s, e)| pdpb::Region {
+                    region: Some(metapb::Region {
+                        id,
+                        start_key: enc(s),
+                        end_key: enc(e),
+                        region_epoch: Some(metapb::RegionEpoch {
+                            conf_ver: 1,
+                            version: 1,
+                        }),
+                        peers: vec![metapb::Peer {
+                            id: id * 10,
+                            store_id: 41,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    leader: Some(metapb::Peer {
+                        id: id * 10,
+                        store_id: 41,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect()
+        }
+
+        fn filter_regions(
+            regions: &[pdpb::Region],
+            start_key: &[u8],
+            end_key: &[u8],
+            limit: i32,
+        ) -> Vec<pdpb::Region> {
+            let mut out = Vec::new();
+            for r in regions {
+                let meta = r.region.as_ref().unwrap();
+                if !meta.end_key.is_empty() && meta.end_key.as_slice() <= start_key {
+                    continue;
+                }
+                if !end_key.is_empty() && meta.start_key.as_slice() >= end_key {
+                    break;
+                }
+                out.push(r.clone());
+                if limit > 0 && out.len() >= limit as usize {
+                    break;
+                }
+            }
+            out
+        }
+
+        impl<B> Service<http::Request<B>> for RangePdServer
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let all_regions = make_regions(state.encoded);
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let svc = FnUnary(
+                                move |_: tonic::Request<pdpb::GetMembersRequest>| {
+                                    let member = pdpb::Member {
+                                        member_id: 1,
+                                        client_urls: vec![state.addr.clone()],
+                                        ..Default::default()
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                                        header: hdr(),
+                                        members: vec![member.clone()],
+                                        leader: Some(member),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/GetRegion" => {
+                            let svc = FnUnary(
+                                move |r: tonic::Request<pdpb::GetRegionRequest>| {
+                                    state.get_region_calls.fetch_add(1, Ordering::SeqCst);
+                                    let key = r.into_inner().region_key;
+                                    let matched = all_regions.iter().find(|reg| {
+                                        let m = reg.region.as_ref().unwrap();
+                                        key.as_slice() >= m.start_key.as_slice()
+                                            && (m.end_key.is_empty()
+                                                || key.as_slice() < m.end_key.as_slice())
+                                    });
+                                    Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                                        header: hdr(),
+                                        region: matched.and_then(|m| m.region.clone()),
+                                        leader: matched.and_then(|m| m.leader.clone()),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/ScanRegions" => {
+                            let svc = FnUnary(
+                                move |r: tonic::Request<pdpb::ScanRegionsRequest>| {
+                                    state.scan_calls.fetch_add(1, Ordering::SeqCst);
+                                    let inner = r.into_inner();
+                                    let matched = filter_regions(
+                                        &all_regions,
+                                        &inner.start_key,
+                                        &inner.end_key,
+                                        inner.limit,
+                                    );
+                                    Ok(tonic::Response::new(pdpb::ScanRegionsResponse {
+                                        header: hdr(),
+                                        regions: matched,
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/BatchScanRegions" => {
+                            let svc = FnUnary(
+                                move |r: tonic::Request<pdpb::BatchScanRegionsRequest>| {
+                                    state.batch_scan_calls.fetch_add(1, Ordering::SeqCst);
+                                    let inner = r.into_inner();
+                                    state.seen_batch_reqs.lock().unwrap().push(inner.clone());
+                                    if state.unimplemented_batch.load(Ordering::SeqCst) {
+                                        return Err(tonic::Status::unimplemented(
+                                            "BatchScanRegions not supported",
+                                        ));
+                                    }
+                                    let mut out: Vec<pdpb::Region> = Vec::new();
+                                    for kr in &inner.ranges {
+                                        let rem = if inner.limit > 0 {
+                                            let left = inner.limit - out.len() as i32;
+                                            if left <= 0 {
+                                                break;
+                                            }
+                                            left
+                                        } else {
+                                            inner.limit
+                                        };
+                                        for m in filter_regions(
+                                            &all_regions,
+                                            &kr.start_key,
+                                            &kr.end_key,
+                                            rem,
+                                        ) {
+                                            if out.last().is_none_or(|p| {
+                                                p.region.as_ref().unwrap().id
+                                                    != m.region.as_ref().unwrap().id
+                                            }) {
+                                                out.push(m);
+                                            }
+                                        }
+                                    }
+                                    Ok(tonic::Response::new(pdpb::BatchScanRegionsResponse {
+                                        header: hdr(),
+                                        regions: out,
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        for enable_codec in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("{}", listener.local_addr().unwrap());
+            let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+            let state = RangePdServer {
+                addr: endpoint.clone(),
+                encoded: enable_codec,
+                unimplemented_batch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                get_region_calls: Arc::new(AtomicUsize::new(0)),
+                scan_calls: Arc::new(AtomicUsize::new(0)),
+                batch_scan_calls: Arc::new(AtomicUsize::new(0)),
+                seen_batch_reqs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            let server = tokio::spawn(
+                Server::builder()
+                    .add_service(state.clone())
+                    .serve_with_incoming(incoming),
+            );
+
+            let client = Arc::new(
+                PdRpcClient::connect(
+                    std::slice::from_ref(&endpoint),
+                    Config::default(),
+                    enable_codec,
+                )
+                .await
+                .unwrap(),
+            );
+
+            // 1. Cold `batch_locate_key_ranges` across empty start and empty +inf end loads all 4
+            // regions in 1 BatchScanRegions RPC and decodes boundaries cleanly.
+            let locs = client
+                .batch_locate_key_ranges(&[(vec![], b"k25".to_vec()), (b"k28".to_vec(), vec![])])
+                .await
+                .unwrap();
+            assert_eq!(
+                locs.iter().map(|r| r.id()).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4]
+            );
+            assert!(locs[0].region.start_key.is_empty());
+            assert_eq!(locs[0].region.end_key, b"k1");
+            assert_eq!(locs[3].region.start_key, b"k3");
+            assert!(locs[3].region.end_key.is_empty());
+            assert_eq!(state.batch_scan_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.get_region_calls.load(Ordering::SeqCst), 0);
+
+            if enable_codec {
+                let sent = &state.seen_batch_reqs.lock().unwrap()[0].ranges;
+                assert_eq!(sent[0].start_key, encode_region_key(&[], true));
+                assert!(sent[1].end_key.is_empty());
+            }
+
+            // 2. Warm `regions_for_range` and `group_ranges_by_region` issue 0 extra PD RPCs.
+            let streamed: Vec<_> = client
+                .clone()
+                .regions_for_range(BoundRange::from((Vec::<u8>::new(), Vec::<u8>::new())))
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(streamed.len(), 4);
+            let grouped: Vec<_> = client
+                .clone()
+                .group_ranges_by_region(vec![
+                    make_key_range(b"a".to_vec(), b"k25".to_vec()),
+                    make_key_range(b"k15".to_vec(), b"z".to_vec()),
+                ])
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(!grouped.is_empty());
+            assert_eq!(state.batch_scan_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.scan_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(state.get_region_calls.load(Ordering::SeqCst), 0);
+
+            // 3. Cold client with `Unimplemented` on `BatchScanRegions` cleanly falls back to
+            // `ScanRegions` for `regions_for_range` and `group_ranges_by_region`, and for direct
+            // `batch_scan_regions` passthrough.
+            state.unimplemented_batch.store(true, Ordering::SeqCst);
+            let client2 = Arc::new(
+                PdRpcClient::connect(
+                    std::slice::from_ref(&endpoint),
+                    Config::default(),
+                    enable_codec,
+                )
+                .await
+                .unwrap(),
+            );
+            let batch_before = state.batch_scan_calls.load(Ordering::SeqCst);
+            let scans_before = state.scan_calls.load(Ordering::SeqCst);
+
+            let grouped2: Vec<_> = client2
+                .clone()
+                .group_ranges_by_region(vec![
+                    make_key_range(b"a".to_vec(), b"k2".to_vec()),
+                    make_key_range(b"k2".to_vec(), b"z".to_vec()),
+                ])
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(grouped2.len(), 4);
+            assert!(state.batch_scan_calls.load(Ordering::SeqCst) > batch_before);
+            assert!(state.scan_calls.load(Ordering::SeqCst) > scans_before);
+            assert_eq!(state.get_region_calls.load(Ordering::SeqCst), 0);
+
+            let direct = client2
+                .batch_scan_regions(
+                    vec![pdpb::KeyRange {
+                        start_key: b"k1".to_vec(),
+                        end_key: b"k3".to_vec(),
+                    }],
+                    128,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                direct.iter().map(|r| r.id()).collect::<Vec<_>>(),
+                vec![2, 3]
+            );
+
+            server.abort();
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 Baseline reference: `client-go` commit `c3b50791b9fb` (as pinned by TiDB v8.5.8).
 
-This document records the behavior of `client-go` (`internal/locate/`), the corresponding `client-rust` implementation, and any known differences for the region-cache and region-error features covered in PRs A1/A2 (`#42` + `#43` follow-up).
+This document records the behavior of `client-go` (`internal/locate/`), the corresponding `client-rust` implementation, and any known differences for the region-cache and region-error features covered in PRs A1/A2/A3 (`#42` + `#43` follow-up + `#44` + PR A3).
 
 ---
 
@@ -129,7 +129,64 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 
 ---
 
-## 5. Traceability Matrix (A1 + A2 Touched Functions)
+## 5. `BatchLoadRegionsWithKeyRanges` / `BatchScanRegions` & `ScanRegions`
+
+### 5.1 `client-go` behavior
+
+- `internal/locate/region_cache.go:81, 1399`: `defaultRegionsPerBatch = 128`, `maxRangesPerBatch = 16 * defaultRegionsPerBatch`.
+- **PD RPC layer** (`pd/client/client.go:994-1094`):
+  - `ScanRegions(ctx, key, endKey, limit, opts...)` sends `pdpb.ScanRegionsRequest` (supporting both modern `resp.Regions` and legacy `resp.RegionMetas` + `resp.Leaders` responses) and records `pd_client_cmd_handle_cmds_duration_seconds{type="scan_regions"}` / `failed`.
+  - `BatchScanRegions(ctx, ranges, limit, opts...)` sends `pdpb.BatchScanRegionsRequest` with `KeyRange`s, `Limit`, `ContainAllKeyRange`, and `NeedBuckets`, and records `pd_client_cmd_handle_cmds_duration_seconds{type="batch_scan_regions"}` / `failed`. Neither `client-go` nor Go `pd/client` permanently caches an `Unimplemented` flag; fallback is evaluated per call.
+- **Codec translation** (`internal/locate/pd_codec.go:127-166`, `internal/apicodec/codec_v1.go:154-174`):
+  - `EncodeRegionKey` encodes all keys (including empty start key) in APIv1/codec mode, whereas `EncodeRegionRange` preserves empty `EndKey` as `+inf` rather than encoding empty bytes.
+- **RegionCache scan/batch helpers** (`internal/locate/region_cache.go`):
+  - `tryFindRegionByKey` (`:1617-1660`) and `scanRegionsFromCache` (`:2222-2261`) read contiguous TTL-valid cached regions without PD calls.
+  - `scanRegions` (`:2263-2335`), `batchScanRegions` (`:2338-2437`), and `batchScanRegionsFallback` (`:2491-2523`): call `BatchScanRegions` (falling back on `codes.Unimplemented` to sequential `ScanRegions` over remaining uncovered ranges with decremented `limit`), validate coverage with `regionsHaveGapInRanges` (`:2439-2489`), filter leaderless regions when `needLeader` is requested via `handleRegionInfos` (`:2525-2561`), and record `RegionCacheCounter` (`scan_regions` / `batch_scan_regions`, `ok` / `err`) and `LoadRegionCacheHistogram`. Note `BatchScanRegions` `err` is not incremented when falling back on `Unimplemented`.
+  - `BatchLoadRegionsWithKeyRange` (`:1850-1874`) and `BatchLoadRegionsWithKeyRanges` (`:1876-1899`): batch-insert all returned regions via `insertRegionToCache` (`:806, 1969-2029`) under a single write-lock acquisition.
+  - `LoadRegionsInKeyRange` (`:1827-1848`) and `BatchLoadRegionsFromKey` (`:1901-1907`): paginate in chunks of `defaultRegionsPerBatch` (`128`) until `endKey` is covered.
+  - `BatchLocateKeyRanges` + `batchLocateRangesMerger` + `rangesAfterKey` (`:1336-1522`): scan contiguous cached regions first, collect only uncovered/expired sub-ranges (`maxRangesPerBatch` per RPC), batch-load missing regions from PD, merge cached + loaded regions in key order, and advance `uncachedRanges` past `last.EndKey` until covered.
+  - `LocateKeyRange` (`:1266-1304`): delegates single-range location to `BatchLoadRegionsWithKeyRanges(..., defaultRegionsPerBatch, WithNeedRegionHasLeaderPeer())`.
+
+### 5.2 `client-rust` implementation
+
+- **PD RPC & Retry layer** (`src/pd/cluster.rs`, `src/pd/retry.rs`, `src/pd/mod.rs`):
+  - Added `Cluster::scan_regions` (`pdpb::ScanRegionsRequest`), `Cluster::batch_scan_regions` (`pdpb::BatchScanRegionsRequest` with `key_ranges`, `limit`, `contain_all_key_range`, `need_buckets`), and corresponding `PdMessage` / `PdResponse` impls (changing `PdResponse::header` to `Option<&pdpb::ResponseHeader>`).
+  - Added `RetryClientTrait::scan_regions` and `RetryClientTrait::batch_scan_regions` (with backwards-compatible `Err(Error::Unimplemented)` defaults) and `RetryClient<Cluster>` implementations. `RetryClient::batch_scan_regions` short-circuits immediately on `is_unimplemented_error` (`Error::Unimplemented` or `tonic::Code::Unimplemented`) without sleeping or reconnecting; `regions_from_scan_response` handles both `resp.regions` and legacy `resp.region_metas` + `resp.leaders`, normalizing zeroed `Peer { id: 0, store_id: 0 }` leaders to `None`.
+- **`RegionCache` batch loading** (`src/region_cache.rs`):
+  - Constants & options: `DEFAULT_REGIONS_PER_BATCH = 128`, `MAX_RANGES_PER_BATCH = 16 * 128`, `MAX_SCAN_GAP_RETRIES = 3`, `BatchLoadOptions { need_leader, need_buckets, contain_all_key_range }`.
+  - Implemented `scan_regions`, `batch_scan_regions`, `batch_scan_regions_fallback`, `batch_load_regions_with_key_range`, `batch_load_regions_with_key_ranges`, `load_regions_in_key_range`, `batch_load_regions_from_key`, `locate_key_range_batch`, `batch_locate_key_ranges`, `BatchLocateRangesMerger`, `regions_have_gap_in_ranges`, `ranges_after_key`, `handle_region_infos`, and `insert_regions_batch` (one write-lock acquisition with fresh `next_ttl_ms`, `#42` overlap eviction, and preservation of an existing `Some(leader)` if incoming `leader` is `None` for the exact same `RegionVerId`).
+  - Non-advancing / empty / out-of-order PD responses are rejected via `validate_monotonic_region_bounds` and cursor progress guards to prevent infinite pagination loops.
+- **Hot-path wiring & codec handling** (`src/pd/client.rs`, `src/transaction/copr_sender.rs`, `src/store/mod.rs`):
+  - `PdClient` exposes `scan_regions`, `batch_scan_regions`, `batch_locate_key_ranges`, `batch_locate_key_ranges_with_backoff`, `locate_regions_in_range_batch`, and `prewarm_key_ranges` (with backwards-compatible defaults for mock/test `PdClient`s).
+  - `PdRpcClient` implements all six methods against `RegionCache`, encoding input keys/ranges (`encode_region_key`, `encode_region_range`) and decoding returned `RegionWithLeader` bounds (`decode_region_with_codec`) when `enable_codec` is active.
+  - `PdClient::regions_for_range` paginates lazily in batches of `DEFAULT_REGIONS_PER_BATCH` via `locate_regions_in_range_batch` buffered in a `VecDeque`.
+  - `PdClient::group_ranges_by_region` coalesces input ranges (`coalesce_key_ranges`) and calls `prewarm_key_ranges` once before grouping.
+  - `CopSender::locate_key_ranges` (`src/transaction/copr_sender.rs`) delegates to `pd_client.batch_locate_key_ranges_with_backoff(bo, ranges)` while preserving its public signature for external callers (`tidb-rs`).
+- **Metrics** (`src/metrics.rs`):
+  - Registered `PdCmd::ScanRegions` (`"scan_regions"`), `PdCmd::BatchScanRegions` (`"batch_scan_regions"`), and `RegionCacheOp::{ScanRegions, BatchScanRegions}` across `pd_client_cmd_handle_*`, `tidb_tikvclient_region_cache_operations_total`, and `tidb_tikvclient_load_region_cache_seconds`.
+
+### 5.3 Known differences
+
+1. **Default `need_leader = false` on range lookups**: `BatchLoadOptions::default()` sets `need_leader = false` (whereas `client-go`'s `LocateKeyRange` passes `WithNeedRegionHasLeaderPeer()`). This matches `client-rust`'s `RegionCache::get_region_by_key` / `RegionWithLeader` handling where replica selection and leader resolution occur per RPC rather than failing region location when PD reports a transiently empty leader. `BatchLoadOptions { need_leader: true, .. }` remains available when callers require leader-filtered regions.
+2. **Codec translation boundary (`PdRpcClient` vs `RegionCache`)**: In `client-go`, `CodecPDClient` decodes PD responses before entering `RegionCache`. In `client-rust`, `RegionCache` stores PD-encoded keys when `enable_codec = true` (`TransactionClient`, or `RawClient` with keyspace), so `PdRpcClient` translates keys/ranges at the `PdClient` boundary and passes raw decoded bounds through in cache-backed test clients where `enable_codec = false`.
+3. **Bounded gap / no-leader retry & non-advancing guards**: When PD returns gaps (`regions_have_gap_in_ranges`) or only leaderless regions (when `need_leader = true`), `scan_regions` / `batch_scan_regions` retry with `BackoffType::RegionMiss` at most `MAX_SCAN_GAP_RETRIES = 3` times if a `&mut Backoff` is provided (and return an error immediately if `bo` is `None`), whereas `client-go` retries with `BoPDRPC` until the backoffer is exhausted. Empty PD results or non-monotonic bounds (`start >= end`, region after empty `+inf` tail, backwards `end_key`) immediately return an error instead of looping.
+4. **Tail cached region preservation in `BatchLocateRangesMerger`**: `client-go` (`region_cache.go:1470, 1486`) compares `*m.lastEndKey >= m.cachedRegions[m.cachedIdx].EndKey()`, which treats an empty cached `EndKey` (`+inf`) as `<= lastEndKey` and drops the cached tail region. `client-rust`'s `BatchLocateRangesMerger` guards `!cached_end.is_empty()` so unbounded cached tail regions are preserved after earlier uncached sub-ranges.
+5. **Buckets metadata**: `BatchScanRegionsRequest::need_buckets` is plumbed end-to-end on the wire, while `RegionWithLeader` / `RegionLocation` do not yet store or expose region bucket boundaries.
+6. **`group_keys_by_region` unchanged**: Point-key batching (`BatchGet` / `Prewrite` / `Commit`) continues to use `region_for_key` (matching `client-go`'s `GroupKeysByRegion` / `LocateKey`); batch scan optimization targets multi-region range operations (`CopSender::locate_key_ranges`, `regions_for_range`, `group_ranges_by_region`).
+
+---
+
+## 6. Known Go Gaps (Deferred from `#44` / A2)
+
+The following `client-go` parity gaps remain open from A2 (`#44`) and are tracked for subsequent slots:
+
+1. **KV `StaleCommand` backoff routing**: KV paths (`Get`, `BatchGet`, `KVScanner`) still apply `BoStaleCmd` (base 2 ms) backoff on `StaleCommand` instead of routing through `ReplicaSelector::on_stale_command`.
+2. **50 s `maxReplicaAttemptTime` cap in `ReplicaSelector::on_stale_command`**: `ReplicaSelector::on_stale_command` (`src/request/replica.rs`) caps leader attempts at `MAX_REPLICA_ATTEMPT = 10` without enforcing `client-go`'s 50 s `maxReplicaAttemptTime` elapsed-time cap (`isExhausted`, `region_request.go:620-628, 713`).
+3. **GC sync flags (`needExpireAfterTTL` / `needDelayedReload`)**: Region cache GC in `RegionCacheCore::gc_round` omits `needExpireAfterTTL` and `needDelayedReload*` handling (deferred to store liveness background refresh / A4).
+
+---
+
+## 7. Traceability Matrix (A1 + A2 + A3 Touched Functions)
 
 | `client-go` (`c3b50791b9fb`) | Go location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
@@ -149,5 +206,24 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 | `locate.RegionCache.UpdateLeader` | `region_cache.go:1924-1953` | `src/region_cache.rs` `RegionCache::update_leader` | L2 | Updates cached leader under write lock |
 | `locate.RegionCache.OnRegionEpochNotMatch` | `region_cache.go:2636-2694` | `src/region_cache.rs`, `src/pd/client.rs` `on_region_epoch_not_match*` | L2 | Uses `leader_hint_store_id`; codec range validation |
 | `locate.Region.switchWorkLeaderToPeer` | `region_cache.go:3039-3063` | `src/region_cache.rs` `select_initial_leader_peer` | L2 | Skips witness/learner; prefers `leader_hint_store_id` |
-| `locate.isLeaderCandidate` | `replica_selector.go:233-248` | `src/request/replica.rs` `ReplicaSelector::on_stale_command` | L2 | `MAX_REPLICA_ATTEMPT = 10` in Leader mode |
+| `locate.isLeaderCandidate` | `replica_selector.go:233-248` | `src/request/replica.rs` `ReplicaSelector::on_stale_command` | L2 | `MAX_REPLICA_ATTEMPT = 10` in Leader mode (50 s cap deferred) |
 | `locate.RegionRequestSender.onRegionError` | `region_request.go:1789-2070` | `src/transaction/copr_sender.rs` `handle_cop_region_error`, `src/request/plan.rs` `handle_region_error`, `on_region_epoch_not_match` | L2 | `StaleCommand` retried in place (Cop) / no invalidation (`plan.rs`) |
+| `pd.client.ScanRegions` | `pd/client/client.go:994-1042` | `src/pd/cluster.rs` `Cluster::scan_regions`, `src/pd/retry.rs` `RetryClient::scan_regions`, `regions_from_scan_response` | L2 | Supports modern `regions` and legacy `region_metas` + `leaders`; `pd_cmd` metric |
+| `pd.client.BatchScanRegions` | `pd/client/client.go:1044-1094` | `src/pd/cluster.rs` `Cluster::batch_scan_regions`, `src/pd/retry.rs` `RetryClient::batch_scan_regions`, `regions_from_batch_scan_response` | L2 | Fast-fails without reconnect/sleep on `codes.Unimplemented`; `pd_cmd` metric |
+| `locate.CodecPDClient.{ScanRegions,BatchScanRegions}` | `pd_codec.go:127-166` | `src/pd/client.rs` `PdRpcClient::{scan_regions, batch_scan_regions}` | L2 | Falls back per call to `scan_regions` on `Unimplemented` |
+| `apicodec.{EncodeRegionKey,EncodeRegionRange}` | `codec_v1.go:154-174` | `src/pd/client.rs` `encode_region_key`, `encode_region_range` | L1 | Encodes non-empty & empty start keys; preserves empty `+inf` end key |
+| `locate.RegionCache.tryFindRegionByKey` | `region_cache.go:1617-1660` | `src/region_cache.rs` `RegionCache::try_find_cached_region_by_key` | L2 | Enforces `check_entry_ttl` and optional `has_leader` |
+| `locate.RegionCache.scanRegionsFromCache` / `SortedRegions.AscendGreaterOrEqual` | `region_cache.go:2222-2261`, `sorted_btree.go:165-177` | `src/region_cache.rs` `RegionCache::scan_regions_from_cache` | L2 | Contiguous TTL-valid scan; breaks on hole/expired/leaderless |
+| `locate.RegionCache.scanRegions` | `region_cache.go:2263-2335` | `src/region_cache.rs` `RegionCache::scan_regions` | L2 | Bounded `MAX_SCAN_GAP_RETRIES = 3` (`BoRegionMiss`) when `bo` is `Some` |
+| `locate.RegionCache.batchScanRegions` | `region_cache.go:2338-2437` | `src/region_cache.rs` `RegionCache::batch_scan_regions` | L2 | Skips error metric on `Unimplemented`; falls back to `batch_scan_regions_fallback` |
+| `locate.RegionCache.batchScanRegionsFallback` | `region_cache.go:2491-2523` | `src/region_cache.rs` `RegionCache::batch_scan_regions_fallback` | L2 | Trims/skips covered sub-ranges and decrements `limit` |
+| `locate.regionsHaveGapInRanges` | `region_cache.go:2439-2489` | `src/region_cache.rs` `regions_have_gap_in_ranges` | L1 | Also checks first region covers `ranges[0].start_key` |
+| `locate.RegionCache.handleRegionInfos` | `region_cache.go:2525-2561` | `src/region_cache.rs` `handle_region_infos` | L2 | Treats `None` or `(id == 0 && store_id == 0)` as leaderless |
+| `locate.RegionCache.BatchLoadRegionsWithKeyRange` | `region_cache.go:1850-1874` | `src/region_cache.rs` `RegionCache::batch_load_regions_with_key_range` | L2 | Single write-lock batch insert (`insert_regions_batch`) |
+| `locate.RegionCache.BatchLoadRegionsWithKeyRanges` | `region_cache.go:1876-1899` | `src/region_cache.rs` `RegionCache::batch_load_regions_with_key_ranges` | L2 | Batch load + single write-lock batch insert |
+| `locate.RegionCache.LoadRegionsInKeyRange` | `region_cache.go:1827-1848` | `src/region_cache.rs` `RegionCache::load_regions_in_key_range` | L2 | Paginates in `128`-region batches with non-advancing cursor guard |
+| `locate.RegionCache.BatchLoadRegionsFromKey` | `region_cache.go:1901-1907` | `src/region_cache.rs` `RegionCache::batch_load_regions_from_key` | L1 | Returns last loaded region's `end_key` |
+| `locate.RegionCache.BatchLocateKeyRanges` | `region_cache.go:1336-1421` | `src/region_cache.rs`, `src/pd/client.rs`, `src/transaction/copr_sender.rs` `locate_key_ranges` | L2 | Zero-RPC cache fast path, `MAX_RANGES_PER_BATCH = 2048` chunking, wired into Cop/ranges |
+| `locate.{newBatchLocateRegionMerger,batchLocateRangesMerger}` | `region_cache.go:1423-1493` | `src/region_cache.rs` `BatchLocateRangesMerger` | L2 | Preserves cached empty `+inf` tail (`!cached_end.is_empty()` guard) |
+| `locate.rangesAfterKey` | `region_cache.go:1498-1522` | `src/region_cache.rs` `ranges_after_key` | L1 | Advances/slices uncovered sub-ranges past `split_key` |
+| `locate.RegionCache.LocateKeyRange` | `region_cache.go:1266-1304` | `src/pd/client.rs` `PdClient::regions_for_range`, `locate_regions_in_range_batch` | L2 | Lazy 128-region batched streaming for range scans |

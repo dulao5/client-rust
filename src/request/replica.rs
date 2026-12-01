@@ -735,6 +735,9 @@ impl ReplicaSelector {
     /// [`MAX_REPLICA_ATTEMPT`] (10) attempts before stepping through the remaining voters once each;
     /// in non-`Leader` modes (`Follower`, `Mixed`, `PreferLeader`), leaves `attempted_in_round` set
     /// so the selector immediately moves to the next untried candidate.
+    ///
+    /// Intentional go-gap: [`MAX_REPLICA_ATTEMPT`] = 10 does not yet enforce `client-go`'s 50 s
+    /// `maxReplicaAttemptTime` wall-clock cap (`isExhausted`, `region_request.go:620-628, 713`).
     // go: client-go locate.isLeaderCandidate L2
     pub(crate) fn on_stale_command(&mut self) {
         let Some(idx) = self.current_idx else {

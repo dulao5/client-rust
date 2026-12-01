@@ -563,14 +563,18 @@ pub(crate) enum RegionCacheOp {
     GetRegionWhenMiss,
     GetRegionById,
     GetStore,
+    ScanRegions,
+    BatchScanRegions,
     /// An entry was dropped (only counted with `ok`).
     InvalidateRegionFromCache,
 }
 
-const REGION_CACHE_LABELS: [&str; 4] = [
+const REGION_CACHE_LABELS: [&str; 6] = [
     "get_region_when_miss",
     "get_region_by_id",
     "get_store",
+    "scan_regions",
+    "batch_scan_regions",
     "invalidate_region_from_cache",
 ];
 
@@ -584,8 +588,8 @@ static REGION_CACHE_OPS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 /// `[ok, err][op]`.
-static REGION_CACHE_CHILDREN: [[OnceLock<IntCounter>; 4]; 2] =
-    [const { [const { OnceLock::new() }; 4] }; 2];
+static REGION_CACHE_CHILDREN: [[OnceLock<IntCounter>; 6]; 2] =
+    [const { [const { OnceLock::new() }; 6] }; 2];
 
 static LOAD_REGION_CACHE: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
@@ -597,7 +601,7 @@ static LOAD_REGION_CACHE: LazyLock<HistogramVec> = LazyLock::new(|| {
         &["type"],
     )
 });
-static LOAD_REGION_CHILDREN: [OnceLock<Histogram>; 3] = [const { OnceLock::new() }; 3];
+static LOAD_REGION_CHILDREN: [OnceLock<Histogram>; 5] = [const { OnceLock::new() }; 5];
 
 /// A region cache operation finished (client-go `RegionCacheCounterWith*`).
 pub(crate) fn region_cache(op: RegionCacheOp, ok: bool) {
@@ -819,9 +823,11 @@ pub enum PdCmd {
     GetAllStores,
     UpdateGcSafePoint,
     LoadKeyspace,
+    ScanRegions,
+    BatchScanRegions,
 }
 
-const PD_CMD_COUNT: usize = PdCmd::LoadKeyspace as usize + 1;
+const PD_CMD_COUNT: usize = PdCmd::BatchScanRegions as usize + 1;
 const PD_CMD_LABELS: [&str; PD_CMD_COUNT] = [
     "wait",
     "tso",
@@ -833,6 +839,8 @@ const PD_CMD_LABELS: [&str; PD_CMD_COUNT] = [
     "get_all_stores",
     "update_gc_safe_point",
     "load_keyspace",
+    "scan_regions",
+    "batch_scan_regions",
 ];
 
 static PD_CMD: LazyLock<HistogramVec> = LazyLock::new(|| {
@@ -933,6 +941,8 @@ pub fn register() {
         RegionCacheOp::GetRegionWhenMiss,
         RegionCacheOp::GetRegionById,
         RegionCacheOp::GetStore,
+        RegionCacheOp::ScanRegions,
+        RegionCacheOp::BatchScanRegions,
     ] {
         REGION_CACHE_OPS.with_label_values(&[REGION_CACHE_LABELS[op as usize], "ok"]);
         REGION_CACHE_OPS.with_label_values(&[REGION_CACHE_LABELS[op as usize], "err"]);
@@ -959,6 +969,8 @@ pub fn register() {
         PdCmd::GetAllStores,
         PdCmd::UpdateGcSafePoint,
         PdCmd::LoadKeyspace,
+        PdCmd::ScanRegions,
+        PdCmd::BatchScanRegions,
     ] {
         PD_CMD_FAILED_CHILDREN[cmd as usize]
             .get_or_init(|| PD_CMD_FAILED.with_label_values(&[PD_CMD_LABELS[cmd as usize]]));
@@ -1065,6 +1077,12 @@ mod tests {
         min_safe_ts_gap_seconds(3, 1 << 18);
         pd_cmd(PdCmd::Tso, Duration::from_micros(200), true);
         pd_cmd(PdCmd::GetPrevRegion, Duration::from_micros(150), true);
+        pd_cmd(PdCmd::ScanRegions, Duration::from_micros(120), true);
+        pd_cmd(PdCmd::BatchScanRegions, Duration::from_micros(130), true);
+        region_cache(RegionCacheOp::ScanRegions, true);
+        region_cache(RegionCacheOp::BatchScanRegions, true);
+        load_region(RegionCacheOp::ScanRegions, Duration::from_micros(120));
+        load_region(RegionCacheOp::BatchScanRegions, Duration::from_micros(130));
         tso_wait(Duration::ZERO, Duration::from_micros(100));
         backoff(BackoffType::RegionScheduling, Duration::from_millis(2));
         backoff(BackoffType::RegionNotInitialized, Duration::from_millis(4));
