@@ -645,6 +645,27 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
     }
 }
 
+/// Default TSO retry sleep budget in milliseconds (`client-go` `transaction.TsoMaxBackoff`,
+/// `txnkv/transaction/2pc.go:1619`).
+pub const TSO_MAX_BACKOFF_MS: u64 = 15_000;
+
+// go: client-go tikv.KVStore.getTimestampWithRetry L2
+async fn get_timestamp_with_retry<F, Fut>(mut fetch: F) -> Result<Timestamp>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Timestamp>>,
+{
+    let mut bo = Backoff::time_budget(TSO_MAX_BACKOFF_MS).start();
+    loop {
+        match fetch().await {
+            Ok(ts) => return Ok(ts),
+            Err(err) => {
+                bo.backoff(crate::metrics::BackoffType::PdRpc, err).await?;
+            }
+        }
+    }
+}
+
 /// This client converts requests for the logical TiKV cluster into requests
 /// for a single TiKV store using PD and internal logic.
 pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl = Cluster> {
@@ -928,15 +949,17 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(stores)
     }
 
+    // go: client-go tikv.KVStore.getTimestampWithRetry L2
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
-        let ts = self.pd.clone().get_timestamp().await?;
+        let ts = get_timestamp_with_retry(|| self.pd.clone().get_timestamp()).await?;
         // client-go `GetTimestamp` → `setLastTS` (oracle/oracles/pd.go:220).
         self.get_or_init_low_resolution_ts().set_last_ts(&ts);
         Ok(ts)
     }
 
+    // go: client-go tikv.KVStore.getTimestampWithRetry L2
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
-        let ts = self.pd.clone().get_timestamp_silent().await?;
+        let ts = get_timestamp_with_retry(|| self.pd.clone().get_timestamp_silent()).await?;
         // client-go `tsFuture.Wait` → `setLastTS` (oracle/oracles/pd.go:244).
         self.get_or_init_low_resolution_ts().set_last_ts(&ts);
         Ok(ts)
@@ -2997,5 +3020,66 @@ pub mod test {
 
             server.abort();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_get_timestamp_with_retry_exhausts_pd_rpc_budget_and_recovers() {
+        // 1. Always failing PD -> exhausts TSO_MAX_BACKOFF_MS as BackoffType::PdRpc.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let start = tokio::time::Instant::now();
+        let err = get_timestamp_with_retry(|| {
+            let attempts = attempts.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(Error::PdClientError(
+                    "failed to connect to PD endpoints [http://127.0.0.1:2379]".to_owned(),
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(TSO_MAX_BACKOFF_MS),
+            "expected at least TSO_MAX_BACKOFF_MS sleep, got {:?}",
+            start.elapsed()
+        );
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 6,
+            "expected multiple PdRpc backoff attempts, got {}",
+            attempts.load(Ordering::SeqCst)
+        );
+        match err {
+            Error::BackoffExhausted { kind, last } => {
+                assert_eq!(kind, crate::metrics::BackoffType::PdRpc);
+                let msg = last.to_string();
+                assert!(
+                    !msg.contains(".rs:") && !msg.contains("Member {"),
+                    "last error must not leak source paths or Member struct: {msg}"
+                );
+            }
+            other => panic!("expected BackoffExhausted(PdRpc), got {other:?}"),
+        }
+
+        // 2. Transient failure (2 failures then OK) recovers cleanly.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ts = get_timestamp_with_retry(|| {
+            let calls = calls.clone();
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(Error::PdClientError("transient PD failure".to_owned()))
+                } else {
+                    Ok(Timestamp {
+                        physical: 123,
+                        logical: 4,
+                        ..Default::default()
+                    })
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(ts.physical, 123);
+        assert_eq!(ts.logical, 4);
     }
 }

@@ -145,6 +145,9 @@ pub enum Error {
     ProtocolViolation { message: String },
     #[error("{0}")]
     StringError(String),
+    /// A PD client transport, connection, or TSO failure (no source-location prefix).
+    #[error("{0}")]
+    PdClientError(String),
     #[error("PessimisticLock error: {:?}", inner)]
     PessimisticLockError {
         inner: Box<Error>,
@@ -182,6 +185,15 @@ impl Error {
             Error::BackoffExhausted { last, .. } => last.root(),
             e => e,
         }
+    }
+
+    /// Returns `true` when this error is a retryable PD transport/connection/RPC failure
+    /// that should back off under [`BackoffType::PdRpc`](crate::metrics::BackoffType::PdRpc).
+    pub(crate) fn is_pd_rpc_error(&self) -> bool {
+        matches!(
+            self,
+            Error::Grpc(_) | Error::GrpcAPI(_) | Error::Io(_) | Error::PdClientError(_)
+        )
     }
 }
 

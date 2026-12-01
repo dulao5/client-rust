@@ -28,6 +28,7 @@ use log::info;
 use log::warn;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::Notify;
 use tonic::transport::Channel;
 
 use crate::internal_err;
@@ -107,19 +108,21 @@ impl TimestampOracle {
         self.request_tx
             .send(request)
             .await
-            .map_err(|_| internal_err!("TimestampRequest channel is closed"))?;
+            .map_err(|_| crate::Error::PdClientError("TSO request channel is closed".to_owned()))?;
         match tokio::time::timeout(TSO_WAIT_LIMIT, response).await {
             Ok(ts) => {
-                let ts = ts?;
+                let ts = ts.map_err(|_| {
+                    crate::Error::PdClientError("TSO stream closed before response".to_owned())
+                })?;
                 if log_slow {
                     log_slow_tso(start.elapsed());
                 }
                 Ok(ts)
             }
-            Err(_) => Err(internal_err!(
+            Err(_) => Err(crate::Error::PdClientError(format!(
                 "no timestamp from PD within {:?}",
                 TSO_WAIT_LIMIT
-            )),
+            ))),
         }
     }
 }
@@ -146,6 +149,9 @@ struct Shared {
     /// arrival of the request; nothing woke the stream again (no batch was in flight, so no
     /// response came), and the request waited for `TSO_WAIT_LIMIT` (tidb-rs#225).
     pending_requests: std::sync::Mutex<VecDeque<RequestGroup>>,
+    /// Wakes `wait_for_pending_deadline` when a batch enters `pending_requests` while
+    /// `pd_client.tso(...)` is still waiting for initial HTTP/2 response headers.
+    pending_notify: Notify,
     /// When there are too many pending requests, the `send_request` future will refuse to fetch
     /// more requests from the bounded channel. This waker is used to wake up the sending future
     /// if the queue containing pending requests is no longer full.
@@ -178,6 +184,31 @@ impl Shared {
     }
 }
 
+/// Resolves once the oldest unanswered TSO batch has exceeded `TSO_BATCH_DEADLINE`.
+///
+/// While no batch is pending, this waits passively on `pending_notify` so an idle TSO stream
+/// waiting on lazy server response headers (as in Go `grpc-go`) is never closed prematurely.
+async fn wait_for_pending_deadline(shared: &Shared) {
+    loop {
+        let notified = shared.pending_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let oldest = shared.lock_pending().front().map(|g| g.sent);
+        match oldest {
+            Some(sent) => {
+                let remaining = TSO_BATCH_DEADLINE.saturating_sub(sent.elapsed());
+                if remaining.is_zero() {
+                    return;
+                }
+                tokio::time::sleep(remaining).await;
+            }
+            None => {
+                notified.await;
+            }
+        }
+    }
+}
+
 async fn run_tso(
     cluster_id: u64,
     mut pd_client: PdClient<Channel>,
@@ -187,6 +218,7 @@ async fn run_tso(
         request_rx: std::sync::Mutex::new(request_rx),
         retry: std::sync::Mutex::new(VecDeque::new()),
         pending_requests: std::sync::Mutex::new(VecDeque::with_capacity(MAX_PENDING_COUNT)),
+        pending_notify: Notify::new(),
         sending_future_waker: AtomicWaker::new(),
         generation: AtomicU64::new(0),
         closed: AtomicBool::new(false),
@@ -202,8 +234,18 @@ async fn run_tso(
             shared: shared.clone(),
         };
         let mut answered = false;
-        match pd_client.tso(request_stream).await {
-            Ok(responses) => {
+        let open_res = tokio::select! {
+            res = pd_client.tso(request_stream) => Some(res),
+            _ = wait_for_pending_deadline(&shared) => {
+                warn!(
+                    timeout:% = GoDuration(TSO_BATCH_DEADLINE);
+                    "TSO stream: no response headers within deadline; reopening it"
+                );
+                None
+            }
+        };
+        match open_res {
+            Some(Ok(responses)) => {
                 let mut responses = responses.into_inner();
                 loop {
                     // The deadline of the oldest unanswered batch (TSO_BATCH_DEADLINE).
@@ -245,7 +287,8 @@ async fn run_tso(
                     }
                 }
             }
-            Err(status) => warn!(error:% = status; "cannot open a TSO stream"),
+            Some(Err(status)) => warn!(error:% = status; "cannot open a TSO stream"),
+            None => {}
         }
 
         // Retire this stream; what it sent and PD did not answer goes out again on the next
@@ -371,6 +414,7 @@ impl Stream for TsoRequestStream {
                 sent: std::time::Instant::now(),
             };
             pending_requests.push_back(request_group);
+            shared.pending_notify.notify_one();
 
             Poll::Ready(Some(req))
         } else {
@@ -577,6 +621,7 @@ mod tests {
             request_rx: std::sync::Mutex::new(rx),
             retry: std::sync::Mutex::new(VecDeque::new()),
             pending_requests: std::sync::Mutex::new(VecDeque::new()),
+            pending_notify: Notify::new(),
             sending_future_waker: AtomicWaker::new(),
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -849,5 +894,36 @@ mod tests {
                 .any(|r| r.level == log::Level::Warn && r.message == "get timestamp too slow"),
             "silent TSO fetch must not emit 'get timestamp too slow'"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_pending_deadline_idle_then_fires() {
+        let (_tx, rx) = mpsc::channel(MAX_BATCH_SIZE);
+        let shared = shared(rx);
+
+        // Idle (no pending request): must not fire prematurely.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                wait_for_pending_deadline(&shared)
+            )
+            .await
+            .is_err(),
+            "idle TSO stream must not trigger batch deadline"
+        );
+
+        // Once a pending batch has already elapsed past TSO_BATCH_DEADLINE, it fires immediately.
+        shared.lock_pending().push_back(RequestGroup {
+            tso_request: TsoRequest::default(),
+            requests: Vec::new(),
+            sent: std::time::Instant::now() - TSO_BATCH_DEADLINE - Duration::from_millis(10),
+        });
+        shared.pending_notify.notify_one();
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_pending_deadline(&shared),
+        )
+        .await
+        .expect("expired pending batch must trigger deadline immediately");
     }
 }

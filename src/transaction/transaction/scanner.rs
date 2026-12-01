@@ -609,14 +609,24 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 encode_txn_bounds(&self.lower_bound, self.next_end.as_ref(), keyspace)
             };
 
-            let region = if !self.reverse {
+            let region_res = if !self.reverse {
                 self.pd_client
                     .region_for_key(&Key::from(enc_lower.clone()))
-                    .await?
+                    .await
             } else {
                 self.pd_client
                     .region_for_end_key(&Key::from(enc_upper.clone()))
-                    .await?
+                    .await
+            };
+            let region = match region_res {
+                Ok(region) => region,
+                Err(err) if err.is_pd_rpc_error() => {
+                    region_backoff
+                        .backoff(crate::metrics::BackoffType::PdRpc, err)
+                        .await?;
+                    continue 'locate;
+                }
+                Err(err) => return Err(err),
             };
 
             let (req_lower, req_upper) = if !self.reverse {
