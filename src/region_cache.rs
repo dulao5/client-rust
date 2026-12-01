@@ -18,14 +18,19 @@ use tokio::sync::Notify;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
+use crate::backoff::Backoff;
 use crate::common::Error;
+use crate::internal_err;
 use crate::metrics;
+use crate::metrics::BackoffType;
 use crate::metrics::RegionCacheOp;
+use crate::pd::is_unimplemented_error;
 use crate::pd::Cluster;
 use crate::pd::RetryClient;
 use crate::pd::RetryClientTrait;
 use crate::proto::metapb::Store;
 use crate::proto::metapb::{self};
+use crate::proto::pdpb;
 use crate::region::RegionId;
 use crate::region::RegionVerId;
 use crate::region::RegionWithLeader;
@@ -34,6 +39,24 @@ use crate::Key;
 use crate::Result;
 
 const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
+
+/// Default batch size for `ScanRegions` / `BatchScanRegions` (`client-go`
+/// `defaultRegionsPerBatch = 128`, `internal/locate/region_cache.go:81`).
+// go: client-go locate.defaultRegionsPerBatch L1
+pub(crate) const DEFAULT_REGIONS_PER_BATCH: i32 = 128;
+const MAX_RANGES_PER_BATCH: usize = 16 * DEFAULT_REGIONS_PER_BATCH as usize;
+const MAX_SCAN_GAP_RETRIES: usize = 3;
+
+/// Options controlling batch region loading (`BatchLoadRegionsWithKeyRanges` / `batchScanRegions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchLoadOptions {
+    /// Whether regions without an active leader must be filtered out (`WithNeedRegionHasLeaderPeer`).
+    pub(crate) need_leader: bool,
+    /// Whether to ask PD to attach region bucket metadata (`WithNeedBuckets`).
+    pub(crate) need_buckets: bool,
+    /// Whether PD must reject responses that cannot cover every requested range (`ContainAllKeyRange`).
+    pub(crate) contain_all_key_range: bool,
+}
 
 /// Default idle TTL for cached regions (`client-go` `regionCacheTTLSec = 600`,
 /// `internal/locate/region_cache.go:142`).
@@ -216,6 +239,9 @@ impl RegionCacheMap {
         preserve_existing_leader: bool,
         ttl_ms: i64,
     ) {
+        if region.region.region_epoch.is_none() {
+            return;
+        }
         let new_ver = region.ver_id();
         if let Some(old_ver) = self.id_to_ver_id.get(&region.id()) {
             if old_ver.ver > new_ver.ver || old_ver.conf_ver > new_ver.conf_ver {
@@ -227,7 +253,7 @@ impl RegionCacheMap {
                 );
                 return;
             }
-            if preserve_existing_leader && old_ver == &new_ver {
+            if old_ver == &new_ver && (preserve_existing_leader || region.leader.is_none()) {
                 if let Some(existing) = self.ver_id_to_region.get(old_ver) {
                     if existing.region.leader.is_some() {
                         existing.refresh_ttl(ttl_ms);
@@ -946,6 +972,780 @@ impl<C: RetryClientTrait> RegionCache<C> {
         }
         Ok(stores)
     }
+
+    // go: client-go locate.RegionCache.tryFindRegionByKey L2
+    async fn try_find_cached_region_by_key(
+        &self,
+        key: &Key,
+        need_leader: bool,
+    ) -> Option<RegionWithLeader> {
+        let guard = self.core.region_cache.read().await;
+        let candidate_ver_id = guard
+            .key_to_ver_id
+            .range::<Key, _>(..=key)
+            .next_back()
+            .map(|(_, ver_id)| ver_id.clone())?;
+        let entry = guard.ver_id_to_region.get(&candidate_ver_id)?;
+        if entry.region.contains(key)
+            && (!need_leader || has_leader(&entry.region))
+            && self.core.check_entry_ttl(entry)
+        {
+            Some(entry.region.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Scan contiguous cached regions starting from `start_key` (which must match a cached region
+    /// start key) up to `end_key` (empty = `+inf`), stopping on TTL expiry, missing leader when
+    /// `need_leader` is set, or any uncached hole.
+    // go: client-go locate.RegionCache.scanRegionsFromCache L2
+    // go: client-go locate.SortedRegions.AscendGreaterOrEqual L2
+    pub(crate) async fn scan_regions_from_cache(
+        &self,
+        start_key: &Key,
+        end_key: &Key,
+        limit: usize,
+        need_leader: bool,
+    ) -> Vec<RegionWithLeader> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let guard = self.core.region_cache.read().await;
+        let mut regions = Vec::new();
+        let mut last_start_key = start_key.clone();
+        for (region_start, ver_id) in guard.key_to_ver_id.range::<Key, _>(start_key.clone()..) {
+            if !end_key.is_empty() && region_start >= end_key {
+                break;
+            }
+            let Some(entry) = guard.ver_id_to_region.get(ver_id) else {
+                break;
+            };
+            if !self.core.check_entry_ttl(entry) {
+                break;
+            }
+            if need_leader && !has_leader(&entry.region) {
+                break;
+            }
+            if !entry.region.contains(&last_start_key) {
+                break;
+            }
+            last_start_key = entry.region.end_key();
+            regions.push(entry.region.clone());
+            if regions.len() >= limit || last_start_key.is_empty() {
+                break;
+            }
+        }
+        regions
+    }
+
+    /// Scan up to `limit` regions from PD starting at `start_key` within `[start_key, end_key)`.
+    // go: client-go locate.RegionCache.scanRegions L2
+    pub(crate) async fn scan_regions(
+        &self,
+        bo: Option<&mut Backoff>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: i32,
+        need_leader: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let expected_range = [pdpb::KeyRange {
+            start_key: start_key.clone(),
+            end_key: end_key.clone(),
+        }];
+        let mut bo = bo;
+        let mut gap_retries = 0usize;
+        loop {
+            let regions = timed_load(
+                RegionCacheOp::ScanRegions,
+                self.inner_client
+                    .clone()
+                    .scan_regions(start_key.clone(), end_key.clone(), limit),
+            )
+            .await?;
+
+            if regions.is_empty() {
+                return Err(internal_err!(
+                    "PD returned no region from ScanRegions, limit: {}",
+                    limit
+                ));
+            }
+            validate_monotonic_region_bounds(&regions)?;
+            let gap_or_uncovered = regions_have_gap_in_ranges(&expected_range, &regions, limit);
+            if gap_or_uncovered {
+                let err = internal_err!("PD returned regions with gaps, limit: {}", limit);
+                if gap_retries < MAX_SCAN_GAP_RETRIES {
+                    if let Some(backoff) = bo.as_deref_mut() {
+                        gap_retries += 1;
+                        backoff.backoff(BackoffType::RegionMiss, err).await?;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+            let valid_regions = handle_region_infos(regions, need_leader);
+            if valid_regions.is_empty() {
+                let err = internal_err!(
+                    "all returned regions from ScanRegions have no leaders, limit: {}",
+                    limit
+                );
+                if gap_retries < MAX_SCAN_GAP_RETRIES {
+                    if let Some(backoff) = bo.as_deref_mut() {
+                        gap_retries += 1;
+                        backoff.backoff(BackoffType::RegionMiss, err).await?;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+            return Ok(valid_regions);
+        }
+    }
+
+    /// Batch scan up to `limit` regions from PD covering `key_ranges`, automatically falling back
+    /// to [`Self::scan_regions`] when PD returns `Unimplemented`.
+    // go: client-go locate.RegionCache.batchScanRegions L2
+    pub(crate) async fn batch_scan_regions(
+        &self,
+        bo: Option<&mut Backoff>,
+        key_ranges: Vec<pdpb::KeyRange>,
+        limit: i32,
+        opts: BatchLoadOptions,
+    ) -> Result<Vec<RegionWithLeader>> {
+        if limit == 0 || key_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bo = bo;
+        let mut gap_retries = 0usize;
+        loop {
+            let start = std::time::Instant::now();
+            let rpc_res = self
+                .inner_client
+                .clone()
+                .batch_scan_regions(
+                    key_ranges.clone(),
+                    limit,
+                    opts.contain_all_key_range,
+                    opts.need_buckets,
+                )
+                .await;
+            let regions = match rpc_res {
+                Ok(regions) => {
+                    metrics::region_cache(RegionCacheOp::BatchScanRegions, true);
+                    metrics::load_region(RegionCacheOp::BatchScanRegions, start.elapsed());
+                    regions
+                }
+                Err(err) if is_unimplemented_error(&err) => {
+                    return self
+                        .batch_scan_regions_fallback(bo, key_ranges, limit, opts)
+                        .await;
+                }
+                Err(err) => {
+                    metrics::region_cache(RegionCacheOp::BatchScanRegions, false);
+                    return Err(err);
+                }
+            };
+
+            if regions.is_empty() {
+                return Err(internal_err!(
+                    "PD returned no region from BatchScanRegions, range_num: {}, limit: {}",
+                    key_ranges.len(),
+                    limit
+                ));
+            }
+            validate_monotonic_region_bounds(&regions)?;
+            let gap_or_uncovered = regions_have_gap_in_ranges(&key_ranges, &regions, limit);
+            if gap_or_uncovered {
+                let err = internal_err!(
+                    "PD returned regions with gaps, range_num: {}, limit: {}",
+                    key_ranges.len(),
+                    limit
+                );
+                if gap_retries < MAX_SCAN_GAP_RETRIES {
+                    if let Some(backoff) = bo.as_deref_mut() {
+                        gap_retries += 1;
+                        backoff.backoff(BackoffType::RegionMiss, err).await?;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+            let valid_regions = handle_region_infos(regions, opts.need_leader);
+            if valid_regions.is_empty() {
+                let err = internal_err!(
+                    "all returned regions from BatchScanRegions have no leaders, limit: {}",
+                    limit
+                );
+                if gap_retries < MAX_SCAN_GAP_RETRIES {
+                    if let Some(backoff) = bo.as_deref_mut() {
+                        gap_retries += 1;
+                        backoff.backoff(BackoffType::RegionMiss, err).await?;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+            return Ok(valid_regions);
+        }
+    }
+
+    // go: client-go locate.RegionCache.batchScanRegionsFallback L2
+    async fn batch_scan_regions_fallback(
+        &self,
+        mut bo: Option<&mut Backoff>,
+        key_ranges: Vec<pdpb::KeyRange>,
+        mut limit: i32,
+        opts: BatchLoadOptions,
+    ) -> Result<Vec<RegionWithLeader>> {
+        debug!(
+            range_num = key_ranges.len(),
+            limit = limit;
+            "batch scan regions fallback to scan regions"
+        );
+        let mut res = Vec::with_capacity(key_ranges.len());
+        let mut last_region: Option<RegionWithLeader> = None;
+        for mut key_range in key_ranges {
+            if let Some(ref last) = last_region {
+                let end_key = &last.region.end_key;
+                if end_key.is_empty() {
+                    break;
+                }
+                if !key_range.end_key.is_empty()
+                    && end_key.as_slice() >= key_range.end_key.as_slice()
+                {
+                    continue;
+                }
+                if end_key.as_slice() > key_range.start_key.as_slice() {
+                    key_range.start_key = end_key.clone();
+                }
+            }
+            let regions = self
+                .scan_regions(
+                    bo.as_deref_mut(),
+                    key_range.start_key,
+                    key_range.end_key,
+                    limit,
+                    opts.need_leader,
+                )
+                .await?;
+            if let Some(last) = regions.last() {
+                last_region = Some(last.clone());
+            }
+            let count = regions.len() as i32;
+            res.extend(regions);
+            if limit > 0 {
+                if count >= limit {
+                    return Ok(res);
+                }
+                limit -= count;
+            }
+        }
+        Ok(res)
+    }
+
+    /// Batch load up to `count` regions covering `[start_key, end_key)` via `ScanRegions` and
+    /// insert them into the cache under a single write-lock acquisition.
+    // go: client-go locate.RegionCache.BatchLoadRegionsWithKeyRange L2
+    #[cfg(test)]
+    pub(crate) async fn batch_load_regions_with_key_range(
+        &self,
+        bo: Option<&mut Backoff>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        count: i32,
+        need_leader: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let regions = self
+            .scan_regions(bo, start_key, end_key, count, need_leader)
+            .await?;
+        self.insert_regions_batch(&regions).await;
+        Ok(regions)
+    }
+
+    /// Batch load up to `count` regions covering `key_ranges` via `BatchScanRegions` (falling
+    /// back to `ScanRegions` on `Unimplemented`) and insert them under a single write lock.
+    // go: client-go locate.RegionCache.BatchLoadRegionsWithKeyRanges L2
+    pub(crate) async fn batch_load_regions_with_key_ranges(
+        &self,
+        bo: Option<&mut Backoff>,
+        key_ranges: Vec<pdpb::KeyRange>,
+        count: i32,
+        opts: BatchLoadOptions,
+    ) -> Result<Vec<RegionWithLeader>> {
+        if key_ranges.is_empty() || count == 0 {
+            return Ok(Vec::new());
+        }
+        let regions = self.batch_scan_regions(bo, key_ranges, count, opts).await?;
+        self.insert_regions_batch(&regions).await;
+        Ok(regions)
+    }
+
+    /// List and cache all regions overlapping `[start_key, end_key)` (empty `end_key` = `+inf`),
+    /// paginating in batches of [`DEFAULT_REGIONS_PER_BATCH`].
+    // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2
+    #[cfg(test)]
+    pub(crate) async fn load_regions_in_key_range(
+        &self,
+        mut bo: Option<&mut Backoff>,
+        mut start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        need_leader: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let end_k = Key::from(end_key.clone());
+        let mut regions = Vec::new();
+        loop {
+            let batch = self
+                .batch_load_regions_with_key_range(
+                    bo.as_deref_mut(),
+                    start_key.clone(),
+                    end_key.clone(),
+                    DEFAULT_REGIONS_PER_BATCH,
+                    need_leader,
+                )
+                .await?;
+            let Some(last) = batch.last().cloned() else {
+                break;
+            };
+            let covered_end = last.contains_by_end(&end_k) || last.region.end_key.is_empty();
+            let next_start = last.region.end_key.clone();
+            regions.extend(batch);
+            if covered_end {
+                break;
+            }
+            if next_start <= start_key {
+                return Err(internal_err!(
+                    "PD returned non-advancing end_key in load_regions_in_key_range"
+                ));
+            }
+            start_key = next_start;
+        }
+        Ok(regions)
+    }
+
+    /// Load up to `count` regions starting at `start_key` and return the last region's `end_key`.
+    // go: client-go locate.RegionCache.BatchLoadRegionsFromKey L1
+    #[cfg(test)]
+    pub(crate) async fn batch_load_regions_from_key(
+        &self,
+        start_key: Vec<u8>,
+        count: i32,
+    ) -> Result<Vec<u8>> {
+        let regions = self
+            .batch_load_regions_with_key_range(None, start_key, Vec::new(), count, false)
+            .await?;
+        Ok(regions
+            .last()
+            .map(|r| r.region.end_key.clone())
+            .unwrap_or_default())
+    }
+
+    /// Locate a single batch (up to `limit`) of regions starting at `start_key` up to `end_key`
+    /// (`empty` = `+inf`), serving contiguous valid cache hits with 0 PD RPCs and falling back to
+    /// `batch_load_regions_with_key_ranges` on a cache miss.
+    // go: client-go locate.RegionCache.LocateKeyRange L2
+    pub(crate) async fn locate_key_range_batch(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: i32,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let limit = limit.max(1);
+        let start_k = Key::from(start_key.to_vec());
+        let end_k = Key::from(end_key.to_vec());
+        if let Some(first) = self.try_find_cached_region_by_key(&start_k, false).await {
+            let mut cached = vec![first.clone()];
+            if (!end_key.is_empty() && start_key >= end_key)
+                || first.contains_by_end(&end_k)
+                || first.region.end_key.is_empty()
+                || limit == 1
+            {
+                return Ok(cached);
+            }
+            let next_start = first.end_key();
+            let more = self
+                .scan_regions_from_cache(&next_start, &end_k, (limit as usize) - 1, false)
+                .await;
+            cached.extend(more);
+            return Ok(cached);
+        }
+
+        let batch = self
+            .batch_load_regions_with_key_ranges(
+                None,
+                vec![pdpb::KeyRange {
+                    start_key: start_key.to_vec(),
+                    end_key: end_key.to_vec(),
+                }],
+                limit,
+                BatchLoadOptions::default(),
+            )
+            .await?;
+        if !end_key.is_empty() && start_key >= end_key {
+            return Ok(batch.into_iter().take(1).collect());
+        }
+        Ok(batch)
+    }
+
+    /// Locate all regions covering `ranges` in key order, using cached TTL-valid entries when
+    /// available and batch-loading only missing sub-ranges from PD.
+    // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
+    pub(crate) async fn batch_locate_key_ranges(
+        &self,
+        mut bo: Option<&mut Backoff>,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+        opts: BatchLoadOptions,
+    ) -> Result<Vec<RegionWithLeader>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut uncached_ranges: Vec<pdpb::KeyRange> = Vec::with_capacity(ranges.len());
+        let mut cached_regions: Vec<RegionWithLeader> = Vec::with_capacity(ranges.len());
+        let mut last_region: Option<RegionWithLeader> = None;
+
+        for (start, end) in ranges {
+            if !end.is_empty() && start >= end {
+                continue;
+            }
+            let mut cur_start = start.clone();
+            let end_k = Key::from(end.clone());
+
+            if let Some(ref last) = last_region {
+                if last.contains_by_end(&end_k) {
+                    continue;
+                }
+                if last.contains(&Key::from(cur_start.clone())) {
+                    if last.region.end_key.is_empty() {
+                        continue;
+                    }
+                    cur_start = last.region.end_key.clone();
+                }
+            }
+
+            let cur_start_k = Key::from(cur_start.clone());
+            let Some(first) = self
+                .try_find_cached_region_by_key(&cur_start_k, opts.need_leader)
+                .await
+            else {
+                last_region = None;
+                uncached_ranges.push(pdpb::KeyRange {
+                    start_key: cur_start,
+                    end_key: end.clone(),
+                });
+                continue;
+            };
+
+            cached_regions.push(first.clone());
+            last_region = Some(first.clone());
+            if first.contains_by_end(&end_k) || first.region.end_key.is_empty() {
+                continue;
+            }
+            cur_start = first.region.end_key.clone();
+
+            let mut contains_all = false;
+            'cache_scan: loop {
+                let batch_in_cache = self
+                    .scan_regions_from_cache(
+                        &Key::from(cur_start.clone()),
+                        &end_k,
+                        DEFAULT_REGIONS_PER_BATCH as usize,
+                        opts.need_leader,
+                    )
+                    .await;
+                let batch_len = batch_in_cache.len();
+                for r in batch_in_cache {
+                    if !r.contains(&Key::from(cur_start.clone())) {
+                        break 'cache_scan;
+                    }
+                    cached_regions.push(r.clone());
+                    last_region = Some(r.clone());
+                    if r.contains_by_end(&end_k) || r.region.end_key.is_empty() {
+                        contains_all = true;
+                        break 'cache_scan;
+                    }
+                    cur_start = r.region.end_key.clone();
+                }
+                if batch_len < DEFAULT_REGIONS_PER_BATCH as usize {
+                    break;
+                }
+            }
+            if !contains_all {
+                uncached_ranges.push(pdpb::KeyRange {
+                    start_key: cur_start,
+                    end_key: end.clone(),
+                });
+            }
+        }
+
+        if uncached_ranges.is_empty() {
+            return Ok(cached_regions);
+        }
+
+        let size_hint = cached_regions.len() + uncached_ranges.len();
+        let mut merger = BatchLocateRangesMerger::new(cached_regions, size_hint);
+
+        while !uncached_ranges.is_empty() {
+            let prev_len = uncached_ranges.len();
+            let prev_first_start = uncached_ranges[0].start_key.clone();
+            let to_be_sent: Vec<pdpb::KeyRange> = uncached_ranges
+                .iter()
+                .take(MAX_RANGES_PER_BATCH)
+                .cloned()
+                .collect();
+
+            let loaded = self
+                .batch_load_regions_with_key_ranges(
+                    bo.as_deref_mut(),
+                    to_be_sent,
+                    DEFAULT_REGIONS_PER_BATCH,
+                    opts,
+                )
+                .await?;
+            let Some(last_loaded_end) = loaded.last().map(|r| r.region.end_key.clone()) else {
+                return Err(internal_err!(
+                    "batch_load_regions_with_key_ranges returned empty without error"
+                ));
+            };
+            if !last_loaded_end.is_empty() && last_loaded_end <= prev_first_start {
+                return Err(internal_err!(
+                    "PD returned non-advancing region in batch_locate_key_ranges"
+                ));
+            }
+            for r in loaded {
+                merger.append_region(r);
+            }
+            uncached_ranges = ranges_after_key(uncached_ranges, &last_loaded_end);
+            if uncached_ranges.len() == prev_len
+                && !uncached_ranges.is_empty()
+                && uncached_ranges[0].start_key <= prev_first_start
+            {
+                return Err(internal_err!(
+                    "batch_locate_key_ranges made no forward progress across uncached ranges"
+                ));
+            }
+        }
+
+        Ok(merger.build())
+    }
+
+    // go: client-go locate.regionIndexMu.insertRegionToCache L2
+    async fn insert_regions_batch(&self, regions: &[RegionWithLeader]) {
+        if regions.is_empty() {
+            return;
+        }
+        let now_ms = self.core.now_ms();
+        let mut cache = self.core.region_cache.write().await;
+        for region in regions {
+            let ttl_ms = self.core.next_ttl_ms(now_ms);
+            cache.insert_region(region.clone(), false, ttl_ms);
+        }
+    }
+}
+
+fn has_leader(region: &RegionWithLeader) -> bool {
+    region
+        .leader
+        .as_ref()
+        .is_some_and(|p| p.id != 0 || p.store_id != 0)
+}
+
+// go: client-go locate.RegionCache.handleRegionInfos L2
+fn handle_region_infos(regions: Vec<RegionWithLeader>, need_leader: bool) -> Vec<RegionWithLeader> {
+    if !need_leader {
+        return regions;
+    }
+    regions.into_iter().filter(has_leader).collect()
+}
+
+fn validate_monotonic_region_bounds(regions: &[RegionWithLeader]) -> Result<()> {
+    for (idx, r) in regions.iter().enumerate() {
+        if r.region.region_epoch.is_none() {
+            return Err(internal_err!(
+                "PD returned region {} without region_epoch",
+                r.id()
+            ));
+        }
+        if !r.region.end_key.is_empty() && r.region.start_key >= r.region.end_key {
+            return Err(internal_err!(
+                "PD returned region {} with non-advancing key bounds",
+                r.id()
+            ));
+        }
+        if idx > 0 {
+            let prev = &regions[idx - 1].region;
+            if prev.end_key.is_empty() {
+                return Err(internal_err!(
+                    "PD returned region {} after unbounded tail region {}",
+                    r.id(),
+                    prev.id
+                ));
+            }
+            if r.region.start_key < prev.end_key {
+                return Err(internal_err!(
+                    "PD returned out-of-order regions ({} after {})",
+                    r.id(),
+                    prev.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// go: client-go locate.regionsHaveGapInRanges L1
+pub(crate) fn regions_have_gap_in_ranges(
+    ranges: &[pdpb::KeyRange],
+    regions: &[RegionWithLeader],
+    limit: i32,
+) -> bool {
+    if ranges.is_empty() {
+        return false;
+    }
+    if regions.is_empty() {
+        return true;
+    }
+    // Ensure the first returned region actually reaches the first requested start key.
+    if !regions[0].region.end_key.is_empty()
+        && regions[0].region.end_key.as_slice() <= ranges[0].start_key.as_slice()
+    {
+        return true;
+    }
+    let mut check_idx = 0usize;
+    let mut check_key: &[u8] = ranges[0].start_key.as_slice();
+    for r in regions {
+        if r.region.region_epoch.is_none() {
+            return true;
+        }
+        if r.region.start_key.as_slice() > check_key {
+            return true;
+        }
+        if r.region.end_key.is_empty() {
+            return false;
+        }
+        check_key = r.region.end_key.as_slice();
+        while !ranges[check_idx].end_key.is_empty()
+            && check_key >= ranges[check_idx].end_key.as_slice()
+        {
+            check_idx += 1;
+            if check_idx == ranges.len() {
+                return false;
+            }
+        }
+        if check_key < ranges[check_idx].start_key.as_slice() {
+            check_key = ranges[check_idx].start_key.as_slice();
+        }
+    }
+    if limit > 0 && regions.len() == limit as usize {
+        return false;
+    }
+    if check_idx < ranges.len() - 1 {
+        return true;
+    }
+    if check_key.is_empty() {
+        return false;
+    } else if ranges[check_idx].end_key.is_empty() {
+        return true;
+    }
+    check_key < ranges[check_idx].end_key.as_slice()
+}
+
+// go: client-go locate.rangesAfterKey L1
+pub(crate) fn ranges_after_key(
+    mut key_ranges: Vec<pdpb::KeyRange>,
+    split_key: &[u8],
+) -> Vec<pdpb::KeyRange> {
+    if key_ranges.is_empty() {
+        return Vec::new();
+    }
+    let last_end = &key_ranges[key_ranges.len() - 1].end_key;
+    if split_key.is_empty() || (!last_end.is_empty() && split_key >= last_end.as_slice()) {
+        return Vec::new();
+    }
+    let n =
+        key_ranges.partition_point(|r| !r.end_key.is_empty() && r.end_key.as_slice() <= split_key);
+    key_ranges.drain(..n);
+    if !key_ranges.is_empty() && split_key > key_ranges[0].start_key.as_slice() {
+        key_ranges[0].start_key = split_key.to_vec();
+    }
+    key_ranges
+}
+
+// go: client-go locate.batchLocateRangesMerger L2
+struct BatchLocateRangesMerger {
+    last_end_key: Option<Vec<u8>>,
+    cached_idx: usize,
+    cached_regions: Vec<RegionWithLeader>,
+    merged_regions: Vec<RegionWithLeader>,
+}
+
+impl BatchLocateRangesMerger {
+    // go: client-go locate.newBatchLocateRegionMerger L2
+    fn new(cached_regions: Vec<RegionWithLeader>, size_hint: usize) -> Self {
+        Self {
+            last_end_key: None,
+            cached_idx: 0,
+            cached_regions,
+            merged_regions: Vec::with_capacity(size_hint),
+        }
+    }
+
+    // go: client-go locate.batchLocateRangesMerger.appendRegion L2
+    fn append_region(&mut self, uncached_region: RegionWithLeader) {
+        let start_key = &uncached_region.region.start_key;
+        let end_key = uncached_region.region.end_key.clone();
+
+        if start_key.is_empty()
+            || self
+                .last_end_key
+                .as_ref()
+                .is_some_and(|last| last.as_slice() >= start_key.as_slice())
+        {
+            self.merged_regions.push(uncached_region);
+        } else {
+            while self.cached_idx < self.cached_regions.len() {
+                let cached = &self.cached_regions[self.cached_idx];
+                let cached_end = &cached.region.end_key;
+                if self.last_end_key.as_ref().is_some_and(|last| {
+                    !cached_end.is_empty() && last.as_slice() >= cached_end.as_slice()
+                }) {
+                    self.cached_idx += 1;
+                    continue;
+                }
+                if cached.region.start_key.as_slice() >= start_key.as_slice() {
+                    break;
+                }
+                self.merged_regions.push(cached.clone());
+                self.cached_idx += 1;
+            }
+            self.merged_regions.push(uncached_region);
+        }
+
+        if end_key.is_empty() {
+            self.cached_idx = self.cached_regions.len();
+        } else {
+            self.last_end_key = Some(end_key);
+        }
+    }
+
+    // go: client-go locate.batchLocateRangesMerger.build L2
+    fn build(mut self) -> Vec<RegionWithLeader> {
+        while self.cached_idx < self.cached_regions.len() {
+            let cached = &self.cached_regions[self.cached_idx];
+            let cached_end = &cached.region.end_key;
+            if self.last_end_key.as_ref().is_some_and(|last| {
+                !cached_end.is_empty() && last.as_slice() >= cached_end.as_slice()
+            }) {
+                self.cached_idx += 1;
+                continue;
+            }
+            self.merged_regions.push(cached.clone());
+            self.cached_idx += 1;
+        }
+        self.merged_regions
+    }
 }
 
 /// Load from PD and record client-go's region cache metrics: the operation's result, and its
@@ -983,6 +1783,7 @@ mod test {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Arc;
@@ -990,19 +1791,37 @@ mod test {
     use async_trait::async_trait;
     use tokio::sync::Mutex;
 
+    use super::ranges_after_key;
+    use super::regions_have_gap_in_ranges;
+    use super::BatchLoadOptions;
+    use super::BatchLocateRangesMerger;
     use super::EpochNotMatchOutcome;
     use super::RegionCache;
+    use super::DEFAULT_REGIONS_PER_BATCH;
+    use super::MAX_RANGES_PER_BATCH;
+    use super::MAX_SCAN_GAP_RETRIES;
+    use crate::backoff::Backoff;
     use crate::common::Error;
     use crate::pd::RetryClientTrait;
     use crate::proto::keyspacepb;
     use crate::proto::metapb::RegionEpoch;
     use crate::proto::metapb::{self};
+    use crate::proto::pdpb;
     use crate::region::RegionId;
     use crate::region::RegionWithLeader;
     use crate::region::StoreId;
     use crate::region_cache::is_valid_tikv_store;
     use crate::Key;
     use crate::Result;
+
+    type ScanCallRecord = (Vec<u8>, Vec<u8>, i32);
+    type ScanHook =
+        Box<dyn Fn(usize, &[u8], &[u8], i32) -> Result<Vec<RegionWithLeader>> + Send + Sync>;
+    type BatchScanHook = Box<
+        dyn Fn(usize, &[pdpb::KeyRange], i32, bool, bool) -> Result<Vec<RegionWithLeader>>
+            + Send
+            + Sync,
+    >;
 
     #[derive(Default)]
     struct MockRetryClient {
@@ -1011,6 +1830,39 @@ mod test {
         pub get_region_count: AtomicU64,
         pub get_prev_region_count: AtomicU64,
         pub get_store_count: AtomicU64,
+        pub scan_regions_count: AtomicU64,
+        pub batch_scan_regions_count: AtomicU64,
+        pub unimplemented_batch_scan: AtomicBool,
+        pub use_grpc_unimplemented: AtomicBool,
+        pub last_batch_ranges: std::sync::Mutex<Vec<Vec<pdpb::KeyRange>>>,
+        pub last_scan_calls: std::sync::Mutex<Vec<ScanCallRecord>>,
+        pub scan_hook: Mutex<Option<ScanHook>>,
+        pub batch_scan_hook: Mutex<Option<BatchScanHook>>,
+    }
+
+    fn scan_mock_regions_map(
+        map: &HashMap<RegionId, RegionWithLeader>,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: i32,
+    ) -> Vec<RegionWithLeader> {
+        let mut sorted: Vec<RegionWithLeader> = map.values().cloned().collect();
+        sorted.sort_by(|a, b| a.region.start_key.cmp(&b.region.start_key));
+        let mut out = Vec::new();
+        for r in sorted {
+            let r_end = &r.region.end_key;
+            if !r_end.is_empty() && r_end.as_slice() <= start_key {
+                continue;
+            }
+            if !end_key.is_empty() && r.region.start_key.as_slice() >= end_key {
+                break;
+            }
+            out.push(r);
+            if limit > 0 && out.len() >= limit as usize {
+                break;
+            }
+        }
+        out
     }
 
     #[async_trait]
@@ -1067,6 +1919,72 @@ mod test {
                 .map(|(_, r)| r.clone())
                 .next()
                 .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
+        }
+
+        async fn scan_regions(
+            self: Arc<Self>,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            limit: i32,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            let call_idx = self.scan_regions_count.fetch_add(1, SeqCst) as usize;
+            self.last_scan_calls
+                .lock()
+                .unwrap()
+                .push((start_key.clone(), end_key.clone(), limit));
+            if let Some(hook) = self.scan_hook.lock().await.as_ref() {
+                return hook(call_idx, &start_key, &end_key, limit);
+            }
+            let guard = self.regions.lock().await;
+            Ok(scan_mock_regions_map(&guard, &start_key, &end_key, limit))
+        }
+
+        async fn batch_scan_regions(
+            self: Arc<Self>,
+            ranges: Vec<pdpb::KeyRange>,
+            limit: i32,
+            contain_all_key_range: bool,
+            need_buckets: bool,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            let call_idx = self.batch_scan_regions_count.fetch_add(1, SeqCst) as usize;
+            self.last_batch_ranges.lock().unwrap().push(ranges.clone());
+            if self.unimplemented_batch_scan.load(SeqCst) {
+                return Err(if self.use_grpc_unimplemented.load(SeqCst) {
+                    Error::GrpcAPI(tonic::Status::unimplemented(
+                        "BatchScanRegions unimplemented",
+                    ))
+                } else {
+                    Error::Unimplemented
+                });
+            }
+            if let Some(hook) = self.batch_scan_hook.lock().await.as_ref() {
+                return hook(
+                    call_idx,
+                    &ranges,
+                    limit,
+                    contain_all_key_range,
+                    need_buckets,
+                );
+            }
+            let guard = self.regions.lock().await;
+            let mut out: Vec<RegionWithLeader> = Vec::new();
+            for r in &ranges {
+                let rem = if limit > 0 {
+                    let left = limit - out.len() as i32;
+                    if left <= 0 {
+                        break;
+                    }
+                    left
+                } else {
+                    limit
+                };
+                for reg in scan_mock_regions_map(&guard, &r.start_key, &r.end_key, rem) {
+                    if out.last().is_none_or(|prev| prev.ver_id() != reg.ver_id()) {
+                        out.push(reg);
+                    }
+                }
+            }
+            Ok(out)
         }
 
         async fn get_store(
@@ -2384,5 +3302,665 @@ mod test {
             weak_core.upgrade().is_none(),
             "background GC task must not hold strong refs or outlive RegionCache"
         );
+    }
+
+    fn key_u64(v: u64) -> Vec<u8> {
+        v.to_be_bytes().to_vec()
+    }
+
+    fn region_with_ver(
+        id: u64,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        ver: u64,
+        leader_store: Option<u64>,
+    ) -> RegionWithLeader {
+        let leader = leader_store.map(|store_id| metapb::Peer {
+            id: id * 10 + store_id,
+            store_id,
+            ..Default::default()
+        });
+        let peers = leader.iter().cloned().collect();
+        RegionWithLeader::new(
+            metapb::Region {
+                id,
+                start_key,
+                end_key,
+                region_epoch: Some(RegionEpoch {
+                    conf_ver: 1,
+                    version: ver,
+                }),
+                peers,
+                ..Default::default()
+            },
+            leader,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_batch_locate_key_ranges_cold_warm_partial_and_ttl_expiry() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::with_config(
+            retry_client.clone(),
+            super::RegionCacheConfig {
+                ttl: std::time::Duration::from_secs(10),
+                jitter: std::time::Duration::ZERO,
+                gc_interval: std::time::Duration::ZERO,
+                gc_limit: 50,
+            },
+        );
+        // Regions: [0,10), [10,20), ..., [60,70), [70, +inf)
+        {
+            let mut map = retry_client.regions.lock().await;
+            for i in 0..8u64 {
+                let start = if i == 0 { vec![] } else { vec![(i * 10) as u8] };
+                let end = if i == 7 {
+                    vec![]
+                } else {
+                    vec![((i + 1) * 10) as u8]
+                };
+                map.insert(i + 1, region(i + 1, start, end));
+            }
+        }
+
+        // 1. Cold cache multi-range -> 1 BatchScanRegions RPC, 0 get_region RPCs.
+        let query = vec![(vec![5], vec![25]), (vec![45], vec![75])];
+        let locs = cache
+            .batch_locate_key_ranges(None, &query, BatchLoadOptions::default())
+            .await?;
+        assert_eq!(
+            locs.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![1, 2, 3, 5, 6, 7, 8]
+        );
+        assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 1);
+        assert_eq!(retry_client.scan_regions_count.load(SeqCst), 0);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        assert_eq!(
+            retry_client.last_batch_ranges.lock().unwrap()[0],
+            vec![
+                pdpb::KeyRange {
+                    start_key: vec![5],
+                    end_key: vec![25],
+                },
+                pdpb::KeyRange {
+                    start_key: vec![45],
+                    end_key: vec![75],
+                },
+            ]
+        );
+
+        // 2. Warm repeat & point lookup hit cache with 0 PD RPCs.
+        let locs_warm = cache
+            .batch_locate_key_ranges(None, &query, BatchLoadOptions::default())
+            .await?;
+        assert_eq!(
+            locs_warm.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![1, 2, 3, 5, 6, 7, 8]
+        );
+        assert_eq!(cache.get_region_by_key(&vec![15].into()).await?.id(), 2);
+        assert_eq!(cache.get_region_by_key(&vec![65].into()).await?.id(), 7);
+        assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 1);
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+
+        // 3. Partial cache miss via invalidation of middle region 6 ([50, 60)):
+        // only [50, 75) is uncached ([45, 50) hits region 5, then hole at 50 triggers scan of [50, 75)).
+        cache
+            .invalidate_region_cache(locs[4].ver_id()) // region 6
+            .await;
+        retry_client.last_batch_ranges.lock().unwrap().clear();
+        let locs_partial = cache
+            .batch_locate_key_ranges(None, &query, BatchLoadOptions::default())
+            .await?;
+        assert_eq!(
+            locs_partial.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![1, 2, 3, 5, 6, 7, 8]
+        );
+        assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 2);
+        assert_eq!(
+            retry_client.last_batch_ranges.lock().unwrap()[0],
+            vec![pdpb::KeyRange {
+                start_key: vec![50],
+                end_key: vec![75],
+            }]
+        );
+
+        // 4. Partial cache miss via TTL expiry: advance 6s and refresh regions 1 and 8 (`[70, +inf)`),
+        // then advance 5s more so middle regions 2..7 expire while tail region 8 stays valid.
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        assert_eq!(cache.get_region_by_key(&vec![1].into()).await?.id(), 1);
+        assert_eq!(cache.get_region_by_key(&vec![71].into()).await?.id(), 8);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        retry_client.last_batch_ranges.lock().unwrap().clear();
+        let locs_after_ttl = cache
+            .batch_locate_key_ranges(
+                None,
+                &[(vec![1], vec![25]), (vec![71], vec![])],
+                BatchLoadOptions::default(),
+            )
+            .await?;
+        assert_eq!(
+            locs_after_ttl.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![1, 2, 3, 8]
+        );
+        assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 3);
+        assert_eq!(
+            retry_client.last_batch_ranges.lock().unwrap()[0],
+            vec![pdpb::KeyRange {
+                start_key: vec![10],
+                end_key: vec![25],
+            }]
+        );
+        assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_batch_load_pagination_across_limit_and_tail_region() -> Result<()> {
+        let retry_client = Arc::new(MockRetryClient::default());
+        // 300 regions: [0..1), [1..2), ..., [299, +inf) -> spans ceil(300/128) = 3 batches.
+        {
+            let mut map = retry_client.regions.lock().await;
+            for i in 0..300u64 {
+                let start = if i == 0 { vec![] } else { key_u64(i) };
+                let end = if i == 299 { vec![] } else { key_u64(i + 1) };
+                map.insert(i + 1, region(i + 1, start, end));
+            }
+        }
+        let cache = RegionCache::new(retry_client.clone());
+
+        // 1. `load_regions_in_key_range` paginates via `batch_load_regions_with_key_range`.
+        let loaded = cache
+            .load_regions_in_key_range(None, key_u64(0), vec![], false)
+            .await?;
+        assert_eq!(loaded.len(), 300);
+        assert_eq!(retry_client.scan_regions_count.load(SeqCst), 3);
+        assert_eq!(loaded[0].id(), 1);
+        assert_eq!(loaded[299].id(), 300);
+        assert!(loaded[299].region.end_key.is_empty());
+
+        // All 300 regions are now cached -> subsequent batch_locate_key_ranges uses 0 PD RPCs.
+        let cached = cache
+            .batch_locate_key_ranges(None, &[(key_u64(0), vec![])], BatchLoadOptions::default())
+            .await?;
+        assert_eq!(cached.len(), 300);
+        assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 0);
+        assert_eq!(retry_client.scan_regions_count.load(SeqCst), 3);
+
+        // 2. Cold `batch_locate_key_ranges` paginates 300 regions in 3 `BatchScanRegions` RPCs.
+        let cache2 = RegionCache::new(retry_client.clone());
+        retry_client.scan_regions_count.store(0, SeqCst);
+        let located = cache2
+            .batch_locate_key_ranges(None, &[(key_u64(0), vec![])], BatchLoadOptions::default())
+            .await?;
+        assert_eq!(located.len(), 300);
+        assert_eq!(
+            retry_client.batch_scan_regions_count.load(SeqCst),
+            300_u64.div_ceil(DEFAULT_REGIONS_PER_BATCH as u64)
+        );
+
+        // 3. `batch_load_regions_from_key` returns exact `count`-th region end_key.
+        let end_128 = cache2.batch_load_regions_from_key(key_u64(0), 128).await?;
+        assert_eq!(end_128, key_u64(128));
+        let end_tail = cache2
+            .batch_load_regions_from_key(key_u64(250), 128)
+            .await?;
+        assert!(end_tail.is_empty());
+
+        // 4. `MAX_RANGES_PER_BATCH` chunking: sending more than 16 * 128 single-byte disjoint
+        // ranges in one `batch_locate_key_ranges` call caps each RPC to `<= MAX_RANGES_PER_BATCH`.
+        let retry3 = Arc::new(MockRetryClient::default());
+        let total_small = MAX_RANGES_PER_BATCH as u64 + 50;
+        {
+            let mut map = retry3.regions.lock().await;
+            for i in 0..total_small {
+                let start = if i == 0 { vec![] } else { key_u64(i * 2) };
+                let end = if i + 1 == total_small {
+                    vec![]
+                } else {
+                    key_u64((i + 1) * 2)
+                };
+                map.insert(i + 1, region(i + 1, start, end));
+            }
+        }
+        let cache3 = RegionCache::new(retry3.clone());
+        let many_ranges: Vec<(Vec<u8>, Vec<u8>)> = (0..total_small)
+            .map(|i| (key_u64(i * 2), key_u64(i * 2 + 1)))
+            .collect();
+        let res3 = cache3
+            .batch_locate_key_ranges(None, &many_ranges, BatchLoadOptions::default())
+            .await?;
+        assert_eq!(res3.len(), total_small as usize);
+        assert!(retry3
+            .last_batch_ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|batch| batch.len() <= MAX_RANGES_PER_BATCH));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_batch_scan_regions_unimplemented_falls_back_to_scan_regions() -> Result<()> {
+        for use_grpc in [false, true] {
+            let retry_client = Arc::new(MockRetryClient::default());
+            retry_client.unimplemented_batch_scan.store(true, SeqCst);
+            retry_client.use_grpc_unimplemented.store(use_grpc, SeqCst);
+            {
+                let mut map = retry_client.regions.lock().await;
+                // Wide region 1 spans [0, 30), covering multiple input sub-ranges; followed by [30, 50), [50, +inf)
+                map.insert(1, region(1, vec![], vec![30]));
+                map.insert(2, region(2, vec![30], vec![50]));
+                map.insert(3, region(3, vec![50], vec![]));
+            }
+            let cache = RegionCache::new(retry_client.clone());
+            // Range 1 [1, 10) returns region 1 [0, 30); Range 2 [15, 25) is already covered and
+            // skipped; Range 3 [25, 60) trims start_key to [30] so no duplicate region 1 scan!
+            let locs = cache
+                .batch_locate_key_ranges(
+                    None,
+                    &[
+                        (vec![1], vec![10]),
+                        (vec![15], vec![25]),
+                        (vec![25], vec![60]),
+                    ],
+                    BatchLoadOptions::default(),
+                )
+                .await?;
+            assert_eq!(
+                locs.iter().map(|r| r.id()).collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 1);
+            assert_eq!(retry_client.scan_regions_count.load(SeqCst), 2);
+            assert_eq!(retry_client.get_region_count.load(SeqCst), 0);
+            let scan_calls = retry_client.last_scan_calls.lock().unwrap().clone();
+            assert_eq!(
+                scan_calls[0],
+                (vec![1], vec![10], DEFAULT_REGIONS_PER_BATCH)
+            );
+            assert_eq!(
+                scan_calls[1],
+                (vec![30], vec![60], DEFAULT_REGIONS_PER_BATCH - 1)
+            );
+
+            // Repeat lookup hits cache with 0 PD RPCs.
+            let locs2 = cache
+                .batch_locate_key_ranges(None, &[(vec![1], vec![60])], BatchLoadOptions::default())
+                .await?;
+            assert_eq!(
+                locs2.iter().map(|r| r.id()).collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert_eq!(retry_client.batch_scan_regions_count.load(SeqCst), 1);
+            assert_eq!(retry_client.scan_regions_count.load(SeqCst), 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_batch_load_overlap_eviction_stale_epoch_and_leader_preservation() -> Result<()> {
+        // 1. Split: stale whole region 1 [0, 20) v1 evicted by batch-loaded [0, 10) v2 + [10, 20) v2.
+        let retry_split = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(retry_split.clone());
+        let whole_v1 = region_with_ver(1, vec![], vec![20], 1, Some(41));
+        cache.add_region(whole_v1.clone()).await;
+
+        let child_left_v2 = region_with_ver(1, vec![], vec![10], 2, Some(42));
+        let child_right_v2 = region_with_ver(2, vec![10], vec![20], 2, Some(43));
+        {
+            let mut map = retry_split.regions.lock().await;
+            map.insert(1, child_left_v2.clone());
+            map.insert(2, child_right_v2.clone());
+        }
+        cache
+            .batch_load_regions_with_key_ranges(
+                None,
+                vec![pdpb::KeyRange {
+                    start_key: vec![],
+                    end_key: vec![20],
+                }],
+                DEFAULT_REGIONS_PER_BATCH,
+                BatchLoadOptions::default(),
+            )
+            .await?;
+        assert!(cache
+            .get_cached_region_by_ver_id(&whole_v1.ver_id())
+            .await
+            .is_none());
+        assert_eq!(
+            cache.get_region_by_key(&vec![5].into()).await?,
+            child_left_v2
+        );
+        assert_eq!(
+            cache.get_region_by_key(&vec![15].into()).await?,
+            child_right_v2
+        );
+
+        // 2. Stale-epoch protection: PD batch response carrying older version 1 is rejected against
+        // cached version 2, keeping both children intact.
+        {
+            let mut map = retry_split.regions.lock().await;
+            map.clear();
+            map.insert(1, whole_v1.clone());
+        }
+        cache
+            .batch_load_regions_with_key_ranges(
+                None,
+                vec![pdpb::KeyRange {
+                    start_key: vec![],
+                    end_key: vec![20],
+                }],
+                DEFAULT_REGIONS_PER_BATCH,
+                BatchLoadOptions::default(),
+            )
+            .await?;
+        assert!(cache
+            .get_cached_region_by_ver_id(&whole_v1.ver_id())
+            .await
+            .is_none());
+        assert!(cache
+            .get_cached_region_by_ver_id(&child_left_v2.ver_id())
+            .await
+            .is_some());
+        assert!(cache
+            .get_cached_region_by_ver_id(&child_right_v2.ver_id())
+            .await
+            .is_some());
+
+        // 3. Leader preservation at identical RegionVerId when incoming batch entry has no leader.
+        let no_leader_left = region_with_ver(1, vec![], vec![10], 2, None);
+        {
+            let mut map = retry_split.regions.lock().await;
+            map.clear();
+            map.insert(1, no_leader_left);
+        }
+        cache
+            .batch_load_regions_with_key_ranges(
+                None,
+                vec![pdpb::KeyRange {
+                    start_key: vec![],
+                    end_key: vec![5],
+                }],
+                DEFAULT_REGIONS_PER_BATCH,
+                BatchLoadOptions::default(),
+            )
+            .await?;
+        assert_eq!(
+            cache
+                .get_cached_region_by_ver_id(&child_left_v2.ver_id())
+                .await
+                .unwrap()
+                .leader,
+            child_left_v2.leader
+        );
+
+        // 4. Merge: stale [0, 10) v2 + [10, +inf) v2 both evicted by merged [0, +inf) v3.
+        let retry_merge = Arc::new(MockRetryClient::default());
+        let cache_m = RegionCache::new(retry_merge.clone());
+        let left_m = region_with_ver(10, vec![], vec![10], 2, Some(41));
+        let right_m = region_with_ver(11, vec![10], vec![], 2, Some(42));
+        cache_m.add_region(left_m.clone()).await;
+        cache_m.add_region(right_m.clone()).await;
+
+        let merged = region_with_ver(11, vec![], vec![], 3, Some(43));
+        retry_merge.regions.lock().await.insert(11, merged.clone());
+        cache_m
+            .batch_load_regions_with_key_ranges(
+                None,
+                vec![pdpb::KeyRange {
+                    start_key: vec![],
+                    end_key: vec![],
+                }],
+                DEFAULT_REGIONS_PER_BATCH,
+                BatchLoadOptions::default(),
+            )
+            .await?;
+        assert!(cache_m
+            .get_cached_region_by_ver_id(&left_m.ver_id())
+            .await
+            .is_none());
+        assert!(cache_m
+            .get_cached_region_by_ver_id(&right_m.ver_id())
+            .await
+            .is_none());
+        assert_eq!(cache_m.get_region_by_key(&vec![5].into()).await?, merged);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_scan_guards_empty_non_advancing_gaps_and_leaders() {
+        // 1. Empty, missing epoch, inverted bounds, region after unbounded tail, backwards order,
+        // and non-advancing cursor all fail cleanly without looping.
+        let bad_cases: Vec<Vec<RegionWithLeader>> = vec![
+            vec![],
+            vec![RegionWithLeader::new(
+                metapb::Region {
+                    id: 1,
+                    start_key: vec![],
+                    end_key: vec![],
+                    region_epoch: None,
+                    ..Default::default()
+                },
+                None,
+            )],
+            vec![region(1, vec![20], vec![10])],
+            vec![region(1, vec![], vec![]), region(2, vec![10], vec![20])],
+            vec![region(1, vec![], vec![20]), region(2, vec![10], vec![30])],
+            // First region ends at [5] <= requested start [10].
+            vec![region(1, vec![], vec![5])],
+        ];
+        for (idx, bad) in bad_cases.into_iter().enumerate() {
+            let retry = Arc::new(MockRetryClient::default());
+            *retry.batch_scan_hook.lock().await =
+                Some(Box::new(move |_, _, _, _, _| Ok(bad.clone())));
+            let cache = RegionCache::new(retry.clone());
+            let err = cache
+                .batch_locate_key_ranges(None, &[(vec![10], vec![30])], BatchLoadOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                retry.batch_scan_regions_count.load(SeqCst),
+                1,
+                "case {idx} must stop cleanly after 1 RPC, got err={err}"
+            );
+        }
+
+        // 2. Uncovered prefix/hole retries with bo (Recovers within MAX_SCAN_GAP_RETRIES=3,
+        // fails after 3 retries).
+        let retry_gap = Arc::new(MockRetryClient::default());
+        *retry_gap.batch_scan_hook.lock().await = Some(Box::new(|call_idx, _, _, _, _| {
+            if call_idx < 2 {
+                // Gap: missing [10, 20)
+                Ok(vec![
+                    region(1, vec![], vec![10]),
+                    region(3, vec![20], vec![30]),
+                ])
+            } else {
+                Ok(vec![
+                    region(1, vec![], vec![10]),
+                    region(2, vec![10], vec![20]),
+                    region(3, vec![20], vec![30]),
+                ])
+            }
+        }));
+        let cache_gap = RegionCache::new(retry_gap.clone());
+        let mut bo = Backoff::no_jitter_backoff(1, 10, 5);
+        let recovered = cache_gap
+            .batch_locate_key_ranges(
+                Some(&mut bo),
+                &[(vec![5], vec![25])],
+                BatchLoadOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(retry_gap.batch_scan_regions_count.load(SeqCst), 3);
+
+        // Exhausting MAX_SCAN_GAP_RETRIES fails without infinite loop.
+        let retry_stuck_gap = Arc::new(MockRetryClient::default());
+        *retry_stuck_gap.batch_scan_hook.lock().await = Some(Box::new(|_, _, _, _, _| {
+            Ok(vec![
+                region(1, vec![], vec![10]),
+                region(3, vec![20], vec![30]),
+            ])
+        }));
+        let cache_stuck_gap = RegionCache::new(retry_stuck_gap.clone());
+        let mut bo2 = Backoff::no_jitter_backoff(1, 10, 10);
+        assert!(cache_stuck_gap
+            .batch_locate_key_ranges(
+                Some(&mut bo2),
+                &[(vec![5], vec![25])],
+                BatchLoadOptions::default(),
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            retry_stuck_gap.batch_scan_regions_count.load(SeqCst),
+            MAX_SCAN_GAP_RETRIES as u64 + 1
+        );
+
+        // 3. Leaderless region handling: allowed when `need_leader = false`, filtered / errored when `true`.
+        let retry_leaderless = Arc::new(MockRetryClient::default());
+        {
+            let mut map = retry_leaderless.regions.lock().await;
+            map.insert(1, region_with_ver(1, vec![], vec![10], 1, None));
+            map.insert(2, region_with_ver(2, vec![10], vec![20], 1, Some(41)));
+        }
+        let cache_nl = RegionCache::new(retry_leaderless.clone());
+        let res_no_need = cache_nl
+            .batch_locate_key_ranges(None, &[(vec![1], vec![15])], BatchLoadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(res_no_need.len(), 2);
+        assert!(res_no_need[0].leader.is_none());
+
+        // Calling with `need_leader = true` skips leaderless region 1 on cache lookup and rejects
+        // all-leaderless PD responses cleanly.
+        let retry_all_nl = Arc::new(MockRetryClient::default());
+        retry_all_nl
+            .regions
+            .lock()
+            .await
+            .insert(1, region_with_ver(1, vec![], vec![10], 1, None));
+        let cache_all_nl = RegionCache::new(retry_all_nl.clone());
+        assert!(cache_all_nl
+            .batch_locate_key_ranges(
+                None,
+                &[(vec![1], vec![5])],
+                BatchLoadOptions {
+                    need_leader: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_batch_locate_merger_ranges_after_key_and_gap_helpers() {
+        let to_regions = |keys: &[&str]| -> Vec<RegionWithLeader> {
+            keys.chunks_exact(2)
+                .enumerate()
+                .map(|(i, c)| {
+                    region_with_ver(
+                        i as u64 + 1,
+                        c[0].as_bytes().to_vec(),
+                        c[1].as_bytes().to_vec(),
+                        1,
+                        Some(41),
+                    )
+                })
+                .collect()
+        };
+        let check_merge = |uncached: &[&str], cached: &[&str], expect: &[&str]| {
+            let mut merger = BatchLocateRangesMerger::new(to_regions(cached), 0);
+            for r in to_regions(uncached) {
+                merger.append_region(r);
+            }
+            let got_regs = merger.build();
+            let got: Vec<String> = got_regs
+                .into_iter()
+                .flat_map(|r| {
+                    [
+                        String::from_utf8(r.region.start_key).unwrap(),
+                        String::from_utf8(r.region.end_key).unwrap(),
+                    ]
+                })
+                .collect();
+            let exp: Vec<String> = expect.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(got, exp, "uncached={uncached:?} cached={cached:?}");
+        };
+
+        check_merge(
+            &["b", "c", "c", "d"],
+            &["a", "b"],
+            &["a", "b", "b", "c", "c", "d"],
+        );
+        check_merge(
+            &["a", "b", "c", "d"],
+            &["b", "c"],
+            &["a", "b", "b", "c", "c", "d"],
+        );
+        check_merge(&["", ""], &["a", "b", "b", "c"], &["", ""]);
+        check_merge(&["", "b"], &["a", "b", "b", "c"], &["", "b", "b", "c"]);
+        check_merge(&["b", ""], &["a", "b", "b", "c"], &["a", "b", "b", ""]);
+        check_merge(&["b", "e"], &["a", "b", "c", "d"], &["a", "b", "b", "e"]);
+        check_merge(
+            &["b", "d", "d", "f"],
+            &["a", "b", "c", "e"],
+            &["a", "b", "b", "d", "d", "f"],
+        );
+        // Preserves cached unbounded `+inf` tail region `[c, "")` after finite uncached `[a, b)`.
+        check_merge(&["a", "b"], &["c", ""], &["a", "b", "c", ""]);
+
+        // `ranges_after_key` cases.
+        let split = |krs: &[&str], split_key: &str| -> Vec<String> {
+            let ranges: Vec<pdpb::KeyRange> = krs
+                .chunks_exact(2)
+                .map(|c| pdpb::KeyRange {
+                    start_key: c[0].as_bytes().to_vec(),
+                    end_key: c[1].as_bytes().to_vec(),
+                })
+                .collect();
+            ranges_after_key(ranges, split_key.as_bytes())
+                .into_iter()
+                .flat_map(|r| {
+                    [
+                        String::from_utf8(r.start_key).unwrap(),
+                        String::from_utf8(r.end_key).unwrap(),
+                    ]
+                })
+                .collect()
+        };
+        assert_eq!(split(&["a", "c"], "a"), vec!["a", "c"]);
+        assert_eq!(split(&["a", "c"], "b"), vec!["b", "c"]);
+        assert!(split(&["a", "c"], "c").is_empty());
+        assert!(split(&["a", "c"], "").is_empty());
+        assert_eq!(split(&["a", ""], "b"), vec!["b", ""]);
+        assert!(split(&["a", ""], "").is_empty());
+        assert_eq!(split(&["a", "b", "c", "f"], "b1"), vec!["c", "f"]);
+
+        // `regions_have_gap_in_ranges` cases.
+        let check_gap = |krs: &[&str], regs: &[&str], limit: i32, expect: bool| {
+            let rs: Vec<pdpb::KeyRange> = krs
+                .chunks_exact(2)
+                .map(|c| pdpb::KeyRange {
+                    start_key: c[0].as_bytes().to_vec(),
+                    end_key: c[1].as_bytes().to_vec(),
+                })
+                .collect();
+            let rgs = to_regions(regs);
+            assert_eq!(regions_have_gap_in_ranges(&rs, &rgs, limit), expect);
+        };
+        check_gap(&["a", "c"], &["a", "c"], -1, false);
+        check_gap(&["a", "c"], &["a", "b"], -1, true);
+        check_gap(&["a", "b", "c", "d"], &["a", "d"], -1, false);
+        check_gap(&["", "b"], &["", "a"], 1, false);
+        check_gap(&["", "b"], &["", "a"], 2, true);
+        check_gap(&["a", ""], &["b", ""], 1, true);
+        check_gap(&["a", "c"], &["", "a"], 1, true);
     }
 }

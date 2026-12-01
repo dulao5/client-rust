@@ -35,7 +35,7 @@ const MAX_REQUEST_COUNT: usize = 5;
 const LEADER_CHANGE_RETRY: usize = 10;
 
 #[async_trait]
-pub trait RetryClientTrait {
+pub trait RetryClientTrait: Send + Sync {
     // These get_* functions will try multiple times to make a request, reconnecting as necessary.
     // It does not know about encoding. Caller should take care of it.
     async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader>;
@@ -43,6 +43,27 @@ pub trait RetryClientTrait {
     async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader>;
 
     async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader>;
+
+    // go: client-go pd.client.ScanRegions L2
+    async fn scan_regions(
+        self: Arc<Self>,
+        _start_key: Vec<u8>,
+        _end_key: Vec<u8>,
+        _limit: i32,
+    ) -> Result<Vec<RegionWithLeader>> {
+        Err(Error::Unimplemented)
+    }
+
+    // go: client-go pd.client.BatchScanRegions L2
+    async fn batch_scan_regions(
+        self: Arc<Self>,
+        _ranges: Vec<pdpb::KeyRange>,
+        _limit: i32,
+        _contain_all_key_range: bool,
+        _need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        Err(Error::Unimplemented)
+    }
 
     async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store>;
 
@@ -229,6 +250,79 @@ impl RetryClientTrait for RetryClient<Cluster> {
         region_from_response(resp, || Error::RegionNotFoundInResponse { region_id })
     }
 
+    // go: client-go pd.client.ScanRegions L2
+    async fn scan_regions(
+        self: Arc<Self>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: i32,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let timeout = self.timeout;
+        let resp = retry_mut!(self, "scan_regions", PdCmd::ScanRegions, |cluster| {
+            let start_key = start_key.clone();
+            let end_key = end_key.clone();
+            async move {
+                cluster
+                    .scan_regions(start_key, end_key, limit, timeout)
+                    .await
+            }
+        })?;
+        Ok(regions_from_scan_response(resp))
+    }
+
+    // go: client-go pd.client.BatchScanRegions L2
+    async fn batch_scan_regions(
+        self: Arc<Self>,
+        ranges: Vec<pdpb::KeyRange>,
+        limit: i32,
+        contain_all_key_range: bool,
+        need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let stats = pd_stats("batch_scan_regions");
+        let start = Instant::now();
+        let result = async {
+            let mut last_err = Ok(());
+            for attempt in 0..LEADER_CHANGE_RETRY {
+                let res = {
+                    let cluster = &mut self.cluster.write().await.0;
+                    cluster
+                        .batch_scan_regions(
+                            ranges.clone(),
+                            limit,
+                            contain_all_key_range,
+                            need_buckets,
+                            self.timeout,
+                        )
+                        .await
+                };
+                match stats.done(res) {
+                    Ok(r) => return Ok(r),
+                    // Do not reconnect or sleep when PD does not support BatchScanRegions; the
+                    // caller immediately falls back to ScanRegions.
+                    Err(e) if is_unimplemented_error(&e) => return Err(e),
+                    Err(e) => last_err = Err(e),
+                }
+
+                let mut reconnect_count = MAX_REQUEST_COUNT;
+                while let Err(e) = self.reconnect(RECONNECT_INTERVAL_SEC).await {
+                    reconnect_count -= 1;
+                    if reconnect_count == 0 {
+                        return Err(e);
+                    }
+                    sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
+                }
+                if attempt + 1 < LEADER_CHANGE_RETRY {
+                    sleep(retry_backoff(attempt)).await;
+                }
+            }
+            last_err?;
+            unreachable!();
+        }
+        .await;
+        metrics::pd_cmd(PdCmd::BatchScanRegions, start.elapsed(), result.is_ok());
+        result.map(regions_from_batch_scan_response)
+    }
+
     async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
         retry_mut!(self, "get_store", PdCmd::GetStore, |cluster| async {
             cluster.get_store(id, self.timeout).await.and_then(|resp| {
@@ -294,12 +388,54 @@ impl fmt::Debug for RetryClient {
     }
 }
 
+/// Returns `true` when PD does not support an RPC (gRPC `Unimplemented` or [`Error::Unimplemented`]).
+pub(crate) fn is_unimplemented_error(err: &Error) -> bool {
+    matches!(err, Error::Unimplemented)
+        || matches!(err, Error::GrpcAPI(status) if status.code() == tonic::Code::Unimplemented)
+}
+
+fn normalize_leader(leader: Option<metapb::Peer>) -> Option<metapb::Peer> {
+    leader.filter(|p| p.id != 0 || p.store_id != 0)
+}
+
+fn regions_from_pb_regions(regions: Vec<pdpb::Region>) -> Vec<RegionWithLeader> {
+    regions
+        .into_iter()
+        .filter_map(|r| {
+            let region = r.region?;
+            let leader = normalize_leader(r.leader);
+            Some(RegionWithLeader::new(region, leader))
+        })
+        .collect()
+}
+
+// go: client-go pd.handleRegionsResponse L2
+fn regions_from_scan_response(resp: pdpb::ScanRegionsResponse) -> Vec<RegionWithLeader> {
+    if resp.regions.is_empty() {
+        let mut leaders = resp.leaders.into_iter();
+        resp.region_metas
+            .into_iter()
+            .map(|region| RegionWithLeader::new(region, normalize_leader(leaders.next())))
+            .collect()
+    } else {
+        regions_from_pb_regions(resp.regions)
+    }
+}
+
+// go: client-go pd.handleBatchRegionsResponse L2
+fn regions_from_batch_scan_response(resp: pdpb::BatchScanRegionsResponse) -> Vec<RegionWithLeader> {
+    regions_from_pb_regions(resp.regions)
+}
+
 fn region_from_response(
     mut resp: pdpb::GetRegionResponse,
     err: impl FnOnce() -> Error,
 ) -> Result<RegionWithLeader> {
     let region = resp.region.take().ok_or_else(err)?;
-    Ok(RegionWithLeader::new(region, resp.leader.take()))
+    Ok(RegionWithLeader::new(
+        region,
+        normalize_leader(resp.leader.take()),
+    ))
 }
 
 // A node-like thing that can be connected to.
@@ -644,5 +780,333 @@ mod test {
             elapsed < Duration::from_secs(1),
             "missing region ID must fail immediately without retry backoff, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_scan_regions_and_batch_scan_regions_wire_and_unimplemented_fast_fail() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct ScanMockPd {
+            addr: String,
+            get_members_calls: Arc<AtomicUsize>,
+            scan_calls: Arc<AtomicUsize>,
+            batch_scan_calls: Arc<AtomicUsize>,
+            use_legacy_scan_fields: Arc<std::sync::atomic::AtomicBool>,
+            batch_unimplemented: Arc<std::sync::atomic::AtomicBool>,
+            last_scan_req: Arc<Mutex<Option<pdpb::ScanRegionsRequest>>>,
+            last_batch_req: Arc<Mutex<Option<pdpb::BatchScanRegionsRequest>>>,
+        }
+
+        impl NamedService for ScanMockPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct FnUnarySvc<Req, Resp, F>(F, std::marker::PhantomData<fn(Req) -> Resp>);
+        impl<Req, Resp, F> UnaryService<Req> for FnUnarySvc<Req, Resp, F>
+        where
+            F: FnMut(
+                tonic::Request<Req>,
+            ) -> std::result::Result<tonic::Response<Resp>, tonic::Status>,
+        {
+            type Response = Resp;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<Req>) -> Self::Future {
+                futures::future::ready((self.0)(req))
+            }
+        }
+
+        fn pd_header() -> Option<pdpb::ResponseHeader> {
+            Some(pdpb::ResponseHeader {
+                cluster_id: 99,
+                ..Default::default()
+            })
+        }
+
+        fn make_pb_region(id: u64, start: Vec<u8>, end: Vec<u8>, ver: u64) -> metapb::Region {
+            metapb::Region {
+                id,
+                start_key: start,
+                end_key: end,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: ver,
+                }),
+                peers: vec![metapb::Peer {
+                    id: id * 10,
+                    store_id: 41,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for ScanMockPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let svc = FnUnarySvc(
+                                move |_: tonic::Request<pdpb::GetMembersRequest>| {
+                                    state.get_members_calls.fetch_add(1, Ordering::SeqCst);
+                                    let member = pdpb::Member {
+                                        member_id: 1,
+                                        client_urls: vec![state.addr.clone()],
+                                        ..Default::default()
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                                        header: pd_header(),
+                                        members: vec![member.clone()],
+                                        leader: Some(member),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/ScanRegions" => {
+                            let svc = FnUnarySvc(
+                                move |r: tonic::Request<pdpb::ScanRegionsRequest>| {
+                                    state.scan_calls.fetch_add(1, Ordering::SeqCst);
+                                    *state.last_scan_req.lock().unwrap() = Some(r.into_inner());
+                                    let r1 = make_pb_region(1, vec![], vec![10], 1);
+                                    let r2 = make_pb_region(2, vec![10], vec![], 1);
+                                    let p1 = metapb::Peer {
+                                        id: 10,
+                                        store_id: 41,
+                                        ..Default::default()
+                                    };
+                                    // Zeroed peer should normalize to `None`.
+                                    let empty_peer = metapb::Peer::default();
+                                    let body =
+                                        if state.use_legacy_scan_fields.load(Ordering::SeqCst) {
+                                            pdpb::ScanRegionsResponse {
+                                                header: pd_header(),
+                                                region_metas: vec![r1, r2],
+                                                leaders: vec![p1, empty_peer],
+                                                regions: Vec::new(),
+                                            }
+                                        } else {
+                                            pdpb::ScanRegionsResponse {
+                                                header: pd_header(),
+                                                region_metas: Vec::new(),
+                                                leaders: Vec::new(),
+                                                regions: vec![
+                                                    pdpb::Region {
+                                                        region: Some(r1),
+                                                        leader: Some(p1),
+                                                        ..Default::default()
+                                                    },
+                                                    pdpb::Region {
+                                                        region: Some(r2),
+                                                        leader: Some(empty_peer),
+                                                        ..Default::default()
+                                                    },
+                                                ],
+                                            }
+                                        };
+                                    Ok(tonic::Response::new(body))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        "/pdpb.PD/BatchScanRegions" => {
+                            let svc = FnUnarySvc(
+                                move |r: tonic::Request<pdpb::BatchScanRegionsRequest>| {
+                                    state.batch_scan_calls.fetch_add(1, Ordering::SeqCst);
+                                    *state.last_batch_req.lock().unwrap() = Some(r.into_inner());
+                                    if state.batch_unimplemented.load(Ordering::SeqCst) {
+                                        return Err(tonic::Status::unimplemented(
+                                            "BatchScanRegions not supported",
+                                        ));
+                                    }
+                                    Ok(tonic::Response::new(pdpb::BatchScanRegionsResponse {
+                                        header: pd_header(),
+                                        regions: vec![
+                                            pdpb::Region {
+                                                region: Some(make_pb_region(
+                                                    10,
+                                                    vec![1],
+                                                    vec![5],
+                                                    2,
+                                                )),
+                                                leader: Some(metapb::Peer {
+                                                    id: 100,
+                                                    store_id: 41,
+                                                    ..Default::default()
+                                                }),
+                                                ..Default::default()
+                                            },
+                                            pdpb::Region {
+                                                region: Some(make_pb_region(
+                                                    11,
+                                                    vec![20],
+                                                    vec![],
+                                                    3,
+                                                )),
+                                                leader: Some(metapb::Peer::default()),
+                                                ..Default::default()
+                                            },
+                                        ],
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(svc, req).await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("{addr}");
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let state = ScanMockPd {
+            addr: endpoint.clone(),
+            get_members_calls: Arc::new(AtomicUsize::new(0)),
+            scan_calls: Arc::new(AtomicUsize::new(0)),
+            batch_scan_calls: Arc::new(AtomicUsize::new(0)),
+            use_legacy_scan_fields: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_unimplemented: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_scan_req: Arc::new(Mutex::new(None)),
+            last_batch_req: Arc::new(Mutex::new(None)),
+        };
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(state.clone())
+                .serve_with_incoming(incoming),
+        );
+
+        let client = Arc::new(
+            RetryClient::connect(
+                &[endpoint],
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+        );
+        let members_after_connect = state.get_members_calls.load(Ordering::SeqCst);
+
+        // 1. Modern `ScanRegionsResponse.regions`.
+        let modern = client
+            .clone()
+            .scan_regions(vec![1], vec![25], 128)
+            .await
+            .unwrap();
+        assert_eq!(modern.len(), 2);
+        assert_eq!(modern[0].id(), 1);
+        assert!(modern[0].leader.is_some());
+        assert_eq!(modern[1].id(), 2);
+        assert!(modern[1].leader.is_none());
+        let sent_scan = state.last_scan_req.lock().unwrap().clone().unwrap();
+        assert_eq!(sent_scan.start_key, vec![1]);
+        assert_eq!(sent_scan.end_key, vec![25]);
+        assert_eq!(sent_scan.limit, 128);
+
+        // 2. Legacy `region_metas` + `leaders` format.
+        state.use_legacy_scan_fields.store(true, Ordering::SeqCst);
+        let legacy = client
+            .clone()
+            .scan_regions(vec![], vec![], 64)
+            .await
+            .unwrap();
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0].leader.as_ref().unwrap().store_id, 41);
+        assert!(legacy[1].leader.is_none());
+
+        // 3. `BatchScanRegions` wire request and response normalization.
+        let ranges = vec![
+            pdpb::KeyRange {
+                start_key: vec![1],
+                end_key: vec![5],
+            },
+            pdpb::KeyRange {
+                start_key: vec![20],
+                end_key: vec![],
+            },
+        ];
+        let batched = client
+            .clone()
+            .batch_scan_regions(ranges.clone(), 128, true, true)
+            .await
+            .unwrap();
+        assert_eq!(batched.len(), 2);
+        assert_eq!(batched[0].id(), 10);
+        assert_eq!(batched[0].leader.as_ref().unwrap().id, 100);
+        assert_eq!(batched[1].id(), 11);
+        assert!(batched[1].leader.is_none());
+        let sent_batch = state.last_batch_req.lock().unwrap().clone().unwrap();
+        assert_eq!(sent_batch.ranges, ranges);
+        assert_eq!(sent_batch.limit, 128);
+        assert!(sent_batch.contain_all_key_range);
+        assert!(sent_batch.need_buckets);
+
+        // 4. `Unimplemented` on `BatchScanRegions` fast-fails with 1 RPC, 0 reconnects, 0 backoff.
+        state.batch_unimplemented.store(true, Ordering::SeqCst);
+        let calls_before = state.batch_scan_calls.load(Ordering::SeqCst);
+        let start = Instant::now();
+        let err = client
+            .batch_scan_regions(vec![], 128, false, false)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+
+        server.abort();
+
+        assert!(is_unimplemented_error(&err), "unexpected error: {err:?}");
+        assert_eq!(
+            state.batch_scan_calls.load(Ordering::SeqCst),
+            calls_before + 1
+        );
+        assert_eq!(
+            state.get_members_calls.load(Ordering::SeqCst),
+            members_after_connect
+        );
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
 }
