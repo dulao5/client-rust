@@ -6,6 +6,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use log::error;
 use log::info;
 use log::warn;
@@ -223,7 +225,7 @@ impl Connection {
         let mut seen = HashSet::with_capacity(endpoints.len());
         for ep in endpoints {
             if !seen.insert(ep) {
-                return Err(internal_err!("duplicated PD endpoint {}", ep));
+                return Err(Error::PdClientError(format!("duplicated PD endpoint {ep}")));
             }
         }
 
@@ -286,7 +288,7 @@ impl Connection {
         let mut cluster_id = None;
         for ep in endpoints {
             if !endpoints_set.insert(ep) {
-                return Err(internal_err!("duplicated PD endpoint {}", ep));
+                return Err(Error::PdClientError(format!("duplicated PD endpoint {ep}")));
             }
 
             let (_, _, resp) = match self.connect(ep, timeout).await {
@@ -422,38 +424,57 @@ impl Connection {
         let members = &previous.members;
         let cluster_id = previous.header.as_ref().unwrap().cluster_id;
 
-        let mut resp = None;
-        // Try to connect to other members, then the previous leader.
-        'outer: for m in members
+        // Probe all known member client URLs concurrently so a hung PD node does not multiply
+        // reconnect latency by `members.len() * timeout` (matches Go `pd/client`'s single
+        // `option.Timeout` bound per attempt regardless of PD cluster size).
+        let urls: Vec<&str> = members
             .iter()
             .filter(|m| *m != previous_leader)
             .chain(Some(previous_leader))
-        {
-            for ep in &m.client_urls {
-                match self.try_connect(ep.as_str(), cluster_id, timeout).await {
-                    Ok((_, _, r)) => {
-                        resp = Some(r);
-                        break 'outer;
+            .flat_map(|m| m.client_urls.iter().map(String::as_str))
+            .collect();
+
+        let mut probes: FuturesUnordered<_> = urls
+            .iter()
+            .map(|&ep| async move { (ep, self.try_connect(ep, cluster_id, timeout).await) })
+            .collect();
+
+        let mut resp = None;
+        while let Some((ep, res)) = probes.next().await {
+            match res {
+                Ok((client, keyspace_client, r)) => {
+                    // Fast path: if this responding endpoint is already the current leader,
+                    // reuse the established connection immediately without a second RPC.
+                    if r.leader
+                        .as_ref()
+                        .is_some_and(|l| l.client_urls.iter().any(|u| u == ep))
+                    {
+                        return Ok((client, keyspace_client, r));
                     }
-                    Err(e) => {
-                        error!(endpoint = ep.as_str(), error:? = e; "failed to connect to PD endpoint");
-                        continue;
-                    }
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    error!(endpoint = ep, error:? = e; "failed to connect to PD endpoint");
                 }
             }
         }
+        drop(probes);
 
-        // Then try to connect the PD cluster leader.
+        // Then try to connect to the reported PD cluster leader.
         if let Some(resp) = resp {
             let leader = resp.leader.as_ref().ok_or_else(|| {
                 Error::PdClientError("no leader found in GetMembersResponse".to_owned())
             })?;
 
-            for ep in &leader.client_urls {
-                if let Ok((client, keyspace_client, members)) =
-                    self.try_connect(ep.as_str(), cluster_id, timeout).await
-                {
-                    return Ok((client, keyspace_client, members));
+            let mut leader_probes: FuturesUnordered<_> = leader
+                .client_urls
+                .iter()
+                .map(|ep| async move { self.try_connect(ep.as_str(), cluster_id, timeout).await })
+                .collect();
+            while let Some(res) = leader_probes.next().await {
+                if let Ok(connected) = res {
+                    return Ok(connected);
                 }
             }
         }
@@ -724,7 +745,9 @@ mod tests {
         else {
             panic!("duplicated endpoint must fail fast");
         };
+        assert!(matches!(dup_err, Error::PdClientError(_)));
         assert!(dup_err.to_string().contains("duplicated PD endpoint"));
+        assert!(!dup_err.to_string().contains(".rs:"));
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
 
         // Mismatched PD retries `max_retries` times at `retry_interval`, emitting Go's warn log.
@@ -791,5 +814,60 @@ mod tests {
         .unwrap();
         assert_eq!(val, 77);
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_try_connect_leader_probes_3_hung_pds_concurrently_within_single_timeout() {
+        let mut endpoints = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoints.push(format!("http://{}", listener.local_addr().unwrap()));
+            tasks.push(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            }));
+        }
+
+        let members: Vec<pdpb::Member> = endpoints
+            .iter()
+            .enumerate()
+            .map(|(idx, ep)| pdpb::Member {
+                name: format!("pd-{idx}"),
+                member_id: (idx + 1) as u64,
+                client_urls: vec![ep.clone()],
+                ..Default::default()
+            })
+            .collect();
+        let previous = pdpb::GetMembersResponse {
+            header: Some(pdpb::ResponseHeader {
+                cluster_id: 99,
+                ..Default::default()
+            }),
+            leader: Some(members[0].clone()),
+            members,
+            ..Default::default()
+        };
+
+        let conn = Connection::new(Arc::new(SecurityManager::default()));
+        let start = Instant::now();
+        let err = conn
+            .try_connect_leader(&previous, Duration::from_millis(250))
+            .await
+            .expect_err("all 3 hung PDs must fail");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "3 hung PDs must be probed concurrently within ~1 timeout (250ms), not 3x (750ms); took {elapsed:?}"
+        );
+        let msg = err.to_string();
+        for ep in &endpoints {
+            assert!(msg.contains(ep), "missing endpoint {ep} in {msg}");
+        }
+        for t in tasks {
+            t.abort();
+        }
     }
 }
