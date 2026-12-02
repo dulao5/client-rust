@@ -48,6 +48,20 @@ pub use scanner::PageStatus;
 pub use scanner::ScanOptions;
 pub use scanner::Scanner;
 
+/// Pre-commit schema-validity checker, matching `client-go`'s `SchemaLeaseChecker`
+/// (`txnkv/transaction/2pc.go:2076-2110`).
+///
+/// Invoked by [`Transaction::commit`]:
+/// 1. Before sending prewrite in async-commit / 1PC mode with `current_ts`
+///    (`2pc.go:2112-2120`), preventing TiKV from assigning a `commit_ts` under a stale schema.
+/// 2. After fetching `commit_ts` and before sending `Commit` on the primary key in 2PC mode
+///    (`2pc.go:1933-1938`), including after an async-commit / 1PC fallback to 2PC or a
+///    `CommitTsExpired` retry.
+///
+/// Returning `Err(..)` aborts commit before the commit point without marking the outcome
+/// undetermined.
+pub type SchemaValidator = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
+
 /// An undo-able set of actions on the dataset.
 ///
 /// Create a transaction using a [`TransactionClient`](crate::TransactionClient), then run actions
@@ -86,20 +100,6 @@ pub use scanner::Scanner;
 /// txn.commit().await.unwrap();
 /// # });
 /// ```
-/// Pre-commit schema-validity checker, matching `client-go`'s `SchemaLeaseChecker`
-/// (`txnkv/transaction/2pc.go:2076-2110`).
-///
-/// Invoked by [`Transaction::commit`]:
-/// 1. Before sending prewrite in async-commit / 1PC mode with `current_ts`
-///    (`2pc.go:2112-2120`), preventing TiKV from assigning a `commit_ts` under a stale schema.
-/// 2. After fetching `commit_ts` and before sending `Commit` on the primary key in 2PC mode
-///    (`2pc.go:1933-1938`), including after an async-commit / 1PC fallback to 2PC or a
-///    `CommitTsExpired` retry.
-///
-/// Returning `Err(..)` aborts commit before the commit point without marking the outcome
-/// undetermined.
-pub type SchemaValidator = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
-
 pub struct Transaction<PdC: PdClient = PdRpcClient> {
     status: Arc<AtomicU8>,
     timestamp: Timestamp,

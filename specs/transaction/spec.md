@@ -70,6 +70,7 @@ This document records the behavior of `client-go` (`txnkv/transaction/`), the co
 2. **Pipelined DML (`IsPipelined`) & binlog writes**: Not implemented in `client-rust` (unused by `tidb-rs` v8.5.8 baseline).
 3. **`CommitTSUpperBoundCheck` & `MaxTxnTimeUse`**: `client-go` validates `IsExpired(startTS, MaxTxnTimeUse)` and an optional `commitTSUpperBoundCheck(commitTS)` hook (`2pc.go:1941-1952`). `client-rust` exposes `SchemaValidator` (which receives `check_ts` and can enforce any caller-side commit-TS bound check as well) without a separate `MaxTxnTimeUse` timer.
 4. **Configurable async-commit `SafeWindow` & key/size caps**: `client-rust` uses `ASYNC_COMMIT_SAFE_WINDOW_MS = 2_000` (matching `client-go`'s default `2s`) without runtime config overrides for `SafeWindow`, `MaxKeyLimit`, or `TotalKeySizeLimit`.
+5. **Schema validation on `CommitTsExpired` retries**: In `client-go` (`txnkv/transaction/commit.go:181-194`), `CommitTsExpired` retries fetch a newer `commitTS` and resend `Commit` without calling `checkSchemaValid` again. `client-rust` invokes `check_schema_valid(commit_version)` inside `Committer::commit_primary` on every attempt, deliberately re-validating against the newer `commit_ts` (strictly safer if a DDL committed before the retry).
 
 ---
 
