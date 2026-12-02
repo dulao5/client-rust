@@ -61,4 +61,20 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("wrote %d region_error vectors to %s\n", len(regionErrVecs), regionErrPath)
+
+	keyEncVecs := generateKeyEncodingVectors()
+	keyEncPath := filepath.Join(*outDir, "key_encoding.jsonl")
+	if err := writeJSONL(keyEncPath, keyEncVecs); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", keyEncPath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("wrote %d key_encoding vectors to %s\n", len(keyEncVecs), keyEncPath)
+
+	oracleVecs := generateOracleVectors()
+	oraclePath := filepath.Join(*outDir, "oracle.jsonl")
+	if err := writeJSONL(oraclePath, oracleVecs); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", oraclePath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("wrote %d oracle vectors to %s\n", len(oracleVecs), oraclePath)
 }

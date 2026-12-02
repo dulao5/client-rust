@@ -21,9 +21,8 @@ use common::{ctl, init, pd_addrs, DeferContext};
 use fail::FailScenario;
 use serial_test::serial;
 use tikv_client::proto::kvrpcpb;
-use tikv_client::transaction::ResolveLocksOptions;
 use tikv_client::{
-    Backoff, Config, Key, Result, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
+    Backoff, Config, Result, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
 };
 
 const EXPECTED_CLIENT_GO_COMMIT: &str = "c3b50791b9fb02f3a880508867d804a37da98e01";
@@ -400,12 +399,14 @@ async fn txn_go_interop_2pc_and_pessimistic_leftover_locks() -> Result<()> {
         2,
         "expected 2 real client-go pessimistic locks, got {locks3:?}"
     );
-    assert!(locks3
-        .iter()
-        .all(|l| l.lock_type == kvrpcpb::Op::PessimisticLock as i32
-            && l.lock_version == out3.start_ts));
+    assert!(locks3.iter().all(|l| {
+        l.lock_type == kvrpcpb::Op::PessimisticLock as i32
+            && l.lock_version == out3.start_ts
+            && l.lock_ttl <= 5_000
+    }));
 
-    // Wait for Go's 3s pessimistic lock TTL, then acquire pessimistic locks and commit from Rust.
+    // Wait for Go's shortened 3s pessimistic lock TTL (`ManagedLockTTL = 3000`), then acquire
+    // pessimistic locks and commit from Rust.
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     let mut pess = client
         .begin_with_options(TransactionOptions::new_pessimistic().retry_options(
@@ -514,16 +515,15 @@ async fn txn_go_interop_async_commit_recovery_and_rollback() -> Result<()> {
         primary_lock.secondaries
     );
 
-    // Wait past Go's 3s lock TTL and read from Rust (including MaxTS point-get on a secondary):
-    // Rust must recover & COMMIT the async-commit transaction via `CheckSecondaryLocks`.
-    let snap_max = client.snapshot(
+    // Read from Rust (including MaxTS point-get on a secondary) with Go's 20s read budget:
+    // Rust waits out Go's 3s lock TTL and recovers & COMMITS via `CheckSecondaryLocks`.
+    let mut snap_max = client.snapshot(
         Timestamp::from_version(u64::MAX),
         TransactionOptions::new_optimistic().retry_options(tikv_client::RetryOptions::new(
             Backoff::time_budget(20_000),
             Backoff::time_budget(20_000),
         )),
     );
-    let mut snap_max = snap_max;
     assert_eq!(
         snap_max.get(b"g2_z".to_vec()).await?,
         Some(b"go_ac_z".to_vec())
@@ -694,14 +694,7 @@ async fn txn_go_interop_1pc_and_reverse_rust_to_go_async_commit() -> Result<()> 
         Some("rust_ac_z")
     );
 
-    // Clean up any trailing locks via cleanup_locks if needed and assert 0 locks remain.
-    let _ = client
-        .cleanup_locks(
-            Key::from(b"g4_".to_vec())..Key::from(b"g5_".to_vec()),
-            &Timestamp::from_version(u64::MAX),
-            ResolveLocksOptions::default(),
-        )
-        .await?;
+    // Assert Go `client-go` itself cleared both Rust async-commit locks without Rust cleanup.
     wait_for_no_locks(
         &client,
         b"g4_".to_vec(),

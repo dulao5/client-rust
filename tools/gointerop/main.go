@@ -50,6 +50,7 @@ type crashClient struct {
 func keyMatches(wireKey, target []byte) bool {
 	// API V2 encodes user txn keys with a 4-byte keyspace prefix (`x\0\0\0`); checking
 	// both exact equality and suffix match handles both pre- and post-codec slices.
+	// Safe here because test keys are distinct prefixes (`g1_a`, `g1_z`, `g2_a`, `g2_m`, `g2_z`).
 	return bytes.Equal(wireKey, target) || (len(target) > 0 && bytes.HasSuffix(wireKey, target))
 }
 
@@ -241,10 +242,13 @@ func main() {
 			}
 		}
 		// Commit will either fail due to our simulated crash or return nil while the
-		// background secondary commit is dropped by crashClient.
+		// background secondary commit is dropped by crashClient. Poll boundedly for the
+		// async secondary commit goroutine to hit crashClient rather than relying on a fixed sleep.
 		_ = txn.Commit(commitCtx)
-		// Brief grace so any async secondary commit goroutine hits crashClient before exit.
-		time.Sleep(150 * time.Millisecond)
+		waitDropDeadline := time.Now().Add(3 * time.Second)
+		for !cfg.dropped.Load() && time.Now().Before(waitDropDeadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
 
 		cfg.mu.Lock()
 		commitTS := cfg.commitTS
@@ -270,6 +274,9 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error: need at least 1 --key")
 			os.Exit(2)
 		}
+		// Shorten ManagedLockTTL from its 20s default to 3s so the test exercises real
+		// pessimistic TTL expiry quickly with comfortable headroom under Rust's 20s budget.
+		atomic.StoreUint64(&transaction.ManagedLockTTL, 3000)
 		store, err := openStore(pdAddrs, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)

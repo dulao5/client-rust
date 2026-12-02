@@ -214,4 +214,62 @@ pub mod test {
             assert_eq!(source, desc);
         }
     }
+
+    // go: client-go codec.EncodeBytes L2
+    // Replays all `memcomparable_bytes` and `memcomparable_decode_err` differential vectors in
+    // `tests/vectors/client_go_v2/key_encoding.jsonl` generated from pinned `client-go`
+    // (`c3b50791b9fb`, `util/codec/bytes.go`).
+    #[test]
+    fn govec_replay_memcomparable_key_vectors() {
+        fn decode_hex(s: &str) -> Vec<u8> {
+            assert_eq!(s.len() % 2, 0, "odd hex length: {s}");
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        let raw = include_str!("../../tests/vectors/client_go_v2/key_encoding.jsonl");
+        let mut replayed_ok = 0usize;
+        let mut replayed_err = 0usize;
+        for (line_no, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("key_encoding.jsonl:{}: {e}", line_no + 1));
+            let kind = v["kind"].as_str().unwrap();
+            let id = v["id"].as_str().unwrap();
+
+            match kind {
+                "memcomparable_bytes" => {
+                    replayed_ok += 1;
+                    let input = decode_hex(v["input_hex"].as_str().unwrap());
+                    let expected = decode_hex(v["encoded_asc_hex"].as_str().unwrap());
+                    let actual = encode_bytes(&input);
+                    assert_eq!(actual, expected, "vector {id}: encode_bytes mismatch");
+
+                    let mut roundtrip = actual;
+                    decode_bytes_in_place(&mut roundtrip, false)
+                        .unwrap_or_else(|e| panic!("vector {id}: decode failed: {e}"));
+                    assert_eq!(roundtrip, input, "vector {id}: decode roundtrip mismatch");
+                }
+                "memcomparable_decode_err" => {
+                    replayed_err += 1;
+                    let mut malformed = decode_hex(v["encoded_hex"].as_str().unwrap());
+                    assert!(
+                        decode_bytes_in_place(&mut malformed, false).is_err(),
+                        "vector {id}: expected decode error"
+                    );
+                }
+                "keyspace_key" | "keyspace_range" => {}
+                other => panic!("unexpected key_encoding vector kind: {other}"),
+            }
+        }
+        assert_eq!(replayed_ok, 13, "expected 13 memcomparable_bytes vectors");
+        assert_eq!(
+            replayed_err, 5,
+            "expected 5 memcomparable_decode_err vectors"
+        );
+    }
 }
