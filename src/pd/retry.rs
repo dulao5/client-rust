@@ -456,9 +456,15 @@ fn build_region_with_leader(
             .filter(|peer| !is_down(peer))
             .cloned()
             .collect();
-        if !available.is_empty() {
+        let first_selectable_voter = available
+            .iter()
+            .find(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
+            .cloned();
+        if let Some(fallback_leader) = first_selectable_voter {
             if leader.as_ref().is_some_and(is_down) {
-                leader = None;
+                // Mirror `client-go` `newRegion` (`region_cache.go:375, 422`): when the reported
+                // leader is filtered out as down, fall back to the first remaining selectable voter.
+                leader = Some(fallback_leader);
             }
             region.peers = available;
         }
@@ -1645,7 +1651,8 @@ mod test {
         });
         assert_eq!(batch_scanned, scanned);
 
-        // 3. If the reported leader itself is in down_peers while healthy peers remain, clear it.
+        // 3. If the reported leader itself is in down_peers while selectable voters remain,
+        //    fall back to the first remaining selectable voter (matching client-go `region_cache.go:375, 422`).
         let leader_down = region_from_response(
             pdpb::GetRegionResponse {
                 region: Some(base_region(4)),
@@ -1660,7 +1667,7 @@ mod test {
         )
         .unwrap();
         assert!(leader_down.has_down_peers());
-        assert_eq!(leader_down.leader, None);
+        assert_eq!(leader_down.leader, Some(p2.clone()));
         assert_eq!(leader_down.region.peers, vec![p2.clone(), p3.clone()]);
 
         // 4. Safety fallback: if every peer is listed in down_peers, keep peers intact while
@@ -1690,6 +1697,50 @@ mod test {
         .unwrap();
         assert!(all_down.has_down_peers());
         assert_eq!(all_down.leader, Some(p1.clone()));
-        assert_eq!(all_down.region.peers, vec![p1, p2, p3]);
+        assert_eq!(all_down.region.peers, vec![p1.clone(), p2.clone(), p3]);
+
+        // 5. Safety fallback: if filtering down_peers would leave only Learner or Witness peers
+        //    (zero selectable voters), keep peers intact so ReplicaSelector still has candidates.
+        let learner = metapb::Peer {
+            id: 104,
+            store_id: 44,
+            role: metapb::PeerRole::Learner as i32,
+            ..Default::default()
+        };
+        let witness = metapb::Peer {
+            id: 105,
+            store_id: 45,
+            is_witness: true,
+            ..Default::default()
+        };
+        let only_non_voters_left = region_from_response(
+            pdpb::GetRegionResponse {
+                region: Some(metapb::Region {
+                    id: 6,
+                    peers: vec![p1.clone(), p2.clone(), learner.clone(), witness.clone()],
+                    ..Default::default()
+                }),
+                leader: Some(p1.clone()),
+                down_peers: vec![
+                    pdpb::PeerStats {
+                        peer: Some(p1.clone()),
+                        down_seconds: 60,
+                    },
+                    pdpb::PeerStats {
+                        peer: Some(p2.clone()),
+                        down_seconds: 60,
+                    },
+                ],
+                ..Default::default()
+            },
+            || Error::RegionNotFoundInResponse { region_id: 6 },
+        )
+        .unwrap();
+        assert!(only_non_voters_left.has_down_peers());
+        assert_eq!(only_non_voters_left.leader, Some(p1.clone()));
+        assert_eq!(
+            only_non_voters_left.region.peers,
+            vec![p1, p2, learner, witness]
+        );
     }
 }
