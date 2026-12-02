@@ -3704,17 +3704,15 @@ mod test {
         }
     }
 
-    struct PlanCachePdClient {
+    struct PlanCachePdClient<KvC = crate::mock::MockKvClient> {
         retry: Arc<PlanCacheRetryPd>,
         cache: crate::region_cache::RegionCache<PlanCacheRetryPd>,
-        kv: crate::mock::MockKvClient,
+        kv: KvC,
     }
 
-    impl PlanCachePdClient {
+    impl PlanCachePdClient<crate::mock::MockKvClient> {
         fn new(regions: Vec<RegionWithLeader>, kv: crate::mock::MockKvClient) -> Arc<Self> {
-            let retry = Arc::new(PlanCacheRetryPd::new(regions));
-            let cache = crate::region_cache::RegionCache::new(retry.clone());
-            Arc::new(Self { retry, cache, kv })
+            Self::with_kv(regions, kv)
         }
 
         fn with_store_labels(
@@ -3729,9 +3727,20 @@ mod test {
         }
     }
 
+    impl<KvC> PlanCachePdClient<KvC> {
+        fn with_kv(regions: Vec<RegionWithLeader>, kv: KvC) -> Arc<Self> {
+            let retry = Arc::new(PlanCacheRetryPd::new(regions));
+            let cache = crate::region_cache::RegionCache::new(retry.clone());
+            Arc::new(Self { retry, cache, kv })
+        }
+    }
+
     #[async_trait]
-    impl PdClient for PlanCachePdClient {
-        type KvClient = crate::mock::MockKvClient;
+    impl<KvC> PdClient for PlanCachePdClient<KvC>
+    where
+        KvC: crate::store::KvClient + Clone + Send + Sync + 'static,
+    {
+        type KvClient = KvC;
 
         async fn map_region_to_store(
             self: Arc<Self>,
@@ -8363,6 +8372,142 @@ mod test {
         assert!(
             (10..=100).contains(&scan_attempts),
             "expected bounded scanner retry count, got {scan_attempts}"
+        );
+    }
+
+    // go: client-go locate.isLeaderCandidate L1
+    // Verify `record_attempt_duration` is wired in both `RetryableMultiRegion` and `KVScanner`:
+    // when each leader `StaleCommand` RPC takes 30 s, the 50 s `MAX_REPLICA_ATTEMPT_TIME` cap
+    // exhausts the leader after 2 attempts (< MAX_REPLICA_ATTEMPT = 10) and fails over to the
+    // follower voter on attempt 3.
+    #[tokio::test(start_paused = true)]
+    async fn stale_command_abandons_leader_after_max_attempt_time_in_plan_and_scanner() {
+        #[derive(Clone)]
+        struct SlowStaleCommandKvClient {
+            seen_stores: Arc<std::sync::Mutex<Vec<StoreId>>>,
+        }
+
+        #[async_trait]
+        impl crate::store::KvClient for SlowStaleCommandKvClient {
+            async fn dispatch(
+                &self,
+                req: &dyn crate::store::Request,
+            ) -> Result<Box<dyn std::any::Any>> {
+                let (is_get, store_id) = {
+                    let any = req.as_any();
+                    if let Some(get) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+                        (
+                            true,
+                            get.context
+                                .as_ref()
+                                .and_then(|c| c.peer.as_ref())
+                                .map_or(0, |p| p.store_id),
+                        )
+                    } else if let Some(scan) = any.downcast_ref::<kvrpcpb::ScanRequest>() {
+                        (
+                            false,
+                            scan.context
+                                .as_ref()
+                                .and_then(|c| c.peer.as_ref())
+                                .map_or(0, |p| p.store_id),
+                        )
+                    } else {
+                        panic!("unexpected request in SlowStaleCommandKvClient");
+                    }
+                };
+                self.seen_stores.lock().unwrap().push(store_id);
+
+                if store_id == 41 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let region_error = Some(errorpb::Error {
+                        stale_command: Some(errorpb::StaleCommand {}),
+                        ..Default::default()
+                    });
+                    if is_get {
+                        return Ok(Box::new(kvrpcpb::GetResponse {
+                            region_error,
+                            ..Default::default()
+                        }) as Box<dyn std::any::Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        region_error,
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>);
+                }
+
+                if is_get {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>);
+                }
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: b"a".to_vec(),
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>)
+            }
+        }
+
+        // 1. RetryableMultiRegion: 2 × 30 s = 60 s >= 50 s exhausts leader 41 -> failover to 42.
+        let plan_stores = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pd_plan = PlanCachePdClient::with_kv(
+            vec![multi_peer_region(1, vec![], vec![], 1, &[41, 42])],
+            SlowStaleCommandKvClient {
+                seen_stores: plan_stores.clone(),
+            },
+        );
+        let req = kvrpcpb::GetRequest {
+            key: b"a".to_vec(),
+            version: 100,
+            ..Default::default()
+        };
+        let resp = crate::request::PlanBuilder::new(pd_plan, Keyspace::Disable, req)
+            .retry_multi_region(Backoff::time_budget(20_000).start())
+            .merge(CollectSingle)
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(resp.value, b"ok");
+        assert_eq!(
+            *plan_stores.lock().unwrap(),
+            vec![41, 41, 42],
+            "plan must abandon leader 41 after 2 × 30 s (>= 50 s) instead of 10 attempts"
+        );
+
+        // 2. KVScanner: same 2 × 30 s leader exhaustion -> failover to voter 42.
+        let scan_stores = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pd_scan = PlanCachePdClient::with_kv(
+            vec![multi_peer_region(1, vec![], vec![], 1, &[41, 42])],
+            SlowStaleCommandKvClient {
+                seen_stores: scan_stores.clone(),
+            },
+        );
+        let txn = crate::Transaction::new(
+            crate::Timestamp::from_version(100),
+            pd_scan,
+            crate::TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(crate::RetryOptions::new(
+                    Backoff::time_budget(20_000),
+                    Backoff::no_backoff(),
+                )),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (b"a".to_vec()..b"z".to_vec()).into(),
+            crate::ScanOptions::default(),
+        );
+        let pair = scanner.next().await.unwrap().unwrap();
+        assert_eq!(pair.value(), b"ok");
+        assert_eq!(
+            *scan_stores.lock().unwrap(),
+            vec![41, 41, 42],
+            "scanner must abandon leader 41 after 2 × 30 s (>= 50 s) instead of 10 attempts"
         );
     }
 }

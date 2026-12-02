@@ -55,8 +55,9 @@ pub use scanner::Scanner;
 /// 1. Before sending prewrite in async-commit / 1PC mode with `current_ts`
 ///    (`2pc.go:2112-2120`), preventing TiKV from assigning a `commit_ts` under a stale schema.
 /// 2. After fetching `commit_ts` and before sending `Commit` on the primary key in 2PC mode
-///    (`2pc.go:1933-1938`), including after an async-commit / 1PC fallback to 2PC or a
-///    `CommitTsExpired` retry.
+///    (`2pc.go:1933-1938`), including after an async-commit / 1PC fallback to 2PC, and (as an
+///    intentional safety improvement documented in `specs/transaction/spec.md` §3 #5) on
+///    `CommitTsExpired` retries with a newly fetched `commit_ts`.
 ///
 /// Returning `Err(..)` aborts commit before the commit point without marking the outcome
 /// undetermined.
