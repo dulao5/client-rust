@@ -2142,6 +2142,11 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
     pub read_hints: Option<ReadLockHints>,
     /// With `read_hints`: resolve lite (client-go `ResolveLocksOptions.Lite`).
     pub lite: bool,
+    /// `true` for optimistic `Prewrite` (client-go `actionPrewrite.handleSingleBatch`,
+    /// `txnkv/transaction/prewrite.go:443-499`): encountering any lock (plain or shared-lock
+    /// member) with `lock_version > start_ts` returns `WriteConflict` immediately instead of
+    /// waiting to resolve it.
+    pub optimistic_prewrite: bool,
 }
 
 impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
@@ -2155,8 +2160,24 @@ impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
             keyspace: self.keyspace,
             read_hints: self.read_hints.clone(),
             lite: self.lite,
+            optimistic_prewrite: self.optimistic_prewrite,
         }
     }
+}
+
+// go: client-go error.NewErrWriteConflictWithArgs L1
+fn optimistic_prewrite_write_conflict(start_ts: u64, lock: &kvrpcpb::LockInfo) -> Error {
+    Error::KeyError(Box::new(kvrpcpb::KeyError {
+        conflict: Some(kvrpcpb::WriteConflict {
+            start_ts,
+            conflict_ts: lock.lock_version,
+            key: lock.key.clone(),
+            primary: lock.primary_lock.clone(),
+            conflict_commit_ts: 0,
+            reason: kvrpcpb::write_conflict::Reason::Optimistic as i32,
+        }),
+        ..Default::default()
+    }))
 }
 
 #[async_trait]
@@ -2201,9 +2222,35 @@ where
         let clone = self.clone();
         let mut lock_backoff = LockBackoff::new(self.backoff.clone());
         loop {
-            let locks = result.take_locks();
+            let mut locks = result.take_locks();
             if locks.is_empty() {
                 return Ok(result);
+            }
+            if self.optimistic_prewrite {
+                // go: client-go transaction.actionPrewrite.handleSingleBatch L1
+                //
+                // If an optimistic prewrite meets a lock with `lock_version > start_ts` (plain
+                // lock or shared-lock member), this transaction is guaranteed to hit a write
+                // conflict; return `WriteConflict` immediately without waiting to resolve the
+                // lock (`txnkv/transaction/prewrite.go:443-499`).
+                let start_ts = self.timestamp.version();
+                let mut expanded = Vec::with_capacity(locks.len());
+                for lock in locks {
+                    if !lock.shared_lock_infos.is_empty() {
+                        for member in lock.shared_lock_infos {
+                            if member.lock_version > start_ts {
+                                return Err(optimistic_prewrite_write_conflict(start_ts, &member));
+                            }
+                            expanded.push(member);
+                        }
+                    } else {
+                        if lock.lock_version > start_ts {
+                            return Err(optimistic_prewrite_write_conflict(start_ts, &lock));
+                        }
+                        expanded.push(lock);
+                    }
+                }
+                locks = expanded;
             }
             // Once a response returned locks, the first selector round is over; post-lock retries
             // must use the default timeout (`snapshot.go:845`).
@@ -2720,6 +2767,7 @@ mod test {
                 keyspace: Keyspace::Disable,
                 read_hints: None,
                 lite: false,
+                optimistic_prewrite: false,
             },
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
@@ -7056,5 +7104,219 @@ mod test {
             .value;
         assert_eq!(got, b"ok");
         assert_eq!(recover_calls.load(Ordering::SeqCst), 3);
+    }
+
+    // go: client-go transaction.actionPrewrite.handleSingleBatch L1
+    //
+    // Verifies optimistic prewrite returns `WriteConflict` immediately (with zero
+    // `CheckTxnStatus` RPCs) when encountering either a plain lock or a shared-lock member
+    // with `lock_version > start_ts`, whereas pessimistic prewrite (`resolve_lock`) still
+    // resolves the lock normally.
+    #[tokio::test]
+    async fn optimistic_prewrite_early_write_conflict_on_larger_ts_plain_and_shared_lock() {
+        use std::any::Any;
+
+        use crate::mock::MockKvClient;
+
+        let make_prewrite_req = |start_ts: u64| {
+            let mut m = kvrpcpb::Mutation::default();
+            m.op = kvrpcpb::Op::Put as i32;
+            m.key = vec![2u8];
+            m.value = b"v".to_vec();
+            crate::transaction::lowering::new_prewrite_request(
+                vec![m],
+                vec![2u8].into(),
+                Timestamp::from_version(start_ts),
+                3_000,
+            )
+        };
+
+        // 1. Plain lock with `lock_version (200) > start_ts (100)` -> immediate WriteConflict, 0 CheckTxnStatus.
+        let check_calls = Arc::new(AtomicUsize::new(0));
+        let check_calls_hook = check_calls.clone();
+        let pd_plain = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PrewriteRequest>() {
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        errors: vec![kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                key: vec![2u8],
+                                primary_lock: vec![1u8],
+                                lock_version: 200,
+                                lock_ttl: 20_000,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    check_calls_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("unexpected RPC in optimistic plain-lock early conflict");
+            },
+        )));
+        let err =
+            crate::request::PlanBuilder::new(pd_plain, Keyspace::Disable, make_prewrite_req(100))
+                .resolve_lock_for_optimistic_prewrite(
+                    Timestamp::from_version(100),
+                    Backoff::no_jitter_backoff(2, 100, 5),
+                    Keyspace::Disable,
+                )
+                .retry_multi_region(Backoff::no_jitter_backoff(2, 100, 5))
+                .merge(CollectError)
+                .extract_error()
+                .plan()
+                .execute()
+                .await
+                .unwrap_err();
+        assert_eq!(check_calls.load(Ordering::SeqCst), 0);
+        match err {
+            Error::KeyError(ke) => {
+                let conflict = ke.conflict.expect("expected WriteConflict");
+                assert_eq!(conflict.start_ts, 100);
+                assert_eq!(conflict.conflict_ts, 200);
+                assert_eq!(conflict.key, vec![2u8]);
+                assert_eq!(conflict.primary, vec![1u8]);
+                assert_eq!(
+                    conflict.reason,
+                    kvrpcpb::write_conflict::Reason::Optimistic as i32
+                );
+            }
+            other => panic!("expected Error::KeyError(WriteConflict), got {other:?}"),
+        }
+
+        // 2. Shared-lock wrapper carrying a member with `lock_version (250) > start_ts (100)`
+        //    -> immediate WriteConflict, 0 CheckTxnStatus.
+        let shared_checks = Arc::new(AtomicUsize::new(0));
+        let shared_checks_hook = shared_checks.clone();
+        let pd_shared = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PrewriteRequest>() {
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        errors: vec![kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                key: vec![2u8],
+                                lock_type: kvrpcpb::Op::SharedLock as i32,
+                                shared_lock_infos: vec![
+                                    kvrpcpb::LockInfo {
+                                        key: vec![2u8],
+                                        primary_lock: vec![1u8],
+                                        lock_version: 50,
+                                        lock_ttl: 100,
+                                        lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+                                        ..Default::default()
+                                    },
+                                    kvrpcpb::LockInfo {
+                                        key: vec![2u8],
+                                        primary_lock: vec![3u8],
+                                        lock_version: 250,
+                                        lock_ttl: 20_000,
+                                        lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+                                        ..Default::default()
+                                    },
+                                ],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    shared_checks_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("unexpected RPC in optimistic shared-lock early conflict");
+            },
+        )));
+        let err =
+            crate::request::PlanBuilder::new(pd_shared, Keyspace::Disable, make_prewrite_req(100))
+                .resolve_lock_for_optimistic_prewrite(
+                    Timestamp::from_version(100),
+                    Backoff::no_jitter_backoff(2, 100, 5),
+                    Keyspace::Disable,
+                )
+                .retry_multi_region(Backoff::no_jitter_backoff(2, 100, 5))
+                .merge(CollectError)
+                .extract_error()
+                .plan()
+                .execute()
+                .await
+                .unwrap_err();
+        assert_eq!(shared_checks.load(Ordering::SeqCst), 0);
+        match err {
+            Error::KeyError(ke) => {
+                let conflict = ke
+                    .conflict
+                    .expect("expected WriteConflict from shared lock");
+                assert_eq!(conflict.start_ts, 100);
+                assert_eq!(conflict.conflict_ts, 250);
+                assert_eq!(conflict.key, vec![2u8]);
+                assert_eq!(conflict.primary, vec![3u8]);
+                assert_eq!(
+                    conflict.reason,
+                    kvrpcpb::write_conflict::Reason::Optimistic as i32
+                );
+            }
+            other => panic!("expected Error::KeyError(WriteConflict), got {other:?}"),
+        }
+
+        // 3. Pessimistic prewrite (`resolve_lock`, not optimistic) still resolves a larger-TS lock.
+        let pess_attempts = Arc::new(AtomicUsize::new(0));
+        let pess_attempts_hook = pess_attempts.clone();
+        let pess_checks = Arc::new(AtomicUsize::new(0));
+        let pess_checks_hook = pess_checks.clone();
+        let pd_pess = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PrewriteRequest>() {
+                    if pess_attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                            errors: vec![kvrpcpb::KeyError {
+                                locked: Some(kvrpcpb::LockInfo {
+                                    key: vec![2u8],
+                                    primary_lock: vec![1u8],
+                                    lock_version: 200,
+                                    lock_ttl: 0,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    pess_checks_hook.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 0,
+                        lock_ttl: 0,
+                        action: kvrpcpb::Action::TtlExpireRollback as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in pessimistic prewrite test");
+            },
+        )));
+        let res =
+            crate::request::PlanBuilder::new(pd_pess, Keyspace::Disable, make_prewrite_req(100))
+                .resolve_lock(
+                    Timestamp::from_version(100),
+                    Backoff::no_jitter_backoff(2, 100, 5),
+                    Keyspace::Disable,
+                )
+                .retry_multi_region(Backoff::no_jitter_backoff(2, 100, 5))
+                .merge(CollectError)
+                .extract_error()
+                .plan()
+                .execute()
+                .await;
+        assert!(res.is_ok(), "pessimistic prewrite must resolve and retry");
+        assert_eq!(pess_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(pess_attempts.load(Ordering::SeqCst), 2);
     }
 }

@@ -149,9 +149,28 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 keyspace,
                 read_hints: None,
                 lite: false,
+                optimistic_prewrite: false,
             },
             phantom: PhantomData,
         }
+    }
+
+    /// [`resolve_lock`](PlanBuilder::resolve_lock) for an optimistic `Prewrite` (client-go
+    /// `actionPrewrite.handleSingleBatch`, `txnkv/transaction/prewrite.go:443-499`): returns
+    /// `WriteConflict` immediately if any encountered lock (plain or shared-lock member) has
+    /// `lock_version > start_ts` instead of waiting on its TTL.
+    pub fn resolve_lock_for_optimistic_prewrite(
+        self,
+        timestamp: Timestamp,
+        backoff: Backoff,
+        keyspace: Keyspace,
+    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+    where
+        P::Result: HasLocks,
+    {
+        let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
+        builder.plan.optimistic_prewrite = true;
+        builder
     }
 
     /// [`resolve_lock`](PlanBuilder::resolve_lock) for a read (client-go `ForRead`): the

@@ -1869,11 +1869,20 @@ impl<PdC: PdClient> Committer<PdC> {
             .collect();
         // FIXME set max_commit_ts and min_commit_ts
 
-        let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
-            self.start_version.clone(),
-            self.options.retry_options.lock_backoff.clone(),
-            self.keyspace,
-        );
+        let builder = if matches!(self.options.kind, TransactionKind::Optimistic) {
+            PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+                .resolve_lock_for_optimistic_prewrite(
+                    self.start_version.clone(),
+                    self.options.retry_options.lock_backoff.clone(),
+                    self.keyspace,
+                )
+        } else {
+            PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+            )
+        };
         // With async commit or 1PC this prewrite IS the commit point, so an unknown
         // apply outcome must not be retried away or overwritten by a later error
         // (stricter than client-go, in the safe direction; commit() classifies it).
