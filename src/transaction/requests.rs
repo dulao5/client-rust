@@ -540,6 +540,7 @@ impl Shardable for kvrpcpb::ScanLockRequest {
 
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.start_key = shard.0;
+        self.end_key = shard.1;
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
@@ -1410,5 +1411,46 @@ mod tests {
                 panic!();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn scan_lock_apply_shard_bounds_end_key_on_retry() {
+        use std::sync::Arc;
+
+        use futures::StreamExt;
+
+        use crate::mock::{MockKvClient, MockPdClient};
+        use crate::request::Shardable;
+        use crate::transaction::requests::new_scan_lock_request;
+
+        // Regression test: `ScanLockRequest::apply_shard` must clip `end_key` to `shard.1`.
+        // Previously it left `end_key` unbounded (`vec![]`), so a region error on shard `i`
+        // re-sharded `[region_i.start, +inf)` across all remaining regions in the cluster,
+        // causing exponential task amplification and OOM during concurrent region splits.
+        let mut req = new_scan_lock_request(vec![], vec![], 100, 1024);
+        assert!(req.start_key.is_empty());
+        assert!(req.end_key.is_empty());
+
+        let shard = (b"a".to_vec(), b"m".to_vec());
+        req.apply_shard(shard.clone());
+        assert_eq!(req.start_key, shard.0);
+        assert_eq!(req.end_key, shard.1);
+
+        // Re-sharding after a split of [0, 10) must ONLY cover [0, 10)
+        // and must NOT spill into subsequent regions [10, 250,250) or [250,250, +inf).
+        let pd = Arc::new(MockPdClient::new(MockKvClient::default()));
+        // MockPdClient::default() has regions: [0, 10), [10, 250,250), [250,250, +inf).
+        let mut split_req = new_scan_lock_request(vec![], vec![], 100, 1024);
+        split_req.apply_shard((vec![0], vec![10]));
+        let shards: Vec<_> = split_req
+            .shards(&pd)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(shards.len(), 1);
+        assert_eq!(shards[0].0, (vec![0], vec![10]));
+        assert_eq!(shards[0].1.id(), 1);
     }
 }

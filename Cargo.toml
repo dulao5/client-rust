@@ -72,3 +72,8 @@ tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "test-
 name = "failpoint_tests"
 path = "tests/failpoint_tests.rs"
 required-features = ["fail/failpoints"]
+
+[[test]]
+name = "client_go_parity_tests"
+path = "tests/client_go_parity_tests.rs"
+required-features = ["fail/failpoints"]
