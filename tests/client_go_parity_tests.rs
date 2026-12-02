@@ -1,25 +1,27 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 //
 // Real-cluster integration test suites mirroring `client-go/integration_tests/`
-// (`snapshot_test.go`, `scan_test.go`, `split_test.go`, `safepoint_test.go`).
-// See `specs/testing/spec.md` §3 for the traceability matrix and known differences.
+// (`snapshot_test.go`, `scan_test.go`, `split_test.go`, `safepoint_test.go`,
+// `isolation_test.go`, `lock_test.go`).
+// See `specs/testing/spec.md` §3-§6 for the traceability matrix and known differences.
 
 #![cfg(feature = "integration-tests")]
 #![allow(clippy::result_large_err)]
 
 mod common;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{ctl, init, pd_addrs, DeferContext};
 use fail::FailScenario;
 use serial_test::serial;
+use tikv_client::transaction::{HeartbeatOption, ResolveLocksOptions};
 use tikv_client::{
-    Config, IsolationLevel, Key, KvPair, ReplicaRead, Result, ScanOptions, Timestamp, TimestampExt,
-    TransactionClient, TransactionOptions, Value,
+    Backoff, BoundRange, CheckLevel, Config, IsolationLevel, Key, KvPair, ReplicaRead, Result,
+    ScanOptions, Timestamp, TimestampExt, TransactionClient, TransactionOptions, Value,
 };
 
 /// Deterministic pause gate built on `fail::cfg_callback` (avoids `fail` 0.4's built-in `pause`
@@ -111,12 +113,44 @@ fn prefix_end(prefix: &str) -> Vec<u8> {
     end
 }
 
+/// Poll `scan_locks` over `range` until all background secondary-key commits or
+/// async lock-resolution tasks have drained, preventing Tokio runtime teardown
+/// from cancelling an in-flight `commit_secondary` task.
+async fn wait_for_no_locks(
+    client: &TransactionClient,
+    range: impl Into<BoundRange> + Clone,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ts = client.current_timestamp().await?;
+        let locks = client.scan_locks(&ts, range.clone(), 1024).await?;
+        if locks.is_empty() {
+            // Yield briefly so the detached `commit_secondary` task can drop cleanly after
+            // TiKV has applied the secondary commit RPC.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {} lock(s) to drain",
+            locks.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn delete_keys(client: &TransactionClient, keys: &[Vec<u8>]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
     let mut txn = client.begin_optimistic().await?;
     for k in keys {
         txn.delete(k.clone()).await?;
     }
     txn.commit().await?;
+    let min_k = keys.iter().min().unwrap().clone();
+    let max_k = keys.iter().max().unwrap().clone();
+    wait_for_no_locks(client, min_k..=max_k).await?;
     Ok(())
 }
 
@@ -275,12 +309,19 @@ async fn txn_snapshot_rc_read_skips_uncommitted_lock() -> Result<()> {
     gate.release();
     writer.await.unwrap()?;
 
+    let secondary_key = b"cg_snap_rc_secondary".to_vec();
+    wait_for_no_locks(&client, secondary_key.clone()..=secondary_key.clone()).await?;
     let ts_after = client.current_timestamp().await?;
     let mut rc_after = client.snapshot(ts_after, rc_opts);
     assert_eq!(
         rc_after.get(keys[0].clone()).await?,
         Some(b"rc_updated_v1".to_vec())
     );
+    assert_eq!(
+        rc_after.get(secondary_key.clone()).await?,
+        Some(b"sec".to_vec())
+    );
+    delete_keys(&client, &[secondary_key]).await?;
 
     Ok(())
 }
@@ -334,6 +375,7 @@ async fn txn_snapshot_point_get_skip_txn_lock() -> Result<()> {
 
     gate.release();
     writer.await.unwrap()?;
+    wait_for_no_locks(&client, key_x.clone()..=key_y.clone()).await?;
 
     let mut max_snap_after = client.snapshot(
         Timestamp::from_version(u64::MAX),
@@ -604,7 +646,13 @@ async fn txn_scan_forward_reverse_key_only_and_rc() -> Result<()> {
         fail::remove("after-prewrite");
         writer.await.unwrap()?;
 
-        delete_keys(&client, &keys).await?;
+        // Drain the detached background secondary-key commit before deleting keys / exiting so
+        // Tokio runtime shutdown never cancels it or leaves a residual secondary lock.
+        let rc_sec_key = b"cg_scan_rc_sec".to_vec();
+        wait_for_no_locks(&client, rc_sec_key.clone()..=rc_sec_key.clone()).await?;
+        let mut cleanup_keys = keys;
+        cleanup_keys.push(rc_sec_key);
+        delete_keys(&client, &cleanup_keys).await?;
     }
 
     Ok(())
@@ -766,6 +814,9 @@ async fn txn_split_region_live_get_batch_get_and_scan() -> Result<()> {
 
     gate.release();
     writer.await.unwrap()?;
+    let split_sec_key = b"cg_split_lock_sec".to_vec();
+    wait_for_no_locks(&client, split_sec_key.clone()..=split_sec_key.clone()).await?;
+    delete_keys(&client, &[split_sec_key]).await?;
 
     Ok(())
 }
@@ -840,6 +891,783 @@ async fn txn_safepoint_gc_monotonic_and_stale_read_validation() -> Result<()> {
         .map(|p| (p.0, p.1))
         .collect();
     assert_eq!(bg.len(), keys.len());
+
+    delete_keys(&client, &keys).await?;
+
+    Ok(())
+}
+
+// ============================================================================
+// Suite 5: Isolation (`client-go/integration_tests/isolation_test.go`)
+// ============================================================================
+
+// go: client-go integration_tests.TestWriteWriteConflict L2
+//
+// Runs 10 concurrent optimistic writers retrying write-write conflicts on one contended key
+// and asserts all committed `[start_ts, commit_ts]` intervals are strictly non-overlapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_isolation_write_write_conflict() -> Result<()> {
+    init().await?;
+    let client = Arc::new(new_client().await?);
+    let key = b"cg_iso_ww_k".to_vec();
+
+    const THREAD_COUNT: usize = 10;
+    const SETS_PER_THREAD: usize = 25;
+
+    let mut handles = Vec::with_capacity(THREAD_COUNT);
+    for worker in 0..THREAD_COUNT {
+        let client = Arc::clone(&client);
+        let key = key.clone();
+        handles.push(tokio::spawn(async move {
+            let mut local = Vec::with_capacity(SETS_PER_THREAD);
+            for iter in 0..SETS_PER_THREAD {
+                let val = format!("w{worker}_{iter}").into_bytes();
+                let mut committed = None;
+                for _attempt in 0..200 {
+                    let mut txn = client
+                        .begin_with_options(
+                            TransactionOptions::new_optimistic().drop_check(CheckLevel::None),
+                        )
+                        .await?;
+                    let start_ts = txn.start_timestamp().version();
+                    txn.put(key.clone(), val.clone()).await?;
+                    if let Ok(Some(commit_ts)) = txn.commit().await {
+                        committed = Some((start_ts, commit_ts.version()));
+                        break;
+                    }
+                }
+                local.push(committed.expect("contended optimistic writer exceeded retry budget"));
+            }
+            Ok::<Vec<(u64, u64)>, tikv_client::Error>(local)
+        }));
+    }
+
+    let mut writes = Vec::with_capacity(THREAD_COUNT * SETS_PER_THREAD);
+    for h in handles {
+        writes.extend(h.await.unwrap()?);
+    }
+    assert_eq!(writes.len(), THREAD_COUNT * SETS_PER_THREAD);
+
+    writes.sort_by_key(|&(start_ts, _)| start_ts);
+    for pair in writes.windows(2) {
+        let (prev_start, prev_commit) = pair[0];
+        let (next_start, _next_commit) = pair[1];
+        assert!(
+            prev_commit < next_start,
+            "overlapping committed write intervals: [{prev_start}, {prev_commit}] vs start {next_start}"
+        );
+    }
+
+    delete_keys(&client, &[key]).await?;
+    Ok(())
+}
+
+// go: client-go integration_tests.TestReadWriteConflict L2
+//
+// Runs 8 concurrent snapshot-isolation readers against a sequential writer updating a single key
+// through versions `0..=15` and verifies every read observes the exact value committed before
+// its `start_ts` (no dirty reads, no skipped or regressed versions).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_isolation_read_write_conflict() -> Result<()> {
+    init().await?;
+    let client = Arc::new(new_client().await?);
+    let key = b"cg_iso_rw_k".to_vec();
+
+    const READ_THREAD_COUNT: usize = 8;
+    const WRITE_COUNT: usize = 15;
+
+    // Seed initial version "0".
+    let mut seed = client.begin_optimistic().await?;
+    seed.put(key.clone(), b"0".to_vec()).await?;
+    seed.commit().await?;
+
+    let write_done = Arc::new(AtomicBool::new(false));
+    let writer_client = Arc::clone(&client);
+    let writer_key = key.clone();
+    let writer_done = Arc::clone(&write_done);
+    let writer = tokio::spawn(async move {
+        let mut writes = Vec::with_capacity(WRITE_COUNT);
+        for i in 1..=WRITE_COUNT {
+            let val = i.to_string().into_bytes();
+            let mut rec = None;
+            for _attempt in 0..50 {
+                let mut txn = writer_client
+                    .begin_with_options(
+                        TransactionOptions::new_optimistic().drop_check(CheckLevel::None),
+                    )
+                    .await?;
+                let start_ts = txn.start_timestamp().version();
+                txn.put(writer_key.clone(), val.clone()).await?;
+                if let Ok(Some(commit_ts)) = txn.commit().await {
+                    rec = Some((start_ts, commit_ts.version()));
+                    break;
+                }
+            }
+            writes.push(rec.expect("sequential writer failed to commit"));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        writer_done.store(true, Ordering::Release);
+        Ok::<Vec<(u64, u64)>, tikv_client::Error>(writes)
+    });
+
+    let mut readers = Vec::with_capacity(READ_THREAD_COUNT);
+    for _ in 0..READ_THREAD_COUNT {
+        let client = Arc::clone(&client);
+        let key = key.clone();
+        let done = Arc::clone(&write_done);
+        readers.push(tokio::spawn(async move {
+            let mut local = Vec::new();
+            while !done.load(Ordering::Acquire) {
+                let mut txn = client
+                    .begin_with_options(
+                        TransactionOptions::new_optimistic().drop_check(CheckLevel::None),
+                    )
+                    .await?;
+                let start_ts = txn.start_timestamp().version();
+                if let Ok(Some(val)) = txn.get(key.clone()).await {
+                    local.push((start_ts, val));
+                }
+            }
+            Ok::<Vec<(u64, Value)>, tikv_client::Error>(local)
+        }));
+    }
+
+    let writes = writer.await.unwrap()?;
+    assert_eq!(writes.len(), WRITE_COUNT);
+    let mut reads = Vec::new();
+    for r in readers {
+        reads.extend(r.await.unwrap()?);
+    }
+    assert!(
+        reads.len() >= 10,
+        "expected concurrent reads while writer progressed, got {}",
+        reads.len()
+    );
+
+    reads.sort_by_key(|(start_ts, _)| *start_ts);
+    let distinct: HashSet<Vec<u8>> = reads.iter().map(|(_, v)| v.clone()).collect();
+    assert!(
+        distinct.len() >= 2,
+        "expected readers to observe multiple versions, saw {:?}",
+        distinct
+    );
+
+    // Every read whose `start_ts < writes[i].commit_ts` must see version `i` (committed before it).
+    let mut j = 0usize;
+    for (i, &(_w_start, w_commit)) in writes.iter().enumerate() {
+        let expected = i.to_string().into_bytes();
+        while j < reads.len() && reads[j].0 < w_commit {
+            assert_eq!(
+                reads[j].1, expected,
+                "SI violation at read start_ts={} (before write {} commit_ts={})",
+                reads[j].0, i, w_commit
+            );
+            j += 1;
+        }
+    }
+    let final_expected = WRITE_COUNT.to_string().into_bytes();
+    while j < reads.len() {
+        assert_eq!(
+            reads[j].1, final_expected,
+            "SI violation after last commit at read start_ts={}",
+            reads[j].0
+        );
+        j += 1;
+    }
+
+    delete_keys(&client, &[key]).await?;
+    Ok(())
+}
+
+// ============================================================================
+// Suite 6: Lock Resolution, TTL & Heartbeat (`client-go/integration_tests/lock_test.go`)
+// ============================================================================
+
+/// Leaves an uncommitted or partially-committed 2-key 2PC transaction where `primary_key`
+/// is always written first so `Buffer::get_primary_key()` selects it as the transaction primary.
+async fn leave_2pc_lock(
+    client: &TransactionClient,
+    primary_key: Vec<u8>,
+    primary_val: Vec<u8>,
+    secondary_key: Vec<u8>,
+    secondary_val: Option<Vec<u8>>,
+    commit_primary: bool,
+) -> Result<()> {
+    let mut txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await?;
+    txn.put(primary_key, primary_val).await?;
+    match secondary_val {
+        Some(v) => txn.put(secondary_key, v).await?,
+        None => txn.delete(secondary_key).await?,
+    }
+    if commit_primary {
+        // `before-commit-secondary = return(0)` commits primary synchronously and aborts
+        // the background secondary commit so `secondary_key` keeps its prewrite lock.
+        txn.commit().await?;
+    } else {
+        // `after-prewrite = return` stops right after prewrite, leaving both locks uncommitted.
+        assert!(txn.commit().await.is_err());
+    }
+    Ok(())
+}
+
+// go: client-go integration_tests.TestScanLockResolveWithGet L2
+// go: client-go integration_tests.TestScanLockResolveWithSeek L2
+// go: client-go integration_tests.TestScanLockResolveWithSeekKeyOnly L2
+// go: client-go integration_tests.TestScanLockResolveWithBatchGet L2
+// go: client-go integration_tests.TestCleanLock L2
+//
+// Pre-populates 5 disjoint alphabet subsets with both committed-primary/uncommitted-secondary
+// locks (Put + Delete) and expired uncommitted prewrite locks, then verifies lock resolution
+// across `get`, `batch_get`, forward `KVScanner`, `key_only` scan, and optimistic overwrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_lock_resolve_on_get_batch_get_scan_and_key_only() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    let client = new_client().await?;
+    let base = "cg_lres";
+    let sub_key = |sub: usize, name: &str| format!("{base}_{sub}_{name}").into_bytes();
+
+    defer!({
+        fail::remove("after-prewrite");
+        fail::remove("before-commit-secondary");
+    });
+
+    // 1. Seed a..=z, bar, and initial "cc" on c across all 5 disjoint subsets.
+    for sub in 0..5usize {
+        let mut seed = client.begin_optimistic().await?;
+        for ch in b'a'..=b'z' {
+            let name = (ch as char).to_string();
+            seed.put(sub_key(sub, &name), vec![ch]).await?;
+        }
+        seed.put(sub_key(sub, "bar"), b"bar".to_vec()).await?;
+        seed.put(sub_key(sub, "c"), b"cc".to_vec()).await?;
+        seed.commit().await?;
+    }
+    wait_for_no_locks(&client, base.as_bytes().to_vec()..prefix_end(base)).await?;
+
+    // 2. Leave committed-primary / uncommitted-secondary locks on `c` (Put "c") and `bar` (Delete).
+    fail::cfg("before-commit-secondary", "return(0)").unwrap();
+    for sub in 0..5usize {
+        leave_2pc_lock(
+            &client,
+            sub_key(sub, "z1"),
+            b"z1".to_vec(),
+            sub_key(sub, "c"),
+            Some(b"c".to_vec()),
+            true,
+        )
+        .await?;
+        leave_2pc_lock(
+            &client,
+            sub_key(sub, "z4"),
+            b"z4".to_vec(),
+            sub_key(sub, "bar"),
+            None,
+            true,
+        )
+        .await?;
+    }
+    // Give the detached `commit_secondary` tasks a moment to observe `return(0)` and exit
+    // before removing the failpoint.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fail::remove("before-commit-secondary");
+
+    // 3. Leave uncommitted prewrite locks on `d` ("dd") and `foo` ("foo") — must roll back after TTL.
+    fail::cfg("after-prewrite", "return").unwrap();
+    for sub in 0..5usize {
+        leave_2pc_lock(
+            &client,
+            sub_key(sub, "z2"),
+            b"z2".to_vec(),
+            sub_key(sub, "d"),
+            Some(b"dd".to_vec()),
+            false,
+        )
+        .await?;
+        leave_2pc_lock(
+            &client,
+            sub_key(sub, "z3"),
+            b"z3".to_vec(),
+            sub_key(sub, "foo"),
+            Some(b"foo".to_vec()),
+            false,
+        )
+        .await?;
+    }
+    fail::remove("after-prewrite");
+
+    // Verify locks are actually present before waiting once for the 3 s prewrite TTL to expire.
+    let ts_locked = client.current_timestamp().await?;
+    let locks_before = client
+        .scan_locks(&ts_locked, base.as_bytes().to_vec()..prefix_end(base), 1024)
+        .await?;
+    assert!(
+        locks_before.len() >= 5 * 6,
+        "expected >= 30 seeded locks (5 subsets x 6 locked keys), got {}",
+        locks_before.len()
+    );
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    // Subset 0: resolve via `get` (TestScanLockResolveWithGet).
+    {
+        let mut txn = client.begin_optimistic().await?;
+        for ch in b'a'..=b'z' {
+            let name = (ch as char).to_string();
+            assert_eq!(txn.get(sub_key(0, &name)).await?, Some(vec![ch]));
+        }
+        assert_eq!(txn.get(sub_key(0, "bar")).await?, None);
+        assert_eq!(txn.get(sub_key(0, "foo")).await?, None);
+        txn.rollback().await?;
+    }
+
+    // Subset 1: resolve via `batch_get` (TestScanLockResolveWithBatchGet).
+    {
+        let mut keys: Vec<Vec<u8>> = (b'a'..=b'z')
+            .map(|ch| sub_key(1, &(ch as char).to_string()))
+            .collect();
+        keys.push(sub_key(1, "bar"));
+        keys.push(sub_key(1, "foo"));
+        let mut txn = client.begin_optimistic().await?;
+        let got: HashMap<Key, Value> = txn.batch_get(keys).await?.map(|p| (p.0, p.1)).collect();
+        assert_eq!(got.len(), 26);
+        for ch in b'a'..=b'z' {
+            let k = Key::from(sub_key(1, &(ch as char).to_string()));
+            assert_eq!(got.get(&k), Some(&vec![ch]));
+        }
+        assert!(!got.contains_key(&Key::from(sub_key(1, "bar"))));
+        assert!(!got.contains_key(&Key::from(sub_key(1, "foo"))));
+        txn.rollback().await?;
+    }
+
+    // Subset 2: resolve via forward `KVScanner` (TestScanLockResolveWithSeek).
+    {
+        let ts = client.current_timestamp().await?;
+        let range = sub_key(2, "a")..sub_key(2, "z0");
+        let pairs = collect_scanner(&client, ts, range, ScanOptions::new().batch_size(16)).await?;
+        assert_eq!(pairs.len(), 26);
+        for (idx, ch) in (b'a'..=b'z').enumerate() {
+            assert_eq!(
+                pairs[idx].0,
+                Key::from(sub_key(2, &(ch as char).to_string()))
+            );
+            assert_eq!(pairs[idx].1, vec![ch]);
+        }
+    }
+
+    // Subset 3: resolve via `key_only` `KVScanner` (TestScanLockResolveWithSeekKeyOnly).
+    {
+        let ts = client.current_timestamp().await?;
+        let range = sub_key(3, "a")..sub_key(3, "z0");
+        let pairs = collect_scanner(
+            &client,
+            ts,
+            range,
+            ScanOptions::new().batch_size(16).key_only(true),
+        )
+        .await?;
+        assert_eq!(pairs.len(), 26);
+        for (idx, ch) in (b'a'..=b'z').enumerate() {
+            assert_eq!(
+                pairs[idx].0,
+                Key::from(sub_key(3, &(ch as char).to_string()))
+            );
+            if ch == b'c' || ch == b'd' {
+                // Per-pair lock resolution (`resolve_current_lock`, mirroring client-go
+                // `txnkv/txnsnapshot/scan.go:164-193`) falls back to a point `Get`, so the
+                // resolved key may carry its value even when `key_only` is enabled.
+                assert!(
+                    pairs[idx].1.is_empty() || pairs[idx].1 == vec![ch],
+                    "unexpected resolved value for key_only locked key {}: {:?}",
+                    ch as char,
+                    pairs[idx].1
+                );
+            } else {
+                assert!(
+                    pairs[idx].1.is_empty(),
+                    "unlocked key {} in key_only scan must have empty value",
+                    ch as char
+                );
+            }
+        }
+    }
+
+    // Subset 4: resolve expired locks during optimistic write commit (TestCleanLock).
+    {
+        let mut txn = client.begin_optimistic().await?;
+        for ch in b'a'..=b'z' {
+            let name = (ch as char).to_string();
+            txn.put(sub_key(4, &name), vec![ch + 1]).await?;
+        }
+        txn.put(sub_key(4, "bar"), b"bar_new".to_vec()).await?;
+        txn.put(sub_key(4, "foo"), b"foo_new".to_vec()).await?;
+        txn.commit().await?;
+
+        let ts = client.current_timestamp().await?;
+        let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic());
+        assert_eq!(snap.get(sub_key(4, "c")).await?, Some(vec![b'c' + 1]));
+        assert_eq!(snap.get(sub_key(4, "d")).await?, Some(vec![b'd' + 1]));
+        assert_eq!(
+            snap.get(sub_key(4, "bar")).await?,
+            Some(b"bar_new".to_vec())
+        );
+        assert_eq!(
+            snap.get(sub_key(4, "foo")).await?,
+            Some(b"foo_new".to_vec())
+        );
+    }
+
+    // Wait for any background read-side lock cleanups to finish, then verify 0 locks on a..z0.
+    for sub in 0..5usize {
+        wait_for_no_locks(&client, sub_key(sub, "a")..sub_key(sub, "z0")).await?;
+    }
+    // Clean up remaining primary keys (`z2`, `z3`) via `cleanup_locks`.
+    let ts_clean = client.current_timestamp().await?;
+    client
+        .cleanup_locks(
+            base.as_bytes().to_vec()..prefix_end(base),
+            &ts_clean,
+            ResolveLocksOptions {
+                async_commit_only: false,
+                ..Default::default()
+            },
+        )
+        .await?;
+    wait_for_no_locks(&client, base.as_bytes().to_vec()..prefix_end(base)).await?;
+
+    Ok(())
+}
+
+// go: client-go integration_tests.TestTxnHeartBeat L2
+// go: client-go integration_tests.TestCheckTxnStatusTTL L2
+// go: client-go integration_tests.TestCheckTxnStatus L2
+// go: client-go integration_tests.TestZeroMinCommitTS L2
+// go: client-go integration_tests.TestResolveLocksForRead L3
+//
+// Exercises explicit `send_heart_beat`, `mvcc_get_by_key`, and `resolve_lock_info`
+// (`for_read = false` vs `for_read = true` at `MaxTS`) on live and TTL-expired locks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_lock_check_status_resolve_lock_info_and_heartbeat() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    let client = new_client().await?;
+    defer!({
+        fail::remove("after-prewrite");
+    });
+
+    let region_backoff = || Backoff::no_jitter_backoff(2, 500, 10);
+
+    // Part A: Explicit `send_heart_beat` + `mvcc_get_by_key` on a pessimistic primary lock.
+    let hb_key = b"cg_lock_hb_k".to_vec();
+    {
+        let mut ptxn = client
+            .begin_with_options(
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+            )
+            .await?;
+        ptxn.lock_keys(vec![hb_key.clone()]).await?;
+
+        let mvcc_locked = client
+            .mvcc_get_by_key(hb_key.clone(), region_backoff())
+            .await?;
+        assert!(mvcc_locked.error.is_empty());
+        let lock_info = mvcc_locked
+            .info
+            .as_ref()
+            .and_then(|i| i.lock.as_ref())
+            .expect("mvcc_get_by_key must report active pessimistic lock");
+        assert_eq!(lock_info.start_ts, ptxn.start_timestamp().version());
+
+        // `send_heart_beat` updates TTL to `elapsed + MAX_TTL (20000 ms)`.
+        let new_ttl = ptxn.send_heart_beat().await?;
+        assert!(
+            new_ttl >= 20_000,
+            "expected send_heart_beat to extend TTL to >= 20000ms, got {new_ttl}"
+        );
+        let new_ttl_2 = ptxn.send_heart_beat().await?;
+        assert!(
+            new_ttl_2 >= new_ttl,
+            "heartbeat TTL must not regress: {new_ttl_2} < {new_ttl}"
+        );
+
+        ptxn.rollback().await?;
+        wait_for_no_locks(&client, hb_key.clone()..=hb_key.clone()).await?;
+
+        let mvcc_after = client
+            .mvcc_get_by_key(hb_key.clone(), region_backoff())
+            .await?;
+        assert!(
+            mvcc_after
+                .info
+                .as_ref()
+                .and_then(|i| i.lock.as_ref())
+                .is_none(),
+            "pessimistic lock must be absent after rollback"
+        );
+    }
+
+    // Part B: `resolve_lock_info` on a live 2-key prewrite lock vs after TTL expiration.
+    let k_pri = b"cg_lock_rli_pri".to_vec();
+    let k_sec = b"cg_lock_rli_sec".to_vec();
+    fail::cfg("after-prewrite", "return").unwrap();
+    leave_2pc_lock(
+        &client,
+        k_pri.clone(),
+        b"pri_val".to_vec(),
+        k_sec.clone(),
+        Some(b"sec_val".to_vec()),
+        false,
+    )
+    .await?;
+    fail::remove("after-prewrite");
+
+    let scan_ts = client.current_timestamp().await?;
+    let sec_locks = client
+        .scan_locks(&scan_ts, k_sec.clone()..=k_sec.clone(), 16)
+        .await?;
+    assert_eq!(sec_locks.len(), 1);
+    let sec_lock = sec_locks[0].clone();
+
+    let mvcc_pri = client
+        .mvcc_get_by_key(k_pri.clone(), region_backoff())
+        .await?;
+    assert!(
+        mvcc_pri
+            .info
+            .as_ref()
+            .and_then(|i| i.lock.as_ref())
+            .is_some(),
+        "primary key must hold active prewrite lock"
+    );
+
+    // 1. Live lock with `for_read = false`: must report `ms_before_expired > 0` without rolling back.
+    let caller_ts = client.current_timestamp().await?.version();
+    let ms_live = client
+        .resolve_lock_info(sec_lock.clone(), caller_ts, false, region_backoff())
+        .await?;
+    assert!(
+        ms_live > 0,
+        "live non-expired lock must return ms_before_expired > 0 for_read=false, got {ms_live}"
+    );
+    assert_eq!(
+        client
+            .scan_locks(&scan_ts, k_pri.clone()..=k_sec.clone(), 16)
+            .await?
+            .len(),
+        2,
+        "live lock must not be rolled back before TTL expires"
+    );
+
+    // 2. Live lock with `for_read = true` and `caller_start_ts = 0` (`TestZeroMinCommitTS`):
+    //    `min_commit_ts` cannot be pushed when caller_start_ts == 0, so `ms_before_expired > 0`.
+    let ms_zero_caller = client
+        .resolve_lock_info(sec_lock.clone(), 0, true, region_backoff())
+        .await?;
+    assert!(
+        ms_zero_caller > 0,
+        "for_read=true with caller_start_ts=0 must wait on live lock, got {ms_zero_caller}"
+    );
+
+    // 3. Wait past the 3 s prewrite TTL, then resolve with `for_read = false`: must roll back
+    //    both primary and secondary locks and return `0`.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let expired_caller_ts = client.current_timestamp().await?.version();
+    let ms_expired = client
+        .resolve_lock_info(sec_lock, expired_caller_ts, false, region_backoff())
+        .await?;
+    assert_eq!(ms_expired, 0, "expired lock must resolve cleanly");
+
+    wait_for_no_locks(&client, k_pri.clone()..=k_sec.clone()).await?;
+    let mvcc_resolved = client
+        .mvcc_get_by_key(k_pri.clone(), region_backoff())
+        .await?;
+    assert!(
+        mvcc_resolved
+            .info
+            .as_ref()
+            .and_then(|i| i.lock.as_ref())
+            .is_none(),
+        "primary lock must be cleared after expired lock resolution"
+    );
+
+    Ok(())
+}
+
+// go: client-go integration_tests.TestPrewriteEncountersLargerTsLock L2
+// go: client-go integration_tests.TestBatchResolveLocks L2
+//
+// Part A: An older transaction (`t1`) attempting to commit while a newer transaction (`t2`,
+// `start_ts > t1.start_ts`) holds live prewrite locks on the same keys must fail with a write
+// conflict without corrupting `t2`'s committed values.
+// Part B: Multi-region `cleanup_locks` across a live PD split simultaneously rolls back an
+// expired 2PC transaction and recovers/commits an expired async-commit transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_lock_prewrite_encounters_larger_ts_and_batch_resolve() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    let client = new_client().await?;
+    defer!({
+        fail::remove("after-prewrite");
+    });
+
+    // ---- Part A: Prewrite encounters larger-TS lock ----
+    {
+        let k1 = b"cg_lock_lts_k1".to_vec();
+        let k2 = b"cg_lock_lts_k2".to_vec();
+
+        let mut t1 = client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::None))
+            .await?;
+        t1.put(k1.clone(), b"t1_v1".to_vec()).await?;
+        t1.put(k2.clone(), b"t1_v2".to_vec()).await?;
+
+        let gate = PauseGate::new(1);
+        let gate_hook = Arc::clone(&gate);
+        fail::cfg_callback("after-prewrite", move || gate_hook.hook()).unwrap();
+        defer!({
+            gate.release();
+            fail::remove("after-prewrite");
+        });
+
+        let t2_client = new_client().await?;
+        let t2_k1 = k1.clone();
+        let t2_k2 = k2.clone();
+        let t1_start = t1.start_timestamp().version();
+        let t2_handle = tokio::spawn(async move {
+            let mut t2 = t2_client.begin_optimistic().await?;
+            assert!(t2.start_timestamp().version() > t1_start);
+            t2.put(t2_k1, b"t2_v1".to_vec()).await?;
+            t2.put(t2_k2, b"t2_v2".to_vec()).await?;
+            t2.commit().await?;
+            Ok::<(), tikv_client::Error>(())
+        });
+
+        // Wait until `t2` holds live prewrite locks on `k1` and `k2`.
+        gate.wait_entered(Duration::from_secs(10));
+
+        // Start `t1.commit()` while `t2` is paused at `after-prewrite`, then release `t2`
+        // shortly afterward so `t2` commits cleanly and `t1` observes a write conflict.
+        let t1_handle = tokio::spawn(async move { t1.commit().await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        gate.release();
+        fail::remove("after-prewrite");
+
+        t2_handle.await.unwrap()?;
+        let t1_res = t1_handle.await.unwrap();
+        assert!(
+            t1_res.is_err(),
+            "older txn prewriting against newer txn's lock must fail with write conflict"
+        );
+
+        wait_for_no_locks(&client, k1.clone()..=k2.clone()).await?;
+        let ts = client.current_timestamp().await?;
+        let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic());
+        assert_eq!(snap.get(k1.clone()).await?, Some(b"t2_v1".to_vec()));
+        assert_eq!(snap.get(k2.clone()).await?, Some(b"t2_v2".to_vec()));
+        delete_keys(&client, &[k1, k2]).await?;
+    }
+
+    // ---- Part B: Multi-region batch resolve (2PC rollback + async-commit recovery) ----
+    {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let prefix = format!("cg_lock_batch_{run_id}");
+        let k_2pc_lo = format!("{prefix}_a_2pc_lo").into_bytes();
+        let k_ac_lo = format!("{prefix}_b_ac_lo").into_bytes();
+        let split_mid = format!("{prefix}_m_split").into_bytes();
+        let k_2pc_hi = format!("{prefix}_y_2pc_hi").into_bytes();
+        let k_ac_hi = format!("{prefix}_z_ac_hi").into_bytes();
+
+        // Split the key range so each transaction spans two regions.
+        let reg_before = ctl::find_region_for_txn_key(&split_mid).await?;
+        let reg_after = ctl::split_region_at_txn_key(&split_mid).await?;
+        assert!(
+            reg_after.id != reg_before.id || reg_after.version > reg_before.version,
+            "live split must advance region metadata for multi-region batch resolve"
+        );
+
+        fail::cfg("after-prewrite", "return").unwrap();
+        // 1. Standard 2PC txn spanning both split halves (will roll back).
+        leave_2pc_lock(
+            &client,
+            k_2pc_lo.clone(),
+            b"2pc_lo".to_vec(),
+            k_2pc_hi.clone(),
+            Some(b"2pc_hi".to_vec()),
+            false,
+        )
+        .await?;
+
+        // 2. Async-commit txn spanning both split halves (will recover & commit).
+        let mut ac_txn = client
+            .begin_with_options(
+                TransactionOptions::new_optimistic()
+                    .use_async_commit()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+            )
+            .await?;
+        ac_txn.put(k_ac_lo.clone(), b"ac_lo".to_vec()).await?;
+        ac_txn.put(k_ac_hi.clone(), b"ac_hi".to_vec()).await?;
+        assert!(ac_txn.commit().await.is_err());
+        fail::remove("after-prewrite");
+
+        let range = prefix.as_bytes().to_vec()..prefix_end(&prefix);
+        let ts_locked = client.current_timestamp().await?;
+        assert_eq!(
+            client
+                .scan_locks(&ts_locked, range.clone(), 64)
+                .await?
+                .len(),
+            4
+        );
+
+        // Wait past the 3 s prewrite TTL and resolve all locks via `cleanup_locks`.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let safepoint = client.current_timestamp().await?;
+        let res = client
+            .cleanup_locks(
+                range.clone(),
+                &safepoint,
+                ResolveLocksOptions {
+                    async_commit_only: false,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
+            res.resolved_locks >= 4,
+            "expected >= 4 resolved locks across split regions, got {}",
+            res.resolved_locks
+        );
+        wait_for_no_locks(&client, range).await?;
+
+        let read_ts = client.current_timestamp().await?;
+        let mut snap = client.snapshot(read_ts, TransactionOptions::new_optimistic());
+        // 2PC transaction rolled back.
+        assert_eq!(snap.get(k_2pc_lo).await?, None);
+        assert_eq!(snap.get(k_2pc_hi).await?, None);
+        // Async-commit transaction recovered and committed across both regions.
+        assert_eq!(snap.get(k_ac_lo.clone()).await?, Some(b"ac_lo".to_vec()));
+        assert_eq!(snap.get(k_ac_hi.clone()).await?, Some(b"ac_hi".to_vec()));
+
+        delete_keys(&client, &[k_ac_lo, k_ac_hi]).await?;
+    }
 
     Ok(())
 }
