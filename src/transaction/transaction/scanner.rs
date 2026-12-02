@@ -738,7 +738,10 @@ impl<PdC: PdClient> KVScanner<PdC> {
                         }
                         let in_place_region_err = error.read_index_not_ready.is_some()
                             || error.proposal_in_merging_mode.is_some()
-                            || error.region_not_initialized.is_some();
+                            || error.region_not_initialized.is_some()
+                            || error.max_timestamp_not_synced.is_some()
+                            || error.disk_full.is_some()
+                            || error.data_is_not_ready.is_some();
                         let stay_on_region = deadline_fallback_busy
                             || non_leader_busy
                             || in_place_region_err

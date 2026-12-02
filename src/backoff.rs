@@ -381,6 +381,7 @@ impl Backoff {
     /// (client-go's `Backoffer.Fork`, backoff.go:278): it keeps the sleep spent so far but
     /// counts on its own from now on, and every kind's curve starts again from its base. Any
     /// other backoff is just cloned.
+    // go: client-go retry.Backoffer.Fork L1
     pub fn fork(&self) -> Backoff {
         let mut b = self.clone();
         if let BackoffKind::TimeBudget(budget) = &mut b.kind {
@@ -683,6 +684,7 @@ enum Jitter {
 
 /// client-go's curve for a kind of error: `(base ms, cap ms, jitter)`
 /// (config/retry/config.go:122-140).
+// go: client-go retry.newBackoffFn L2
 const fn go_curve(t: BackoffType) -> (u64, u64, Jitter) {
     match t {
         // BoTiKVRPC (config.go:122).
@@ -711,6 +713,7 @@ const fn go_curve(t: BackoffType) -> (u64, u64, Jitter) {
 impl TimeBudget {
     /// `Backoffer.BackoffWithCfgAndMaxSleep` (backoff.go:134-205) without the sleep itself:
     /// the sleep for `t`, at most `cap_ms`, charged to the budget.
+    // go: client-go retry.Backoffer.BackoffWithCfgAndMaxSleep L2
     fn next_step(&mut self, t: BackoffType, cap_ms: Option<u64>) -> Option<BackoffStep> {
         let max_sleep_ms = self.max_sleep_ms;
         let state = self
@@ -1248,5 +1251,222 @@ mod test {
             (Duration::from_millis(500)..Duration::from_millis(1000)).contains(&d1),
             "second pdRPC equal-jitter delay out of [500ms, 1000ms): {d1:?}"
         );
+    }
+
+    // go: client-go retry.Backoffer.BackoffWithCfgAndMaxSleep L2
+    // Replays all differential vectors in `tests/vectors/client_go_v2/backoff.jsonl` generated
+    // directly from pinned `client-go` (`c3b50791b9fb`, `config/retry/{config,backoff}.go`).
+    #[test]
+    fn govec_replay_backoff_vectors() {
+        use std::collections::BTreeMap;
+
+        fn parse_config(name: &str) -> BackoffType {
+            match name {
+                "tikvRPC" => BackoffType::TikvRpc,
+                "txnLockFast" => BackoffType::TikvLockFast,
+                "regionMiss" => BackoffType::RegionMiss,
+                "regionScheduling" => BackoffType::RegionScheduling,
+                "tikvServerBusy" => BackoffType::ServerBusy,
+                "staleCommand" => BackoffType::StaleCommand,
+                "txnNotFound" => BackoffType::TxnNotFound,
+                "regionNotInitialized" => BackoffType::RegionNotInitialized,
+                "pdRPC" => BackoffType::PdRpc,
+                other => panic!("unexpected backoff config in vector: {other}"),
+            }
+        }
+
+        let raw = include_str!("../tests/vectors/client_go_v2/backoff.jsonl");
+        let mut replayed = 0usize;
+        for (line_no, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("backoff.jsonl:{}: {e}", line_no + 1));
+            let kind = v["kind"].as_str().unwrap();
+            let id = v["id"].as_str().unwrap();
+            replayed += 1;
+
+            match kind {
+                "no_jitter_schedule" => {
+                    let cfg = parse_config(v["config"].as_str().unwrap());
+                    let max_sleep_ms = v["max_sleep_ms"].as_u64().unwrap();
+                    let cap_ms = v["cap_ms"].as_i64().unwrap();
+                    let cap = (cap_ms >= 0).then(|| Duration::from_millis(cap_ms as u64));
+                    let expected_steps: Vec<u64> = v["steps_ms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap())
+                        .collect();
+                    let expected_total = v["total_sleep_ms"].as_u64().unwrap();
+
+                    let mut bo = Backoff::time_budget(max_sleep_ms).start();
+                    let mut actual_steps = Vec::new();
+                    while let Some(d) = bo.next_delay_capped(cfg, cap) {
+                        actual_steps.push(d.as_millis() as u64);
+                    }
+                    assert_eq!(actual_steps, expected_steps, "vector {id}: step sequence");
+                    assert_eq!(
+                        actual_steps.iter().sum::<u64>(),
+                        expected_total,
+                        "vector {id}: total sleep"
+                    );
+                    assert_eq!(bo.longest_sleep(), Some(cfg), "vector {id}: longest_sleep");
+                }
+                "equal_jitter_bounds" => {
+                    let cfg = parse_config(v["config"].as_str().unwrap());
+                    let attempt = v["attempt"].as_u64().unwrap() as usize;
+                    let cap_ms = v["cap_ms"].as_i64().unwrap();
+                    let cap = (cap_ms >= 0).then(|| Duration::from_millis(cap_ms as u64));
+                    let exp_min = v["expected_min_ms"].as_u64().unwrap();
+                    let exp_max = v["expected_max_ms"].as_u64().unwrap();
+                    let obs_min = v["observed_min_ms"].as_u64().unwrap();
+                    let obs_max = v["observed_max_ms"].as_u64().unwrap();
+                    assert!(
+                        obs_min >= exp_min && obs_max <= exp_max,
+                        "vector {id}: Go observed [{obs_min}, {obs_max}] outside [{exp_min}, {exp_max}]"
+                    );
+
+                    for _ in 0..64 {
+                        let mut bo = Backoff::time_budget(1_000_000).start();
+                        let mut last = 0u64;
+                        for _ in 0..=attempt {
+                            last = bo
+                                .next_delay_capped(cfg, cap)
+                                .expect("unexpected exhaustion")
+                                .as_millis() as u64;
+                        }
+                        assert!(
+                            (exp_min..=exp_max).contains(&last),
+                            "vector {id}: Rust delay {last}ms outside Go bounds [{exp_min}, {exp_max}]"
+                        );
+                    }
+                }
+                "excluded_server_busy" => {
+                    let max_sleep_ms = v["max_sleep_ms"].as_u64().unwrap();
+                    let follow_cfg = parse_config(v["followed_by_config"].as_str().unwrap());
+                    let expected_follow_steps = v["followed_by_steps"].as_u64().unwrap() as usize;
+                    let expected_follow_ms = v["followed_by_sleep_ms"].as_u64().unwrap();
+
+                    // Exhausting ServerBusy alone must exceed SERVER_BUSY_EXCLUDED_MS (600s).
+                    let mut bo = Backoff::time_budget(max_sleep_ms).start();
+                    let mut busy_total = 0u64;
+                    while let Some(d) = bo.next_delay_for(BackoffType::ServerBusy) {
+                        busy_total += d.as_millis() as u64;
+                    }
+                    assert!(
+                        busy_total >= SERVER_BUSY_EXCLUDED_MS,
+                        "vector {id}: ServerBusy exhausted too early at {busy_total}ms"
+                    );
+                    assert_eq!(
+                        bo.longest_sleep(),
+                        None,
+                        "vector {id}: ServerBusy is excluded from longest_sleep"
+                    );
+
+                    // 20 ServerBusy sleeps must leave the entire max_sleep_ms budget intact for
+                    // subsequent non-excluded regionMiss backoffs.
+                    let mut bo2 = Backoff::time_budget(max_sleep_ms).start();
+                    for _ in 0..20 {
+                        assert!(bo2.next_delay_for(BackoffType::ServerBusy).is_some());
+                    }
+                    let mut follow_steps = 0usize;
+                    let mut follow_ms = 0u64;
+                    while let Some(d) = bo2.next_delay_for(follow_cfg) {
+                        follow_steps += 1;
+                        follow_ms += d.as_millis() as u64;
+                    }
+                    assert_eq!(
+                        follow_steps, expected_follow_steps,
+                        "vector {id}: follow steps"
+                    );
+                    assert_eq!(follow_ms, expected_follow_ms, "vector {id}: follow sleep");
+                    assert_eq!(bo2.longest_sleep(), Some(follow_cfg));
+                }
+                "mixed_sequence" => {
+                    let max_sleep_ms = v["max_sleep_ms"].as_u64().unwrap();
+                    let expected_steps: Vec<u64> = v["steps_ms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap())
+                        .collect();
+                    let expected_exhausted_at = v["exhausted_at_index"].as_i64().unwrap();
+                    let expected_sleep_map: BTreeMap<String, u64> = v["backoff_sleep_ms"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, val)| (k.clone(), val.as_u64().unwrap()))
+                        .collect();
+
+                    let mut bo = Backoff::time_budget(max_sleep_ms).start();
+                    let mut actual_steps = Vec::new();
+                    let mut actual_exhausted_at = -1i64;
+                    for (idx, op) in v["ops"].as_array().unwrap().iter().enumerate() {
+                        let cfg = parse_config(op["config"].as_str().unwrap());
+                        let cap_ms = op["cap_ms"].as_i64().unwrap();
+                        let cap = (cap_ms >= 0).then(|| Duration::from_millis(cap_ms as u64));
+                        match bo.next_delay_capped(cfg, cap) {
+                            Some(d) => actual_steps.push(d.as_millis() as u64),
+                            None => {
+                                actual_exhausted_at = idx as i64;
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(actual_steps, expected_steps, "vector {id}: steps");
+                    assert_eq!(
+                        actual_exhausted_at, expected_exhausted_at,
+                        "vector {id}: exhausted_at"
+                    );
+                    let expected_longest = expected_sleep_map
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != "tikvServerBusy")
+                        .max_by_key(|(_, ms)| *ms)
+                        .map(|(k, _)| parse_config(k));
+                    assert_eq!(bo.longest_sleep(), expected_longest, "vector {id}: longest");
+                }
+                "fork" => {
+                    let cfg = parse_config(v["config"].as_str().unwrap());
+                    let max_sleep_ms = v["max_sleep_ms"].as_u64().unwrap();
+                    let parent_calls = v["parent_calls"].as_u64().unwrap() as usize;
+                    let exp_parent_steps: Vec<u64> = v["parent_steps_ms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap())
+                        .collect();
+                    let exp_child_steps: Vec<u64> = v["child_steps_ms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap())
+                        .collect();
+                    let exp_parent_next = v["parent_next_step_ms"].as_u64().unwrap();
+
+                    let mut parent = Backoff::time_budget(max_sleep_ms).start();
+                    let mut parent_steps = Vec::new();
+                    for _ in 0..parent_calls {
+                        parent_steps.push(parent.next_delay_for(cfg).unwrap().as_millis() as u64);
+                    }
+                    assert_eq!(parent_steps, exp_parent_steps, "vector {id}: parent steps");
+
+                    let mut child = parent.fork();
+                    let mut child_steps = Vec::new();
+                    while let Some(d) = child.next_delay_for(cfg) {
+                        child_steps.push(d.as_millis() as u64);
+                    }
+                    assert_eq!(child_steps, exp_child_steps, "vector {id}: child steps");
+                    assert_eq!(
+                        parent.next_delay_for(cfg).unwrap().as_millis() as u64,
+                        exp_parent_next,
+                        "vector {id}: parent next step after child exhaustion"
+                    );
+                }
+                other => panic!("unexpected backoff vector kind: {other}"),
+            }
+        }
+        assert_eq!(replayed, 115, "expected all 115 backoff vectors to replay");
     }
 }

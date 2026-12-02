@@ -1550,6 +1550,9 @@ where
         if error.read_index_not_ready.is_some()
             || error.proposal_in_merging_mode.is_some()
             || error.region_not_initialized.is_some()
+            || error.max_timestamp_not_synced.is_some()
+            || error.disk_full.is_some()
+            || error.data_is_not_ready.is_some()
         {
             return match retry_on_region_error(
                 context.pd_client.clone(),
@@ -1677,7 +1680,6 @@ where
 
 fn is_terminal_region_error(e: &errorpb::Error) -> bool {
     e.raft_entry_too_large.is_some()
-        || e.max_timestamp_not_synced.is_some()
         || e.flashback_in_progress.is_some()
         || e.flashback_not_prepared.is_some()
 }
@@ -1697,9 +1699,9 @@ pub(crate) async fn retry_on_region_error<PdC: PdClient>(
         return Ok(());
     }
     let backoff_type = metrics::backoff_type_for_region_error(&error);
-    if error.epoch_not_match.is_some() && !force_sleep {
-        // When `current_regions` updates the cache directly, retry immediately without charging
-        // or sleeping `BoRegionMiss` (matching client-go `snapshot.go` / `scan.go` / `2pc.go`).
+    if (error.epoch_not_match.is_some() || error.data_is_not_ready.is_some()) && !force_sleep {
+        // When `current_regions` updates the cache directly (or `DataIsNotReady`, `region_request.go:2056-2070`),
+        // retry immediately without charging or sleeping backoff.
         if handle_region_error(pd_client, &error, region_store).await? {
             return Ok(());
         }
@@ -1794,9 +1796,23 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
     } else if e.read_index_not_ready.is_some()
         || e.proposal_in_merging_mode.is_some()
         || e.region_not_initialized.is_some()
+        || e.max_timestamp_not_synced.is_some()
+        || e.disk_full.is_some()
     {
-        // client-go `region_request.go:2013-2051`: region is splitting/merging or peer not yet
-        // initialized; back off and retry the same peer without invalidating region or store.
+        // client-go `region_request.go:1837-1845, 2003-2051`: transient region/store state;
+        // back off and retry the same peer without invalidating region or store caches.
+        Ok(false)
+    } else if e.data_is_not_ready.is_some() {
+        // client-go `region_request.go:2056-2070`: retry immediately without backoff or
+        // invalidating region/store caches.
+        Ok(true)
+    } else if e.recovery_in_progress.is_some()
+        || e.is_witness.is_some()
+        || e.mismatch_peer_id.is_some()
+    {
+        // client-go `region_request.go:1847-1865, 2076-2086`: invalidate the region cache only
+        // (keep store cache intact) and reload from PD.
+        pd_client.invalidate_region_cache(ver_id).await;
         Ok(false)
     } else if e.undetermined_result.is_some() {
         // The apply outcome is UNKNOWN (a raft timeout, errorpb.UndeterminedResult).
@@ -7407,5 +7423,337 @@ mod test {
         );
         assert_eq!(pess_shared_rollbacks.load(Ordering::SeqCst), 1);
         assert_eq!(pess_shared_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    // go: client-go locate.RegionRequestSender.onRegionError L2
+    // Replays all 22 region-error classification vectors in
+    // `tests/vectors/client_go_v2/region_error.jsonl` generated directly from pinned `client-go`
+    // (`c3b50791b9fb`, `internal/locate/region_request.go:1789-2107`).
+    #[tokio::test(start_paused = true)]
+    async fn govec_replay_region_error_vectors() {
+        let split_left = metapb::Region {
+            id: 1,
+            start_key: vec![],
+            end_key: b"m".to_vec(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![
+                metapb::Peer {
+                    id: 101,
+                    store_id: 41,
+                    ..Default::default()
+                },
+                metapb::Peer {
+                    id: 102,
+                    store_id: 42,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let split_right = metapb::Region {
+            id: 2,
+            start_key: b"m".to_vec(),
+            end_key: vec![],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![
+                metapb::Peer {
+                    id: 201,
+                    store_id: 41,
+                    ..Default::default()
+                },
+                metapb::Peer {
+                    id: 202,
+                    store_id: 42,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let make_err = |id: &str| -> errorpb::Error {
+            match id {
+                "not_leader_with_hint" => errorpb::Error {
+                    not_leader: Some(errorpb::NotLeader {
+                        region_id: 1,
+                        leader: Some(metapb::Peer {
+                            id: 102,
+                            store_id: 42,
+                            ..Default::default()
+                        }),
+                    }),
+                    ..Default::default()
+                },
+                "not_leader_without_hint" => errorpb::Error {
+                    not_leader: Some(errorpb::NotLeader {
+                        region_id: 1,
+                        leader: None,
+                    }),
+                    ..Default::default()
+                },
+                "region_not_found" => errorpb::Error {
+                    region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
+                    ..Default::default()
+                },
+                "key_not_in_region" => errorpb::Error {
+                    key_not_in_region: Some(errorpb::KeyNotInRegion {
+                        key: b"a".to_vec(),
+                        region_id: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "epoch_not_match_with_current_regions" => errorpb::Error {
+                    epoch_not_match: Some(errorpb::EpochNotMatch {
+                        current_regions: vec![split_left.clone(), split_right.clone()],
+                    }),
+                    ..Default::default()
+                },
+                "epoch_not_match_empty" => errorpb::Error {
+                    epoch_not_match: Some(errorpb::EpochNotMatch {
+                        current_regions: vec![],
+                    }),
+                    ..Default::default()
+                },
+                "server_is_busy_zero_wait" => errorpb::Error {
+                    server_is_busy: Some(errorpb::ServerIsBusy {
+                        reason: "busy".to_owned(),
+                        estimated_wait_ms: 0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "server_is_busy_with_wait" => errorpb::Error {
+                    server_is_busy: Some(errorpb::ServerIsBusy {
+                        reason: "busy".to_owned(),
+                        estimated_wait_ms: 500,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "stale_command" => errorpb::Error {
+                    stale_command: Some(errorpb::StaleCommand {}),
+                    ..Default::default()
+                },
+                "store_not_match" => errorpb::Error {
+                    store_not_match: Some(errorpb::StoreNotMatch {
+                        request_store_id: 41,
+                        actual_store_id: 99,
+                    }),
+                    ..Default::default()
+                },
+                "raft_entry_too_large" => errorpb::Error {
+                    raft_entry_too_large: Some(errorpb::RaftEntryTooLarge {
+                        region_id: 1,
+                        entry_size: 9_999_999,
+                    }),
+                    ..Default::default()
+                },
+                "max_timestamp_not_synced" => errorpb::Error {
+                    max_timestamp_not_synced: Some(errorpb::MaxTimestampNotSynced {}),
+                    ..Default::default()
+                },
+                "read_index_not_ready" => errorpb::Error {
+                    read_index_not_ready: Some(errorpb::ReadIndexNotReady {
+                        region_id: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "proposal_in_merging_mode" => errorpb::Error {
+                    proposal_in_merging_mode: Some(errorpb::ProposalInMergingMode { region_id: 1 }),
+                    ..Default::default()
+                },
+                "data_is_not_ready" => errorpb::Error {
+                    data_is_not_ready: Some(errorpb::DataIsNotReady {
+                        region_id: 1,
+                        peer_id: 101,
+                        safe_ts: 10,
+                    }),
+                    ..Default::default()
+                },
+                "region_not_initialized" => errorpb::Error {
+                    region_not_initialized: Some(errorpb::RegionNotInitialized { region_id: 1 }),
+                    ..Default::default()
+                },
+                "disk_full" => errorpb::Error {
+                    disk_full: Some(errorpb::DiskFull {
+                        store_id: vec![41],
+                        reason: "disk full".to_owned(),
+                    }),
+                    ..Default::default()
+                },
+                "recovery_in_progress" => errorpb::Error {
+                    recovery_in_progress: Some(errorpb::RecoveryInProgress { region_id: 1 }),
+                    ..Default::default()
+                },
+                "flashback_in_progress" => errorpb::Error {
+                    flashback_in_progress: Some(errorpb::FlashbackInProgress {
+                        region_id: 1,
+                        flashback_start_ts: 100,
+                    }),
+                    ..Default::default()
+                },
+                "flashback_not_prepared" => errorpb::Error {
+                    flashback_not_prepared: Some(errorpb::FlashbackNotPrepared { region_id: 1 }),
+                    ..Default::default()
+                },
+                "is_witness" => errorpb::Error {
+                    is_witness: Some(errorpb::IsWitness { region_id: 1 }),
+                    ..Default::default()
+                },
+                "mismatch_peer_id" => errorpb::Error {
+                    mismatch_peer_id: Some(errorpb::MismatchPeerId {
+                        request_peer_id: 101,
+                        store_peer_id: 999,
+                    }),
+                    ..Default::default()
+                },
+                other => panic!("unmapped region_error vector id: {other}"),
+            }
+        };
+
+        let raw = include_str!("../../tests/vectors/client_go_v2/region_error.jsonl");
+        let mut replayed = 0usize;
+        for (line_no, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("region_error.jsonl:{}: {e}", line_no + 1));
+            let id = v["id"].as_str().unwrap();
+            let exp_terminal = v["terminal_error"].as_bool().unwrap();
+            let exp_region_invalidated = v["region_cache_invalidated"].as_bool().unwrap();
+            let exp_store_closed = v["store_addr_closed"].as_bool().unwrap();
+            let exp_second_addr = v["second_attempt_addr"].as_str().unwrap_or("");
+            replayed += 1;
+
+            let injected = make_err(id);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_hook = attempts.clone();
+            let seen_stores = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+            let seen_stores_hook = seen_stores.clone();
+            let kv =
+                crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+                    let get = req
+                        .downcast_ref::<kvrpcpb::GetRequest>()
+                        .expect("expected GetRequest");
+                    let store_id = get
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.peer.as_ref())
+                        .map_or(0, |p| p.store_id);
+                    seen_stores_hook.lock().unwrap().push(store_id);
+                    if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::GetResponse {
+                            region_error: Some(injected.clone()),
+                            ..Default::default()
+                        }) as Box<dyn std::any::Any>);
+                    }
+                    Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>)
+                });
+
+            let pd_client = PlanCachePdClient::new(
+                vec![multi_peer_region(1, vec![], vec![], 1, &[41, 42])],
+                kv,
+            );
+            // Warm region & store caches so `get_region_calls == 1` and both stores are cached.
+            let _ = pd_client
+                .region_for_key(&b"a".to_vec().into())
+                .await
+                .unwrap();
+            let _ = pd_client.store_labels(41).await.unwrap();
+            let _ = pd_client.store_labels(42).await.unwrap();
+            assert_eq!(pd_client.retry.get_region_calls.load(Ordering::SeqCst), 1);
+            let store_calls_before = pd_client.retry.get_store_calls.load(Ordering::SeqCst);
+
+            let req = kvrpcpb::GetRequest {
+                key: b"a".to_vec(),
+                version: 100,
+                ..Default::default()
+            };
+            let start = tokio::time::Instant::now();
+            let res = crate::request::PlanBuilder::new(pd_client.clone(), Keyspace::Disable, req)
+                .retry_multi_region(Backoff::time_budget(20_000).start())
+                .merge(CollectSingle)
+                .plan()
+                .execute()
+                .await;
+            let elapsed = start.elapsed();
+
+            if exp_terminal {
+                assert!(
+                    matches!(res, Err(Error::RegionError(_))),
+                    "vector {id}: expected terminal RegionError, got {res:?}"
+                );
+                assert_eq!(attempts.load(Ordering::SeqCst), 1, "vector {id}: attempts");
+                assert_eq!(
+                    pd_client.retry.get_region_calls.load(Ordering::SeqCst),
+                    1,
+                    "vector {id}: terminal error must not invalidate region cache"
+                );
+                assert_eq!(
+                    elapsed,
+                    Duration::ZERO,
+                    "vector {id}: no backoff on terminal"
+                );
+                continue;
+            }
+
+            let resp = res.unwrap_or_else(|e| panic!("vector {id}: expected retry Ok, got {e:?}"));
+            assert_eq!(resp.value, b"ok", "vector {id}: value");
+            assert_eq!(attempts.load(Ordering::SeqCst), 2, "vector {id}: attempts");
+
+            let reloaded_from_pd = pd_client.retry.get_region_calls.load(Ordering::SeqCst) > 1;
+            // Known intentional difference documented in `specs/locate/spec.md` & `specs/retry/spec.md`:
+            // In `client-rust` Leader mode, `not_leader_without_hint` invalidates the region cache
+            // immediately and reloads from PD (matching `region_request.go:1821` without replicaSelector),
+            // whereas `client-go`'s replicaSelector probes peer 102 first.
+            if id != "not_leader_without_hint" {
+                assert_eq!(
+                    reloaded_from_pd, exp_region_invalidated,
+                    "vector {id}: region cache invalidation mismatch (reloaded={reloaded_from_pd}, go={exp_region_invalidated})"
+                );
+            }
+
+            // Store cache invalidation must occur ONLY for `store_not_match`.
+            let invalidated_store =
+                pd_client.retry.get_store_calls.load(Ordering::SeqCst) > store_calls_before;
+            assert_eq!(
+                invalidated_store, exp_store_closed,
+                "vector {id}: store cache invalidation mismatch (rust={invalidated_store}, go={exp_store_closed})"
+            );
+
+            // Leader hint switch (`127.0.0.1:20162` => store 42) must hit store 42 immediately.
+            if id == "not_leader_with_hint" {
+                assert_eq!(exp_second_addr, "127.0.0.1:20162");
+                assert_eq!(*seen_stores.lock().unwrap(), vec![41, 42]);
+                assert_eq!(
+                    elapsed,
+                    Duration::ZERO,
+                    "vector {id}: no sleep on leader hint"
+                );
+            }
+
+            // `data_is_not_ready` and `epoch_not_match_with_current_regions` retry with 0 sleep.
+            if matches!(
+                id,
+                "data_is_not_ready" | "epoch_not_match_with_current_regions"
+            ) {
+                assert_eq!(elapsed, Duration::ZERO, "vector {id}: expected 0ms sleep");
+            }
+        }
+        assert_eq!(
+            replayed, 22,
+            "expected all 22 region_error vectors to replay"
+        );
     }
 }
