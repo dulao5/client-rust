@@ -238,16 +238,48 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 
 ---
 
-## 8. Known Go Gaps (Remaining from `#44` / A2)
+## 8. Replica Selector (`ReplicaSelector`) & Differential Vectors
 
-The following `client-go` parity gaps remain open from A2 (`#44`) and are tracked for subsequent slots:
+### 8.1 `client-go` behavior
 
-1. **KV `StaleCommand` backoff routing**: KV paths (`Get`, `BatchGet`, `KVScanner`) still apply `BoStaleCmd` (base 2 ms) backoff on `StaleCommand` instead of routing through `ReplicaSelector::on_stale_command`.
-2. **50 s `maxReplicaAttemptTime` cap in `ReplicaSelector::on_stale_command`**: `ReplicaSelector::on_stale_command` (`src/request/replica.rs`) caps leader attempts at `MAX_REPLICA_ATTEMPT = 10` without enforcing `client-go`'s 50 s `maxReplicaAttemptTime` elapsed-time cap (`isExhausted`, `region_request.go:620-628, 713`).
+- `internal/locate/replica_selector.go:101-588` (`replicaSelector`, `ReplicaSelectLeaderStrategy`, `ReplicaSelectMixedStrategy`, `calculateScore`, `onNotLeader`, `onDataIsNotReady`, `onRegionNotFound`, `onFlashbackInProgress`, `onReadReqConfigurableTimeout`):
+  - **Scoring bit weights** (`storeSelectionScore`, `:356-361`): `NotSlow (1<<4) > LabelMatches (1<<3) > PreferLeader (1<<2) > NormalPeer (1<<1) > NotAttempted (1<<0)`, with uniform random selection among peers tied at the highest score.
+  - **`calculateScore` (`:393-432`)**:
+    - `ReplicaReadFollower`: leader receives neither `PreferLeader` nor `NormalPeer`; followers receive `NormalPeer`. A label-matching leader still outranks non-matching followers (`LabelMatches > NormalPeer`).
+    - `ReplicaReadMixed`: when `len(labels) == 0`, leader and followers both receive `NormalPeer` (uniform across all voters); when `len(labels) > 0`, leader receives `PreferLeader` so a label-matching leader outranks a label-matching follower.
+    - `ReplicaReadPreferLeader`: non-slow leader receives `PreferLeader` (outranking followers with the same label match; a label-matching follower still outranks a non-matching leader).
+  - **Failover transitions**:
+    - `NotLeader` with leader hint: updates cached leader and switches to `ReplicaReadLeader`.
+    - `NotLeader` without hint: marks current replica `notLeaderFlag` and tries remaining voters.
+    - Short read timeout (`DeadlineExceeded` with `MaxExecutionDurationMs < ReadTimeoutShort` on a read request): sets `deadlineErrUsingConfTimeoutFlag` and fails over to followers with `req.ReplicaRead = true`.
+    - Follower `RegionNotFound` / `FlashbackInProgress`: switches to `ReplicaReadLeader` to retry the cached leader once (`RegionNotFound` hard-invalidates the region cache immediately).
+    - Follower `DataIsNotReady`: sets `dataIsNotReadyFlag`, allowing non-leader followers up to `maxAttempt = 2` (`:326-331`) before cascading to remaining followers and finally the leader.
+
+### 8.2 `client-rust` implementation & known differences
+
+- `src/request/replica.rs` (`ReplicaSelector`, `calculate_score`, `is_labels_match`, `on_not_leader`, `on_read_timeout`, `on_data_is_not_ready`, `on_stale_command`, `switch_to_leader_mode*`):
+  - Verified by **26 differential vectors** in `tests/vectors/client_go_v2/replica_selector.jsonl` (`govec_replay_replica_selector_vectors`: 17 initial selection/label-scoring cases + 9 error failover sequences).
+  - `on_data_is_not_ready` mirrors `client-go`'s `maxAttempt = 2` for non-leader followers (`data_is_not_ready` flag) so a uniquely label-matched follower gets one retry before cascading to other followers and the leader, while remaining strictly bounded.
+- **Known differences**:
+  1. **Non-sticky `replica_read` after follower `NotLeader` hint**: In `client-go`, when a follower read receives `NotLeader(leader)` and `onNotLeader` switches to `ReplicaReadLeader`, `nextForReplicaReadLeader` does not reset `req.ReplicaRead` back to `false` (leaving `replica_read = true` on the leader retry). `client-rust` freshly computes `replica_read = false` when retrying the hinted leader.
+  2. **Deterministic voter order on Leader-mode `NotLeader(nil)` fallback**: Outside short read-timeout deadline failover, `client-rust` (`select_next_idx_leader`) walks remaining voters deterministically in region peer order (`replica_read = false`) rather than selecting randomly among tied followers as `client-go`'s `ReplicaSelectMixedStrategy` does.
+  3. **Slow-store EWMA scoring (`FLAG_NOT_SLOW`)**: `client-rust` sets `FLAG_NOT_SLOW` unconditionally because per-store `healthStatus.IsSlow()` is not yet tracked.
+  4. **Learner peers**: `client-rust` excludes learner peers from `for_each_selectable_peer` (and omits `ReplicaReadType::Learner`), whereas `client-go` supports `ReplicaReadLearner`.
 
 ---
 
-## 9. Traceability Matrix (A1 + A2 + A3 + A4 + B3 Touched Functions)
+## 9. Known Go Gaps (Remaining from `#44` / A2 & `#46` / A4)
+
+The following `client-go` parity gaps remain open and are tracked for subsequent slots:
+
+1. **KV `StaleCommand` backoff routing**: KV paths (`Get`, `BatchGet`, `KVScanner`) still apply `BoStaleCmd` (base 2 ms) backoff on `StaleCommand` instead of routing through `ReplicaSelector::on_stale_command`.
+2. **50 s `maxReplicaAttemptTime` cap in `ReplicaSelector::on_stale_command`**: `ReplicaSelector::on_stale_command` (`src/request/replica.rs`) caps leader attempts at `MAX_REPLICA_ATTEMPT = 10` without enforcing `client-go`'s 50 s `maxReplicaAttemptTime` elapsed-time cap (`isExhausted`, `region_request.go:620-628, 713`).
+3. **Store refresh scope (`#46` / A4)**: `RegionCacheCore::store_refresh_round` refreshes labels/state for all stores returned by `get_all_stores()` on each 10 s tick (whereas `client-go`'s `storeCacheUpdater.tick` inserts missing stores only and relies on `Store.reResolve` for existing store updates).
+4. **Region `DownPeers` `needExpireAfterTTL` (`#46` / A4)**: `RegionWithLeader` does not yet carry PD's `down_peers` list, so `needExpireAfterTTL` is driven by store epoch bumps, `Tombstone` state, and `StoreLiveness` rather than `len(down_peers) > 0`.
+
+---
+
+## 10. Traceability Matrix (A1 + A2 + A3 + A4 + B3 + ReplicaSelector Touched Functions)
 
 | `client-go` (`c3b50791b9fb`) | Go location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|

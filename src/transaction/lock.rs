@@ -3721,4 +3721,345 @@ mod tests {
                 && r.kv("txnStartTS") == Some("6666")
         }));
     }
+
+    // go: client-go txnlock.LockResolver.resolveLocks L2
+    #[tokio::test]
+    async fn govec_replay_lock_resolver_vectors() {
+        let raw = include_str!("../../tests/vectors/client_go_v2/lock_resolver.jsonl");
+        let mut count = 0usize;
+
+        fn parse_op(s: &str) -> i32 {
+            match s {
+                "Put" => kvrpcpb::Op::Put as i32,
+                "Lock" => kvrpcpb::Op::Lock as i32,
+                "PessimisticLock" => kvrpcpb::Op::PessimisticLock as i32,
+                "SharedLock" => kvrpcpb::Op::SharedLock as i32,
+                "SharedPessimisticLock" => kvrpcpb::Op::SharedPessimisticLock as i32,
+                other => panic!("unknown lock_type: {other}"),
+            }
+        }
+        fn parse_action(s: &str) -> i32 {
+            match s {
+                "" | "NoAction" => kvrpcpb::Action::NoAction as i32,
+                "TTLExpireRollback" => kvrpcpb::Action::TtlExpireRollback as i32,
+                "LockNotExistRollback" => kvrpcpb::Action::LockNotExistRollback as i32,
+                "MinCommitTSPushed" => kvrpcpb::Action::MinCommitTsPushed as i32,
+                "TTLExpirePessimisticRollback" => {
+                    kvrpcpb::Action::TtlExpirePessimisticRollback as i32
+                }
+                "LockNotExistDoNothing" => kvrpcpb::Action::LockNotExistDoNothing as i32,
+                other => panic!("unknown action: {other}"),
+            }
+        }
+        fn decode_hex(s: &str) -> Vec<u8> {
+            assert_eq!(s.len() % 2, 0);
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        fn parse_lock(l: &serde_json::Value) -> kvrpcpb::LockInfo {
+            kvrpcpb::LockInfo {
+                key: decode_hex(l["key_hex"].as_str().unwrap()),
+                primary_lock: decode_hex(l["primary_hex"].as_str().unwrap()),
+                lock_version: l["txn_id"].as_u64().unwrap(),
+                lock_ttl: l["ttl"].as_u64().unwrap(),
+                txn_size: l["txn_size"].as_u64().unwrap(),
+                lock_type: parse_op(l["lock_type"].as_str().unwrap()),
+                use_async_commit: l["use_async_commit"].as_bool().unwrap(),
+                min_commit_ts: l.get("min_commit_ts").and_then(|x| x.as_u64()).unwrap_or(0),
+                ..Default::default()
+            }
+        }
+
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["kind"].as_str().unwrap(), "lock_resolver");
+            count += 1;
+            let id = v["id"].as_str().unwrap().to_owned();
+            let for_read = v["for_read"].as_bool().unwrap();
+            let now_physical_ms = v["now_physical_ms"].as_i64().unwrap();
+            let caller_start_ts = v["caller_start_ts"].as_u64().unwrap();
+            let locks: Vec<kvrpcpb::LockInfo> = v["locks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(parse_lock)
+                .collect();
+
+            let cts_resps: Vec<serde_json::Value> = v
+                .get("check_txn_status_resps")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let sec_resp = v.get("check_secondary_resp").cloned();
+
+            let cts_calls = Arc::new(AtomicUsize::new(0));
+            let cts_max_curr = Arc::new(AtomicBool::new(false));
+            let cts_force_sync = Arc::new(AtomicBool::new(false));
+            let cts_rollback_ne = Arc::new(AtomicBool::new(false));
+            let sec_calls = Arc::new(AtomicUsize::new(0));
+            let pess_rb_calls = Arc::new(AtomicUsize::new(0));
+            let resolve_calls = Arc::new(AtomicUsize::new(0));
+            let resolve_commit_v = Arc::new(AtomicU64::new(0));
+
+            let (
+                cts_calls_c,
+                cts_max_curr_c,
+                cts_force_sync_c,
+                cts_rollback_ne_c,
+                sec_calls_c,
+                pess_rb_calls_c,
+                resolve_calls_c,
+                resolve_commit_v_c,
+            ) = (
+                cts_calls.clone(),
+                cts_max_curr.clone(),
+                cts_force_sync.clone(),
+                cts_rollback_ne.clone(),
+                sec_calls.clone(),
+                pess_rb_calls.clone(),
+                resolve_calls.clone(),
+                resolve_commit_v.clone(),
+            );
+            let id_c = id.clone();
+
+            let pd_client = Arc::new(
+                MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                    if let Some(cr) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                        let idx = cts_calls_c.fetch_add(1, Ordering::SeqCst);
+                        if cr.current_ts == u64::MAX {
+                            cts_max_curr_c.store(true, Ordering::SeqCst);
+                        }
+                        if cr.force_sync_commit {
+                            cts_force_sync_c.store(true, Ordering::SeqCst);
+                        }
+                        if cr.rollback_if_not_exist {
+                            cts_rollback_ne_c.store(true, Ordering::SeqCst);
+                        }
+                        let spec = cts_resps
+                            .get(idx)
+                            .or_else(|| cts_resps.last())
+                            .unwrap_or_else(|| panic!("{id_c}: missing CheckTxnStatus mock resp"));
+                        let lock_ttl = spec.get("lock_ttl").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let commit_version = spec
+                            .get("commit_version")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let action =
+                            parse_action(spec.get("action").and_then(|x| x.as_str()).unwrap_or(""));
+                        let key_err = match spec.get("key_err_kind").and_then(|x| x.as_str()) {
+                            Some("txn_not_found") => Some(kvrpcpb::KeyError {
+                                txn_not_found: Some(kvrpcpb::TxnNotFound {
+                                    start_ts: cr.lock_ts,
+                                    primary_key: cr.primary_key.clone(),
+                                }),
+                                ..Default::default()
+                            }),
+                            Some("primary_mismatch") => Some(kvrpcpb::KeyError {
+                                primary_mismatch: Some(kvrpcpb::PrimaryMismatch {
+                                    lock_info: Some(kvrpcpb::LockInfo {
+                                        key: cr.primary_key.clone(),
+                                        lock_version: cr.lock_ts,
+                                        ..Default::default()
+                                    }),
+                                }),
+                                ..Default::default()
+                            }),
+                            Some(other) => panic!("{id_c}: unknown key_err_kind {other}"),
+                            None => None,
+                        };
+                        let primary_async = spec
+                            .get("primary_async")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let secondaries: Vec<Vec<u8>> = spec
+                            .get("secondaries_hex")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|h| decode_hex(h.as_str().unwrap()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let lock_info = if primary_async || !secondaries.is_empty() {
+                            Some(kvrpcpb::LockInfo {
+                                key: cr.primary_key.clone(),
+                                primary_lock: cr.primary_key.clone(),
+                                lock_version: cr.lock_ts,
+                                lock_ttl,
+                                use_async_commit: primary_async,
+                                min_commit_ts: spec
+                                    .get("primary_min_commit_ts")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(0),
+                                secondaries,
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        };
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            lock_ttl,
+                            commit_version,
+                            action,
+                            lock_info,
+                            error: key_err,
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::CheckSecondaryLocksRequest>() {
+                        sec_calls_c.fetch_add(1, Ordering::SeqCst);
+                        let mut resp = kvrpcpb::CheckSecondaryLocksResponse::default();
+                        if let Some(ref s) = sec_resp {
+                            resp.commit_ts =
+                                s.get("commit_ts").and_then(|x| x.as_u64()).unwrap_or(0);
+                            if let Some(arr) = s.get("locks").and_then(|x| x.as_array()) {
+                                resp.locks = arr.iter().map(parse_lock).collect();
+                            }
+                        }
+                        return Ok(Box::new(resp) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                        pess_rb_calls_c.fetch_add(1, Ordering::SeqCst);
+                        return Ok(Box::new(kvrpcpb::PessimisticRollbackResponse::default())
+                            as Box<dyn Any>);
+                    }
+                    if let Some(rr) = req.downcast_ref::<kvrpcpb::ResolveLockRequest>() {
+                        resolve_calls_c.fetch_add(1, Ordering::SeqCst);
+                        resolve_commit_v_c.store(rr.commit_version, Ordering::SeqCst);
+                        return Ok(
+                            Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>
+                        );
+                    }
+                    panic!("{id_c}: unexpected request {:?}", req.type_id());
+                }))
+                .with_timestamp_hook(move || Timestamp {
+                    physical: now_physical_ms,
+                    ..Default::default()
+                }),
+            );
+
+            let res = resolve_locks_impl(
+                locks,
+                Timestamp::from_version(caller_start_ts),
+                pd_client,
+                Keyspace::Disable,
+                for_read,
+                false,
+                Backoff::no_backoff(),
+            )
+            .await;
+
+            let expect_err = v["expect_err"].as_bool().unwrap();
+            assert_eq!(
+                res.is_err(),
+                expect_err,
+                "{id}: expect_err mismatch: {res:?}"
+            );
+            assert_eq!(
+                cts_calls.load(Ordering::SeqCst),
+                v["check_txn_status_calls"].as_u64().unwrap() as usize,
+                "{id}: check_txn_status_calls mismatch"
+            );
+            assert_eq!(
+                sec_calls.load(Ordering::SeqCst),
+                v["check_secondary_calls"].as_u64().unwrap() as usize,
+                "{id}: check_secondary_calls mismatch"
+            );
+            assert_eq!(
+                pess_rb_calls.load(Ordering::SeqCst),
+                v["pessimistic_rollback_calls"].as_u64().unwrap() as usize,
+                "{id}: pessimistic_rollback_calls mismatch"
+            );
+            if v.get("check_txn_status_max_current_ts")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
+                assert!(
+                    cts_max_curr.load(Ordering::SeqCst),
+                    "{id}: expected CheckTxnStatus.current_ts == u64::MAX"
+                );
+            }
+            if v.get("check_txn_status_force_sync")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
+                assert!(
+                    cts_force_sync.load(Ordering::SeqCst),
+                    "{id}: expected CheckTxnStatus.force_sync_commit == true"
+                );
+            }
+            if v.get("check_txn_status_rollback_if_not_exist")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
+                assert!(
+                    cts_rollback_ne.load(Ordering::SeqCst),
+                    "{id}: expected CheckTxnStatus.rollback_if_not_exist == true"
+                );
+            }
+
+            if let Ok(read_locks) = res {
+                assert_eq!(
+                    read_locks.ms_before_expired,
+                    v["result_ttl"].as_i64().unwrap(),
+                    "{id}: result_ttl mismatch"
+                );
+                if for_read {
+                    let exp_ignore: Vec<u64> = v["ignore_locks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap())
+                        .collect();
+                    let exp_access: Vec<u64> = v["access_locks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_u64().unwrap())
+                        .collect();
+                    // Documented improvement (specs/txnlock/spec.md): on expired async-commit
+                    // rollback, client-go leaves `status.ttl` non-zero so `IsRolledBack()` is
+                    // false and `ignore_locks` stays empty; client-rust classifies the proven
+                    // rollback into `ignorable` immediately.
+                    if id == "read_async_commit_expired_missing_secondary_rolled_back" {
+                        assert_eq!(read_locks.ignorable, vec![1310720001]);
+                        assert!(read_locks.accessible.is_empty());
+                    } else {
+                        assert_eq!(
+                            read_locks.ignorable, exp_ignore,
+                            "{id}: ignore_locks mismatch"
+                        );
+                        assert_eq!(
+                            read_locks.accessible, exp_access,
+                            "{id}: access_locks mismatch"
+                        );
+                    }
+                } else {
+                    let exp_resolve_calls = v
+                        .get("resolve_lock_calls")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0) as usize;
+                    let exp_resolve_commit = v
+                        .get("resolve_lock_commit_version")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    assert_eq!(
+                        resolve_calls.load(Ordering::SeqCst),
+                        exp_resolve_calls,
+                        "{id}: resolve_lock_calls mismatch"
+                    );
+                    if exp_resolve_calls > 0 {
+                        assert_eq!(
+                            resolve_commit_v.load(Ordering::SeqCst),
+                            exp_resolve_commit,
+                            "{id}: resolve_lock_commit_version mismatch"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 25, "expected 25 lock_resolver vectors");
+    }
 }
