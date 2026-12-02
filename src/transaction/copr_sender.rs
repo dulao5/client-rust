@@ -352,6 +352,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         };
         let mut selector = ReplicaSelector::new_with_mode(region, true, replica_read.clone());
         load_selector_store_labels(&*self.pd_client, &mut selector).await;
+        let mut send_times = 0usize;
 
         loop {
             match self
@@ -363,6 +364,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     short_read_timeout,
                     &replica_read,
                     &mut selector,
+                    &mut send_times,
                 )
                 .await?
             {
@@ -382,6 +384,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         short_read_timeout: bool,
         replica_read: &ReplicaRead,
         selector: &mut ReplicaSelector,
+        send_times: &mut usize,
     ) -> Result<RoundOutcome> {
         let region = selector.region().clone();
         let followers_only = selector.begin_round();
@@ -431,6 +434,12 @@ impl<PdC: PdClient> CopSender<PdC> {
                 timeout,
             };
             rpc.set_target(&region, &target.peer, target.replica_read);
+            if *send_times > 0 {
+                // go: client-go locate.RegionRequestSender.SendReqCtx L2
+                // Mirrors `internal/locate/region_request.go:937-939` (`sendTimes > 0`).
+                rpc.set_is_retry_request(true);
+            }
+            *send_times += 1;
             if let Some((resolved, committed)) = self.lock_hints.get_all() {
                 rpc.set_lock_hints(resolved, committed);
             }
@@ -4322,6 +4331,46 @@ mod tests {
         assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 3);
         assert_eq!(mock_pd.scan_regions_calls.load(Ordering::SeqCst), 2);
         assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // go: client-go locate.RegionRequestSender.SendReqCtx L2
+    #[tokio::test]
+    async fn cop_sender_sets_is_retry_request_on_in_sender_retry() {
+        let flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let flags_hook = flags.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let pd_client = pd(move |req| {
+            flags_hook
+                .lock()
+                .unwrap()
+                .push(req.context.as_ref().is_some_and(|c| c.is_retry_request));
+            if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                return region_err(errorpb::Error {
+                    stale_command: Some(errorpb::StaleCommand {}),
+                    ..Default::default()
+                });
+            }
+            ok("done")
+        });
+        let ver_id = pd_client
+            .region_for_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap()
+            .ver_id();
+        let cop = sender(pd_client);
+        let mut backoff = bo();
+        let res = cop
+            .send(
+                &mut backoff,
+                &ver_id,
+                coprocessor::Request::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"done");
+        assert_eq!(*flags.lock().unwrap(), vec![false, true]);
     }
 
     // go: client-go locate.RegionRequestSender.onRegionError L2
