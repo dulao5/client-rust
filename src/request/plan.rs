@@ -111,6 +111,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     #[doc(hidden)]
     fn consume_read_timeout(&self) {}
 
+    /// Mark `Context.is_retry_request = true` on the inner request after an attempt has been
+    /// dispatched, so every subsequent retry (failover candidate, same-region retry, split
+    /// child shard, or post-lock-resolution retry) carries `is_retry_request = true`.
+    #[doc(hidden)]
+    fn mark_retry_request(&mut self) {}
+
     /// Make the lock resolution inside this plan draw from `budget`, a
     /// [`Backoff::time_budget`] forked for one region of a multi-region request, so that a
     /// region's retries, lock resolution and lock waits share one budget as client-go's
@@ -251,6 +257,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         if let Some(read_timeout) = &self.read_timeout {
             read_timeout.consume();
         }
+    }
+
+    fn mark_retry_request(&mut self) {
+        self.request.set_is_retry_request(true);
     }
 
     async fn execute(&self) -> Result<Self::Result> {
@@ -870,6 +880,14 @@ where
                     return CandidateAttempt::OtherError(error);
                 }
 
+                // go: client-go locate.RegionRequestSender.SendReqCtx L2
+                // Transport/RPC retry inside the sender (`region_request.go:937-939`,
+                // `prewrite.go:286-307`): subsequent retries (including any later re-sharded
+                // children after EpochNotMatch) must carry `Context.is_retry_request = true`.
+                if !matches!(action, GrpcErrorAction::Return) {
+                    plan.mark_retry_request();
+                }
+
                 match action {
                     GrpcErrorAction::TryNextPeerAndInvalidate => {
                         pd_client.invalidate_store_cache(peer.store_id).await;
@@ -931,6 +949,7 @@ where
         let mut saw_fallback_not_leader = false;
         let mut last_server_busy_response = None;
         let mut saw_deadline_timeout = false;
+        let mut dispatched_in_round = 0usize;
 
         while let Some(target) = selector.next(|store_id| {
             pd_client
@@ -941,7 +960,11 @@ where
                 !target.replica_read || selector.is_read_req(),
                 "replica_read must only be enabled for transactional read requests"
             );
-            match Self::execute_candidate(
+            if dispatched_in_round > 0 {
+                // In-round candidate failover (`region_request.go:937-939`, `sendTimes > 0`).
+                plan.mark_retry_request();
+            }
+            let attempt = Self::execute_candidate(
                 pd_client,
                 plan,
                 &region,
@@ -949,8 +972,11 @@ where
                 permits,
                 terminal_on_dispatch_error,
             )
-            .await
-            {
+            .await;
+            if !matches!(attempt, CandidateAttempt::MapRegionToStoreError(_)) {
+                dispatched_in_round += 1;
+            }
+            match attempt {
                 CandidateAttempt::MapRegionToStoreError(error) => {
                     // Mapping includes Store lookup and opening a TiKV channel.
                     // One unavailable candidate must not hide a later healthy
@@ -1293,10 +1319,12 @@ where
             match Self::single_shard_attempt(context.clone(), plan, selector, backoff).await {
                 ShardStep::Done(result) => return result,
                 ShardStep::Again {
-                    plan: p,
+                    plan: mut p,
                     backoff: b,
                     selector: s,
                 } => {
+                    // Same-region retry inside the sender (`region_request.go:937-939`).
+                    p.mark_retry_request();
                     plan = p;
                     backoff = b;
                     selector = s;
@@ -1604,7 +1632,7 @@ where
 
     async fn handle_region_response(
         context: RetryContext<PdC>,
-        plan: P,
+        mut plan: P,
         region_ver_id: RegionVerId,
         region_store: RegionStore,
         mut backoff: Backoff,
@@ -1621,6 +1649,23 @@ where
         // different error must not overwrite the uncertainty.
         if context.terminal_on_undetermined && error.undetermined_result.is_some() {
             return Err(Error::RegionError(Box::new(error)));
+        }
+
+        // Only region errors that `client-go`'s `RegionRequestSender.onRegionError` retries
+        // internally (`region_request.go:1831, 1958, 1975`, setting `sendTimes > 0` /
+        // `retryTimes > 0`) mark `is_retry_request = true`. Errors returned to the caller for
+        // cache reload / re-sharding (`EpochNotMatch`, `RegionNotFound`, `KeyNotInRegion`,
+        // `StoreNotMatch`, `NotLeader(None)`) preserve the existing flag without setting it
+        // (`prewrite.go:286-307`).
+        if error
+            .not_leader
+            .as_ref()
+            .is_some_and(|nl| nl.leader.is_some())
+            || error.server_is_busy.is_some()
+            || error.stale_command.is_some()
+            || error.undetermined_result.is_some()
+        {
+            plan.mark_retry_request();
         }
 
         // A resolved region error (e.g. NotLeader naming the new leader) is retried at once
@@ -2088,6 +2133,10 @@ macro_rules! forward_target_plan_methods {
 
         fn consume_read_timeout(&self) {
             self.inner.consume_read_timeout();
+        }
+
+        fn mark_retry_request(&mut self) {
+            self.inner.mark_retry_request();
         }
     };
 }
@@ -7407,5 +7456,266 @@ mod test {
         );
         assert_eq!(pess_shared_rollbacks.load(Ordering::SeqCst), 1);
         assert_eq!(pess_shared_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    // go: client-go integration_tests.TestIsRetryRequestFlagWithRegionError L2
+    // Mirrors `client-go/integration_tests/prewrite_test.go:89-147` and
+    // `txnkv/transaction/prewrite.go:286-307`:
+    // 1. First prewrite attempt sends `is_retry_request = false` and fails with a transient
+    //    transport error; second attempt sends `is_retry_request = true` and hits `EpochNotMatch`
+    //    splitting `["a", "z"]` across two child regions (`["", "h")` and `["h", "")`); both
+    //    re-sharded child prewrites preserve `is_retry_request = true` (`[false, true, true, true]`).
+    // 2. A clean first-attempt `EpochNotMatch` split with no prior RPC retry keeps
+    //    `is_retry_request = false` on the re-sharded child prewrites (`[false, false, false]`).
+    // 3. `ResolveLock` post-lock retries without a prior RPC retry also send `is_retry_request = false`
+    //    (`[false, false]`).
+    #[tokio::test]
+    async fn prewrite_sets_is_retry_request_across_rpc_retry_region_split_and_lock_resolve() {
+        use std::any::Any;
+        use std::sync::Mutex;
+
+        use crate::mock::MockKvClient;
+
+        let split_left = metapb::Region {
+            id: 1,
+            start_key: vec![],
+            end_key: b"h".to_vec(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![metapb::Peer {
+                id: 101,
+                store_id: 41,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let split_right = metapb::Region {
+            id: 2,
+            start_key: b"h".to_vec(),
+            end_key: vec![],
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![metapb::Peer {
+                id: 201,
+                store_id: 41,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let retry_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let retry_flags_hook = retry_flags.clone();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_hook = attempt.clone();
+        let left = split_left.clone();
+        let right = split_right.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let prewrite = req
+                .downcast_ref::<kvrpcpb::PrewriteRequest>()
+                .expect("expected PrewriteRequest");
+            let flag = prewrite
+                .context
+                .as_ref()
+                .is_some_and(|ctx| ctx.is_retry_request);
+            retry_flags_hook.lock().unwrap().push(flag);
+            match attempt_hook.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(Error::GrpcAPI(tonic::Status::unavailable("transient"))),
+                1 => Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![left.clone(), right.clone()],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>),
+                _ => Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>),
+            }
+        });
+        let pd_client =
+            PlanCachePdClient::new(vec![multi_peer_region(1, vec![], vec![], 1, &[41])], kv);
+
+        let req = kvrpcpb::PrewriteRequest {
+            mutations: vec![
+                kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::Put as i32,
+                    key: b"a".to_vec(),
+                    value: b"va".to_vec(),
+                    ..Default::default()
+                },
+                kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::Put as i32,
+                    key: b"z".to_vec(),
+                    value: b"vz".to_vec(),
+                    ..Default::default()
+                },
+            ],
+            primary_lock: b"a".to_vec(),
+            start_version: 100,
+            lock_ttl: 3_000,
+            ..Default::default()
+        };
+        crate::request::PlanBuilder::new(pd_client, Keyspace::Disable, req)
+            .retry_multi_region(Backoff::no_jitter_backoff(1, 50, 10))
+            .merge(CollectError)
+            .extract_error()
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            *retry_flags.lock().unwrap(),
+            vec![false, true, true, true],
+            "expected [false, true, true, true] across gRPC retry and region split"
+        );
+
+        // Part 2: Clean first-attempt `EpochNotMatch` split with no prior RPC retry keeps
+        // `is_retry_request = false` on re-sharded child shards (matching Go `prewrite.go:286-307`).
+        let clean_split_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let clean_split_flags_hook = clean_split_flags.clone();
+        let clean_split_attempts = Arc::new(AtomicUsize::new(0));
+        let clean_split_attempts_hook = clean_split_attempts.clone();
+        let clean_left = split_left.clone();
+        let clean_right = split_right.clone();
+        let clean_kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let prewrite = req
+                .downcast_ref::<kvrpcpb::PrewriteRequest>()
+                .expect("expected PrewriteRequest");
+            let flag = prewrite
+                .context
+                .as_ref()
+                .is_some_and(|ctx| ctx.is_retry_request);
+            clean_split_flags_hook.lock().unwrap().push(flag);
+            if clean_split_attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![clean_left.clone(), clean_right.clone()],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            } else {
+                Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>)
+            }
+        });
+        let pd_clean_split = PlanCachePdClient::new(
+            vec![multi_peer_region(1, vec![], vec![], 1, &[41])],
+            clean_kv,
+        );
+        let req_clean_split = kvrpcpb::PrewriteRequest {
+            mutations: vec![
+                kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::Put as i32,
+                    key: b"a".to_vec(),
+                    value: b"va".to_vec(),
+                    ..Default::default()
+                },
+                kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::Put as i32,
+                    key: b"z".to_vec(),
+                    value: b"vz".to_vec(),
+                    ..Default::default()
+                },
+            ],
+            primary_lock: b"a".to_vec(),
+            start_version: 100,
+            lock_ttl: 3_000,
+            ..Default::default()
+        };
+        crate::request::PlanBuilder::new(pd_clean_split, Keyspace::Disable, req_clean_split)
+            .retry_multi_region(Backoff::no_jitter_backoff(1, 50, 10))
+            .merge(CollectError)
+            .extract_error()
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            *clean_split_flags.lock().unwrap(),
+            vec![false, false, false],
+            "expected [false, false, false] on first-attempt EpochNotMatch split without prior RPC retry"
+        );
+
+        // Part 3: `ResolveLock` post-lock retry without a prior RPC retry keeps
+        // `is_retry_request = false` (matching Go `region_request.go:937-939`).
+        let lock_retry_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let lock_retry_hook = lock_retry_flags.clone();
+        let lock_attempts = Arc::new(AtomicUsize::new(0));
+        let lock_attempts_hook = lock_attempts.clone();
+        let pd_lock = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(prewrite) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    let flag = prewrite
+                        .context
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.is_retry_request);
+                    lock_retry_hook.lock().unwrap().push(flag);
+                    if lock_attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                            errors: vec![kvrpcpb::KeyError {
+                                locked: Some(kvrpcpb::LockInfo {
+                                    key: vec![2u8],
+                                    primary_lock: vec![1u8],
+                                    lock_version: 50,
+                                    lock_ttl: 0,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 0,
+                        lock_ttl: 0,
+                        action: kvrpcpb::Action::TtlExpireRollback as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in ResolveLock is_retry_request test");
+            },
+        )));
+        let req2 = kvrpcpb::PrewriteRequest {
+            mutations: vec![kvrpcpb::Mutation {
+                op: kvrpcpb::Op::Put as i32,
+                key: vec![2u8],
+                value: b"v".to_vec(),
+                ..Default::default()
+            }],
+            primary_lock: vec![2u8],
+            start_version: 100,
+            lock_ttl: 3_000,
+            ..Default::default()
+        };
+        crate::request::PlanBuilder::new(pd_lock, Keyspace::Disable, req2)
+            .resolve_lock_for_optimistic_prewrite(
+                Timestamp::from_version(100),
+                Backoff::no_jitter_backoff(2, 100, 5),
+                Keyspace::Disable,
+            )
+            .retry_multi_region(Backoff::no_jitter_backoff(2, 100, 5))
+            .merge(CollectError)
+            .extract_error()
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            *lock_retry_flags.lock().unwrap(),
+            vec![false, false],
+            "expected [false, false] across ResolveLock post-lock retry without prior RPC retry"
+        );
     }
 }

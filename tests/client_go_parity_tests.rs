@@ -2,15 +2,16 @@
 //
 // Real-cluster integration test suites mirroring `client-go/integration_tests/`
 // (`snapshot_test.go`, `scan_test.go`, `split_test.go`, `safepoint_test.go`,
-// `isolation_test.go`, `lock_test.go`, `1pc_test.go`, `async_commit_test.go`, `2pc_test.go`).
-// See `specs/testing/spec.md` §3-§7 for the traceability matrix and known differences.
+// `isolation_test.go`, `lock_test.go`, `1pc_test.go`, `async_commit_test.go`, `2pc_test.go`,
+// `async_commit_fail_test.go`, `prewrite_test.go`, `delete_range_test.go`).
+// See `specs/testing/spec.md` §3-§8 for the traceability matrix and known differences.
 
 #![cfg(feature = "integration-tests")]
 #![allow(clippy::result_large_err)]
 
 mod common;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -1459,9 +1460,17 @@ async fn txn_lock_check_status_resolve_lock_info_and_heartbeat() -> Result<()> {
     }
 
     // Part B: `resolve_lock_info` on a live zero-`min_commit_ts` prewrite lock vs after TTL expiry.
+    // Mirror `client-go/integration_tests/lock_test.go:581-608` (`TestZeroMinCommitTS`), which
+    // uses `mockZeroCommitTS` (`prewrite.go:127-132`) to inject `min_commit_ts == 0` into a 2PC
+    // prewrite lock.
     let k_pri = b"cg_lock_rli_pri".to_vec();
     let k_sec = b"cg_lock_rli_sec".to_vec();
+    fail::cfg("mock-zero-min-commit-ts", "return").unwrap();
     fail::cfg("after-prewrite", "return").unwrap();
+    defer! {{
+        fail::remove("mock-zero-min-commit-ts");
+        fail::remove("after-prewrite");
+    }}
     leave_2pc_lock(
         &client,
         k_pri.clone(),
@@ -1471,6 +1480,7 @@ async fn txn_lock_check_status_resolve_lock_info_and_heartbeat() -> Result<()> {
         false,
     )
     .await?;
+    fail::remove("mock-zero-min-commit-ts");
     fail::remove("after-prewrite");
 
     let scan_ts = client.current_timestamp().await?;
@@ -1479,11 +1489,9 @@ async fn txn_lock_check_status_resolve_lock_info_and_heartbeat() -> Result<()> {
         .await?;
     assert_eq!(sec_locks.len(), 1);
     let sec_lock = sec_locks[0].clone();
-    // Standard optimistic prewrites in client-rust leave `min_commit_ts == 0`
-    // (`src/transaction/requests.rs:417`), directly matching `TestZeroMinCommitTS`.
     assert_eq!(
         sec_lock.min_commit_ts, 0,
-        "expected zero min_commit_ts on standard optimistic prewrite lock"
+        "expected injected zero min_commit_ts on prewrite lock"
     );
 
     let mvcc_pri = client
@@ -2416,5 +2424,485 @@ async fn txn_pessimistic_lock_values_primary_conflict_and_rollback() -> Result<(
     wait_for_no_locks(&client, k1.clone()..=k2.clone()).await?;
 
     delete_keys(&client, &[k1, k2]).await?;
+    Ok(())
+}
+
+// ===========================================================================
+// Suite 10: Async Commit Failpoints & Prewrite Parity
+//           (client-go/integration_tests/async_commit_fail_test.go, prewrite_test.go)
+// ===========================================================================
+
+// go: client-go integration_tests.TestPointGetWithAsyncCommit L2
+// go: client-go integration_tests.TestSecondaryListInPrimaryLock L2
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_async_commit_point_get_and_secondary_list_in_primary_lock() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    defer! {{
+        fail::remove("before-commit-secondary");
+    }}
+    let client = new_client().await?;
+
+    // Part A: `TestPointGetWithAsyncCommit` (`async_commit_fail_test.go:136-161`).
+    // 1. Seed keys `a` and `b` across two live-split regions.
+    let ka = b"cg_acfail_a".to_vec();
+    let kb = b"cg_acfail_z".to_vec();
+    let split_mid = b"cg_acfail_m".to_vec();
+    let mut seed = client.begin_optimistic().await?;
+    seed.put(ka.clone(), b"a0".to_vec()).await?;
+    seed.put(kb.clone(), b"b0".to_vec()).await?;
+    seed.commit().await?;
+    wait_for_no_locks(&client, ka.clone()..=kb.clone()).await?;
+    ctl::split_region_at_txn_key(&split_mid).await?;
+
+    // 2. Commit an async-commit txn with `before-commit-secondary` short-circuited so the
+    //    async-commit locks remain in TiKV (`asyncCommitDoNothing`).
+    let mut txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    txn.put(ka.clone(), b"v1".to_vec()).await?;
+    txn.put(kb.clone(), b"v2".to_vec()).await?;
+
+    // Before commit, MaxTS point gets still see old values.
+    let mut max_snap_before = client.snapshot(
+        Timestamp::from_version(u64::MAX),
+        TransactionOptions::new_optimistic(),
+    );
+    assert_eq!(max_snap_before.get(ka.clone()).await?, Some(b"a0".to_vec()));
+    assert_eq!(max_snap_before.get(kb.clone()).await?, Some(b"b0".to_vec()));
+
+    fail::cfg("before-commit-secondary", "return(0)").unwrap();
+    let ac_commit_ts = txn
+        .commit()
+        .await?
+        .expect("async commit must return commit_ts");
+    assert!(ac_commit_ts.version() > 0);
+    // MaxTS point get MUST NOT ignore async-commit locks: with Go's 20 s read budget
+    // (`getMaxBackoff`), it waits out the 3 s async-commit TTL, recovers the async-commit
+    // transaction from secondaries, and returns the committed values `v1` and `v2`.
+    let mut max_snap_after = client.snapshot(
+        Timestamp::from_version(u64::MAX),
+        TransactionOptions::new_optimistic().retry_options(tikv_client::RetryOptions::new(
+            Backoff::time_budget(20_000),
+            Backoff::time_budget(20_000),
+        )),
+    );
+    assert_eq!(max_snap_after.get(ka.clone()).await?, Some(b"v1".to_vec()));
+    assert_eq!(max_snap_after.get(kb.clone()).await?, Some(b"v2".to_vec()));
+    fail::remove("before-commit-secondary");
+    wait_for_no_locks(&client, ka.clone()..=kb.clone()).await?;
+
+    // MaxTS point get must not have pushed `max_ts` to `u64::MAX`: a normal transaction can
+    // still read `v1`/`v2` and commit a fresh async-commit write.
+    let mut check_txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    assert_eq!(check_txn.get(ka.clone()).await?, Some(b"v1".to_vec()));
+    assert_eq!(check_txn.get(kb.clone()).await?, Some(b"v2".to_vec()));
+    check_txn.put(ka.clone(), b"v1_next".to_vec()).await?;
+    let next_ts = check_txn
+        .commit()
+        .await?
+        .expect("subsequent async commit must succeed");
+    assert!(next_ts.version() > ac_commit_ts.version());
+    wait_for_no_locks(&client, ka.clone()..=kb.clone()).await?;
+    delete_keys(&client, &[ka, kb]).await?;
+
+    // Part B: `TestSecondaryListInPrimaryLock` (`async_commit_fail_test.go:163-248`).
+    // Split across 4 regions (`h`, `o`, `u`) and verify via `scan_locks` that for every key set
+    // (1, 2, 3, and 5 keys spanning multiple regions):
+    // - The primary lock stores the exact set of secondary keys and `use_async_commit = true`.
+    // - Every secondary lock has an EMPTY `secondaries` list (`apply_shard` parity).
+    let range_lo = b"cg_acsec_a".to_vec();
+    let range_hi = b"cg_acsec_z".to_vec();
+    for mid in [b"cg_acsec_h", b"cg_acsec_o", b"cg_acsec_u"] {
+        ctl::split_region_at_txn_key(mid).await?;
+    }
+
+    let cases: &[&[&[u8]]] = &[
+        &[b"cg_acsec_a"],
+        &[b"cg_acsec_a", b"cg_acsec_b"],
+        &[b"cg_acsec_a", b"cg_acsec_b", b"cg_acsec_d"],
+        &[
+            b"cg_acsec_a",
+            b"cg_acsec_b",
+            b"cg_acsec_h",
+            b"cg_acsec_i",
+            b"cg_acsec_u",
+        ],
+        &[
+            b"cg_acsec_i",
+            b"cg_acsec_a",
+            b"cg_acsec_z",
+            b"cg_acsec_u",
+            b"cg_acsec_b",
+        ],
+    ];
+
+    // Keep `before-commit-secondary` active across the entire loop so detached `commit_secondary`
+    // tasks spawned by `txn.commit()` can never slip through before `scan_locks` runs.
+    fail::cfg("before-commit-secondary", "return(0)").unwrap();
+    for (case_idx, keys) in cases.iter().enumerate() {
+        let mut txn = client
+            .begin_with_options(
+                TransactionOptions::new_optimistic()
+                    .use_async_commit()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::Warn),
+            )
+            .await?;
+        for (i, k) in keys.iter().enumerate() {
+            txn.put(k.to_vec(), format!("c{case_idx}_v{i}").into_bytes())
+                .await?;
+        }
+        txn.commit()
+            .await?
+            .expect("async commit must return commit_ts");
+
+        let scan_ts = client.current_timestamp().await?;
+        let locks = client
+            .scan_locks(&scan_ts, range_lo.clone()..=range_hi.clone(), 64)
+            .await?;
+        assert_eq!(
+            locks.len(),
+            keys.len(),
+            "case {case_idx}: expected {} live async-commit locks",
+            keys.len()
+        );
+
+        let primary_key = locks[0].primary_lock.clone();
+        let mut expected_secondaries: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|k| k.to_vec())
+            .filter(|k| k != &primary_key)
+            .collect();
+        expected_secondaries.sort();
+
+        let mut saw_primary = false;
+        for lock in &locks {
+            assert!(
+                lock.use_async_commit,
+                "case {case_idx}: lock on {:?} must have use_async_commit=true",
+                lock.key
+            );
+            assert_eq!(lock.primary_lock, primary_key);
+            if lock.key == primary_key {
+                saw_primary = true;
+                let mut got_secondaries = lock.secondaries.clone();
+                got_secondaries.sort();
+                assert_eq!(
+                    got_secondaries, expected_secondaries,
+                    "case {case_idx}: primary lock secondaries mismatch"
+                );
+            } else {
+                assert!(
+                    lock.secondaries.is_empty(),
+                    "case {case_idx}: secondary lock on {:?} must have empty secondaries, got {:?}",
+                    lock.key,
+                    lock.secondaries
+                );
+            }
+        }
+        assert!(saw_primary, "case {case_idx}: primary lock not found");
+
+        // Clean up (recover & commit) all locks for this case before the next case.
+        client
+            .cleanup_locks(
+                range_lo.clone()..=range_hi.clone(),
+                &scan_ts,
+                ResolveLocksOptions::default(),
+            )
+            .await?;
+        wait_for_no_locks(&client, range_lo.clone()..=range_hi.clone()).await?;
+    }
+    fail::remove("before-commit-secondary");
+
+    let all_keys: Vec<Vec<u8>> = vec![
+        b"cg_acsec_a".to_vec(),
+        b"cg_acsec_b".to_vec(),
+        b"cg_acsec_d".to_vec(),
+        b"cg_acsec_h".to_vec(),
+        b"cg_acsec_i".to_vec(),
+        b"cg_acsec_u".to_vec(),
+        b"cg_acsec_z".to_vec(),
+    ];
+    delete_keys(&client, &all_keys).await?;
+    Ok(())
+}
+
+// go: client-go integration_tests.TestSetMinCommitTSInAsyncCommit L2
+// go: client-go integration_tests.TestAsyncCommitPrewriteCancelled L2
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_async_commit_prewrite_failure_and_plain_2pc_min_commit_ts() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    defer! {{
+        fail::remove("after-prewrite");
+    }}
+    let client = new_client().await?;
+
+    // Part A (`dulao5/client-rust#58`, `prewrite.go:121-125`):
+    // Plain 2PC optimistic and pessimistic prewrites set `min_commit_ts == max(start_ts, for_update_ts) + 1`.
+    let k_opt = b"cg_mincts_opt".to_vec();
+    let k_pess = b"cg_mincts_pess".to_vec();
+
+    // 1. Plain 2PC optimistic: `min_commit_ts == start_ts + 1`.
+    fail::cfg("after-prewrite", "return").unwrap();
+    let mut opt_txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await?;
+    opt_txn.put(k_opt.clone(), b"opt_v".to_vec()).await?;
+    assert!(opt_txn.commit().await.is_err());
+    fail::remove("after-prewrite");
+
+    let scan_ts = client.current_timestamp().await?;
+    let opt_locks = client
+        .scan_locks(&scan_ts, k_opt.clone()..=k_opt.clone(), 16)
+        .await?;
+    assert_eq!(opt_locks.len(), 1);
+    let opt_start_ts = opt_locks[0].lock_version;
+    assert_eq!(
+        opt_locks[0].min_commit_ts,
+        opt_start_ts + 1,
+        "plain optimistic 2PC prewrite must set min_commit_ts = start_ts + 1"
+    );
+    // A snapshot reader at `opt_start_ts` must bypass the lock immediately (no TTL wait).
+    let mut snap_opt = client.snapshot(
+        Timestamp::from_version(opt_start_ts),
+        TransactionOptions::new_optimistic(),
+    );
+    let read_start = Instant::now();
+    assert_eq!(snap_opt.get(k_opt.clone()).await?, None);
+    assert!(
+        read_start.elapsed() < Duration::from_secs(1),
+        "reader at start_ts must not wait on plain 2PC lock with min_commit_ts = start_ts + 1"
+    );
+    client
+        .cleanup_locks(
+            k_opt.clone()..=k_opt.clone(),
+            &scan_ts,
+            ResolveLocksOptions::default(),
+        )
+        .await?;
+    wait_for_no_locks(&client, k_opt.clone()..=k_opt.clone()).await?;
+
+    // 2. Plain 2PC pessimistic with advanced `for_update_ts`: `min_commit_ts > start_ts + 1`
+    //    (specifically `for_update_ts + 1`).
+    let mut pess_txn = client
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await?;
+    // Advance PD TSO with an intermediate timestamp so `for_update_ts > pess_start_ts`.
+    let mid_ts = client.current_timestamp().await?.version();
+    pess_txn.put(k_pess.clone(), b"pess_v".to_vec()).await?;
+    fail::cfg("after-prewrite", "return").unwrap();
+    assert!(pess_txn.commit().await.is_err());
+    fail::remove("after-prewrite");
+
+    let scan_ts2 = client.current_timestamp().await?;
+    let pess_locks = client
+        .scan_locks(&scan_ts2, k_pess.clone()..=k_pess.clone(), 16)
+        .await?;
+    assert_eq!(pess_locks.len(), 1);
+    assert!(mid_ts > pess_locks[0].lock_version);
+    assert!(
+        pess_locks[0].min_commit_ts > mid_ts,
+        "plain pessimistic 2PC prewrite must set min_commit_ts = for_update_ts + 1 (> mid_ts={mid_ts}), got {}",
+        pess_locks[0].min_commit_ts
+    );
+    // A reader at `mid_ts` (between `start_ts` and `for_update_ts`) must bypass immediately.
+    let mut snap_pess = client.snapshot(
+        Timestamp::from_version(mid_ts),
+        TransactionOptions::new_optimistic(),
+    );
+    let pess_read_start = Instant::now();
+    assert_eq!(snap_pess.get(k_pess.clone()).await?, None);
+    assert!(
+        pess_read_start.elapsed() < Duration::from_secs(1),
+        "reader at mid_ts <= for_update_ts must bypass pessimistic 2PC lock immediately"
+    );
+    client
+        .cleanup_locks(
+            k_pess.clone()..=k_pess.clone(),
+            &scan_ts2,
+            ResolveLocksOptions::default(),
+        )
+        .await?;
+    wait_for_no_locks(&client, k_pess.clone()..=k_pess.clone()).await?;
+
+    // Part B (`TestAsyncCommitPrewriteCancelled`, `async_commit_fail_test.go:103-134`):
+    // Multi-region async-commit prewrite hitting a newer write conflict on the second region must
+    // return a deterministic `WriteConflict` (NOT `UndeterminedError`), and after rollback leave
+    // zero residual locks and the conflicting commit's value intact.
+    let k_left = b"cg_accancel_a".to_vec();
+    let k_mid = b"cg_accancel_s".to_vec();
+    let k_right = b"cg_accancel_z".to_vec();
+    ctl::split_region_at_txn_key(&k_mid).await?;
+
+    let mut ac_txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    ac_txn.put(k_left.clone(), b"left_loser".to_vec()).await?;
+    ac_txn.put(k_right.clone(), b"right_loser".to_vec()).await?;
+
+    // Concurrent transaction commits `k_right` at a newer timestamp.
+    let mut winner = client.begin_optimistic().await?;
+    winner
+        .put(k_right.clone(), b"right_winner".to_vec())
+        .await?;
+    winner.commit().await?;
+    wait_for_no_locks(&client, k_left.clone()..=k_right.clone()).await?;
+
+    let err = ac_txn
+        .commit()
+        .await
+        .expect_err("async-commit prewrite must fail with WriteConflict");
+    assert!(
+        !matches!(err, Error::UndeterminedError(_)),
+        "write conflict on async-commit prewrite must not be UndeterminedError, got {err:?}"
+    );
+    assert!(
+        matches!(
+            &err,
+            Error::KeyError(ke) if ke.conflict.is_some()
+        ) || matches!(
+            &err,
+            Error::MultipleKeyErrors(errs) if errs.iter().any(|e| matches!(e, Error::KeyError(ke) if ke.conflict.is_some()))
+        ),
+        "expected WriteConflict, got {err:?}"
+    );
+    ac_txn.rollback().await?;
+    wait_for_no_locks(&client, k_left.clone()..=k_right.clone()).await?;
+
+    let ts = client.current_timestamp().await?;
+    let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic());
+    assert_eq!(snap.get(k_left.clone()).await?, None);
+    assert_eq!(
+        snap.get(k_right.clone()).await?,
+        Some(b"right_winner".to_vec())
+    );
+    delete_keys(&client, &[k_left, k_right]).await?;
+    Ok(())
+}
+
+// ===========================================================================
+// Suite 11: Multi-Region DeleteRange / UnsafeDestroyRange
+//           (client-go/integration_tests/delete_range_test.go)
+// ===========================================================================
+
+// go: client-go integration_tests.TestDeleteRange L2
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_unsafe_destroy_range_multi_region() -> Result<()> {
+    init().await?;
+    let client = new_client().await?;
+
+    let prefix = b"cg_delrange_";
+    let key = |ch: u8, digit: u8| -> Vec<u8> {
+        let mut k = prefix.to_vec();
+        k.push(ch);
+        k.push(digit);
+        k
+    };
+
+    // Split into 4 regions at `b`, `c`, `d` (`delete_range_test.go:62`).
+    for ch in [b'b', b'c', b'd'] {
+        let mut split_k = prefix.to_vec();
+        split_k.push(ch);
+        ctl::split_region_at_txn_key(&split_k).await?;
+    }
+
+    // Seed 40 keys (`a0`..`d9`).
+    let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut seed = client.begin_optimistic().await?;
+    for ch in *b"abcd" {
+        for digit in b'0'..=b'9' {
+            let k = key(ch, digit);
+            let v = vec![ch, digit, b'_', b'v'];
+            seed.put(k.clone(), v.clone()).await?;
+            expected.insert(k, v);
+        }
+    }
+    seed.commit().await?;
+    let lo = {
+        let mut k = prefix.to_vec();
+        k.push(b'a');
+        k
+    };
+    let hi = {
+        let mut k = prefix.to_vec();
+        k.push(b'z');
+        k
+    };
+    wait_for_no_locks(&client, lo.clone()..=hi.clone()).await?;
+
+    let check_data = |client: &TransactionClient,
+                      expected: &BTreeMap<Vec<u8>, Vec<u8>>,
+                      lo: Vec<u8>,
+                      hi: Vec<u8>| {
+        let client = client.clone();
+        let expected = expected.clone();
+        async move {
+            let ts = client.current_timestamp().await?;
+            let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic());
+            let pairs: BTreeMap<Vec<u8>, Vec<u8>> = snap
+                .scan(lo..hi, 128)
+                .await?
+                .map(|p| (Vec::from(p.0), p.1))
+                .collect();
+            assert_eq!(pairs, expected);
+            Ok::<_, Error>(())
+        }
+    };
+
+    check_data(&client, &expected, lo.clone(), hi.clone()).await?;
+
+    // Apply the same sub-range deletions as `delete_range_test.go:157-161`:
+    // 1. `[b, c0)` (cross-region)
+    // 2. `[d0\0, d1\0)` (single-region interior)
+    // 3. `[c5, d5)` (cross-region partial)
+    // 4. `[a, z)` (full 4-region range)
+    let mut b_start = prefix.to_vec();
+    b_start.push(b'b');
+    let mut d0_null = key(b'd', b'0');
+    d0_null.push(0);
+    let mut d1_null = key(b'd', b'1');
+    d1_null.push(0);
+
+    let ranges = [
+        (b_start, key(b'c', b'0')),
+        (d0_null, d1_null),
+        (key(b'c', b'5'), key(b'd', b'5')),
+        (lo.clone(), hi.clone()),
+    ];
+    for (start, end) in ranges {
+        client
+            .unsafe_destroy_range(start.clone()..end.clone())
+            .await?;
+        expected.retain(|k, _| k < &start || k >= &end);
+        check_data(&client, &expected, lo.clone(), hi.clone()).await?;
+    }
+    assert!(expected.is_empty());
     Ok(())
 }

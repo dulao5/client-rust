@@ -113,6 +113,14 @@ impl Request for CoprocessorRpc {
         ctx.api_version = api_version.into();
     }
 
+    fn set_is_retry_request(&mut self, is_retry_request: bool) {
+        let ctx = self
+            .inner
+            .context
+            .get_or_insert(kvrpcpb::Context::default());
+        ctx.is_retry_request = is_retry_request;
+    }
+
     fn set_lock_hints(&mut self, resolved: Vec<u64>, committed: Vec<u64>) {
         let ctx = self
             .inner
