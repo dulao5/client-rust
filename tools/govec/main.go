@@ -77,4 +77,20 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("wrote %d oracle vectors to %s\n", len(oracleVecs), oraclePath)
+
+	replicaVecs := generateReplicaSelectorVectors()
+	replicaPath := filepath.Join(*outDir, "replica_selector.jsonl")
+	if err := writeJSONL(replicaPath, replicaVecs); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", replicaPath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("wrote %d replica_selector vectors to %s\n", len(replicaVecs), replicaPath)
+
+	lockVecs := generateLockResolverVectors()
+	lockPath := filepath.Join(*outDir, "lock_resolver.jsonl")
+	if err := writeJSONL(lockPath, lockVecs); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", lockPath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("wrote %d lock_resolver vectors to %s\n", len(lockVecs), lockPath)
 }

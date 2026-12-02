@@ -800,13 +800,19 @@ impl TransactionStatus {
 /// `CheckTxnStatusResponse`. `RolledBack` only means "no lock and no commit version": whether
 /// the transaction is really rolled back also depends on the response's `action`, see
 /// [`TransactionStatus::is_determined`].
+///
+/// Mirrors `client-go` `LockResolver.getTxnStatus` (`txnkv/txnlock/lock_resolver.go:881-894`):
+/// non-zero `lock_ttl` always indicates a live lock (even when `lock_info` is absent), otherwise
+/// non-zero `commit_version` indicates committed and zero indicates rolled back.
+// go: client-go txnlock.LockResolver.getTxnStatus L2
 impl From<(u64, u64, Option<kvrpcpb::LockInfo>)> for TransactionStatusKind {
     fn from((ts, ttl, info): (u64, u64, Option<kvrpcpb::LockInfo>)) -> TransactionStatusKind {
-        match (ts, ttl, info) {
-            (0, 0, None) => TransactionStatusKind::RolledBack,
-            (ts, 0, None) => TransactionStatusKind::Committed(Timestamp::from_version(ts)),
-            (0, ttl, Some(info)) => TransactionStatusKind::Locked(ttl, info),
-            _ => unreachable!(),
+        if ttl != 0 {
+            TransactionStatusKind::Locked(ttl, info.unwrap_or_default())
+        } else if ts != 0 {
+            TransactionStatusKind::Committed(Timestamp::from_version(ts))
+        } else {
+            TransactionStatusKind::RolledBack
         }
     }
 }
@@ -1518,5 +1524,30 @@ mod tests {
         one_pc_split.apply_shard(vec![m_pri]);
         assert!(!one_pc_split.try_one_pc);
         assert!(one_pc_split.secondaries.is_empty());
+    }
+
+    #[test]
+    fn transaction_status_kind_handles_optional_lock_info_without_panicking() {
+        let info = kvrpcpb::LockInfo {
+            key: b"k".to_vec(),
+            lock_version: 10,
+            ..Default::default()
+        };
+        assert!(matches!(
+            TransactionStatusKind::from((0, 3_000, None)),
+            TransactionStatusKind::Locked(3_000, ref l) if l.key.is_empty() && !l.use_async_commit
+        ));
+        assert!(matches!(
+            TransactionStatusKind::from((42, 0, Some(info.clone()))),
+            TransactionStatusKind::Committed(ts) if ts.version() == 42
+        ));
+        assert!(matches!(
+            TransactionStatusKind::from((0, 0, Some(info.clone()))),
+            TransactionStatusKind::RolledBack
+        ));
+        assert!(matches!(
+            TransactionStatusKind::from((42, 3_000, Some(info))),
+            TransactionStatusKind::Locked(3_000, ref l) if l.key == b"k"
+        ));
     }
 }

@@ -10,6 +10,8 @@ Generates ground-truth differential JSONL vectors from the pinned `client-go` v2
 | `tests/vectors/client_go_v2/region_error.jsonl` (22 vectors) | `internal/locate/region_request.go:1789-2107` (`RegionRequestSender.onRegionError`) | `src/request/plan.rs::test::govec_replay_region_error_vectors`, `src/transaction/copr_sender.rs::tests::govec_replay_cop_sender_region_error_vectors` |
 | `tests/vectors/client_go_v2/key_encoding.jsonl` (102 vectors) | `util/codec/bytes.go`, `internal/apicodec/codec_v2.go` (`EncodeBytes`, `DecodeBytes`, `NewCodecV2`, `EncodeKey`, `EncodeRange`, `EncodeRegionRange`) | `src/kv/codec.rs::test::govec_replay_memcomparable_key_vectors`, `src/request/keyspace.rs::tests::govec_replay_keyspace_encoding_vectors` |
 | `tests/vectors/client_go_v2/oracle.jsonl` (31 vectors) | `oracle/oracle.go`, `oracle/oracles/pd.go` (`ComposeTS`, `ExtractPhysical`, `ExtractLogical`, `ValidateReadTS`, `GetStaleTimestamp`) | `src/pd/low_resolution_ts.rs::tests::govec_replay_oracle_vectors` |
+| `tests/vectors/client_go_v2/replica_selector.jsonl` (26 vectors) | `internal/locate/replica_selector.go`, `internal/locate/store_cache.go` (`ReplicaSelectMixedStrategy`, `calculateScore`, `IsLabelsMatch`, `onNotLeader`, `onReadReqConfigurableTimeout`, `onRegionNotFound`, `onFlashbackInProgress`, `onDataIsNotReady`) | `src/request/replica.rs::tests::govec_replay_replica_selector_vectors` |
+| `tests/vectors/client_go_v2/lock_resolver.jsonl` (25 vectors) | `txnkv/txnlock/lock_resolver.go` (`ResolveLocksWithOpts`, `getTxnStatusFromLock`, `resolveAsyncCommitLock`, `checkAllSecondaries`, `resolveLock`, `resolvePessimisticLock`) | `src/transaction/lock.rs::tests::govec_replay_lock_resolver_vectors` |
 
 ## Regenerating & Checking
 

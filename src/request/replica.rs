@@ -119,6 +119,7 @@ pub(crate) const MAX_REPLICA_ATTEMPT: u32 = 10;
 /// Returns `true` when `store_labels` contains every `(key, value)` pair in `target_labels`
 /// (including trivially when `target_labels` is empty), matching client-go `Store.IsLabelsMatch`
 /// (`internal/locate/store_cache.go:360-386`).
+// go: client-go locate.Store.IsLabelsMatch L1
 pub(crate) fn is_labels_match(
     store_labels: &[metapb::StoreLabel],
     target_labels: &[metapb::StoreLabel],
@@ -136,6 +137,7 @@ pub(crate) struct ReplicaFlags {
     pub(crate) not_leader: bool,
     pub(crate) deadline: bool,
     pub(crate) server_is_busy: bool,
+    pub(crate) data_is_not_ready: bool,
 }
 
 /// Per-peer state tracked by [`ReplicaSelector`] across retry rounds of a region request.
@@ -766,6 +768,7 @@ impl ReplicaSelector {
             && liveness != Liveness::Unreachable
     }
 
+    // go: client-go locate.ReplicaSelectMixedStrategy.calculateScore L1
     fn calculate_score(&self, replica: &Replica) -> u8 {
         let mut score = FLAG_NOT_SLOW;
         if is_labels_match(&replica.labels, &self.replica_read.match_labels) {
@@ -904,14 +907,29 @@ impl ReplicaSelector {
 
     /// Record a `DataIsNotReady` response on the currently selected replica.
     ///
-    /// Mirrors `client-go`'s `onDataIsNotReady` (`internal/locate/replica_selector.go:326-335, 507-511`):
-    /// retries in-round with zero backoff while keeping attempts bounded (up to
-    /// [`MAX_REPLICA_ATTEMPT`] in Leader mode, or advancing to the next untried candidate in
-    /// non-Leader modes) so persistent `DataIsNotReady` errors exhaust the round and fall
-    /// through to backoff / cache reload instead of spinning forever.
+    /// Mirrors `client-go`'s `onDataIsNotReady` + `isCandidate`
+    /// (`internal/locate/replica_selector.go:326-335, 507-511`):
+    /// - In `Leader` mode, retries the leader up to [`MAX_REPLICA_ATTEMPT`] (10) attempts before
+    ///   stepping through remaining voters.
+    /// - In non-`Leader` modes, marks `data_is_not_ready` on a non-leader follower and allows one
+    ///   bounded retry (`maxAttempt = 2`, without `FLAG_NOT_ATTEMPTED`, so another matching/tied
+    ///   untried follower still outranks it while a uniquely label-matched follower gets one retry
+    ///   before cascading to non-matching followers and finally the leader).
     // go: client-go locate.replicaSelector.onDataIsNotReady L2
     pub(crate) fn on_data_is_not_ready(&mut self) {
-        self.on_stale_command();
+        self.ensure_replicas();
+        let Some(idx) = self.current_idx else {
+            return;
+        };
+        if self.is_non_leader_mode() {
+            let replica = &mut self.replicas[idx];
+            replica.flags.data_is_not_ready = true;
+            if !replica.is_leader && replica.attempts < 2 {
+                replica.attempted_in_round = false;
+            }
+        } else {
+            self.on_stale_command();
+        }
     }
 }
 
@@ -1724,5 +1742,231 @@ mod tests {
         let fallback = selector.next(|_| Liveness::Reachable).unwrap();
         assert!(fallback.is_fallback && fallback.replica_read);
         assert_ne!(fallback.peer.store_id, 41);
+    }
+
+    // go: client-go locate.replicaSelector.next L2
+    #[test]
+    fn govec_replay_replica_selector_vectors() {
+        let raw = include_str!("../../tests/vectors/client_go_v2/replica_selector.jsonl");
+        let mut selection_count = 0usize;
+        let mut failover_count = 0usize;
+
+        let parse_rr = |s: &str| match s {
+            "leader" => ReplicaReadType::Leader,
+            "follower" => ReplicaReadType::Follower,
+            "mixed" => ReplicaReadType::Mixed,
+            "prefer_leader" => ReplicaReadType::PreferLeader,
+            other => panic!("unknown replica_read_type: {other}"),
+        };
+        let parse_labels = |arr: Option<&Vec<serde_json::Value>>| -> Vec<metapb::StoreLabel> {
+            arr.map(|items| {
+                items
+                    .iter()
+                    .map(|l| metapb::StoreLabel {
+                        key: l["key"].as_str().unwrap().to_owned(),
+                        value: l["value"].as_str().unwrap().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let build_region_and_labels = |v: &serde_json::Value| {
+            let mut peers = Vec::new();
+            let mut leader = None;
+            let mut store_labels: std::collections::HashMap<u64, Vec<metapb::StoreLabel>> =
+                std::collections::HashMap::new();
+            for s in v["stores"].as_array().unwrap() {
+                let p = peer(
+                    s["peer_id"].as_u64().unwrap(),
+                    s["store_id"].as_u64().unwrap(),
+                );
+                if s["is_leader"].as_bool().unwrap() {
+                    leader = Some(p.clone());
+                }
+                peers.push(p);
+                store_labels.insert(
+                    s["store_id"].as_u64().unwrap(),
+                    parse_labels(s.get("labels").and_then(|x| x.as_array())),
+                );
+            }
+            (region_with_peers(peers, leader), store_labels)
+        };
+
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = v["id"].as_str().unwrap();
+            let rr_kind = parse_rr(v["replica_read_type"].as_str().unwrap());
+            let is_read = v["is_read_req"].as_bool().unwrap();
+            let match_labels = parse_labels(v.get("match_labels").and_then(|x| x.as_array()));
+            let rr = ReplicaRead {
+                kind: rr_kind,
+                match_labels,
+            };
+            let (region, store_labels) = build_region_and_labels(&v);
+
+            match v["kind"].as_str().unwrap() {
+                "replica_selection" => {
+                    selection_count += 1;
+                    let expected: std::collections::BTreeSet<(u64, bool)> = v["allowed_targets"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| {
+                            (
+                                t["store_id"].as_u64().unwrap(),
+                                t["replica_read"].as_bool().unwrap(),
+                            )
+                        })
+                        .collect();
+                    let samples = if expected.len() > 1 { 150 } else { 1 };
+                    let mut observed = std::collections::BTreeSet::new();
+                    for _ in 0..samples {
+                        let mut sel =
+                            ReplicaSelector::new_with_mode(region.clone(), is_read, rr.clone());
+                        if sel.needs_store_labels() {
+                            sel.set_store_labels(|sid| {
+                                store_labels.get(&sid).cloned().unwrap_or_default()
+                            });
+                        }
+                        sel.begin_round();
+                        let picked = sel
+                            .next(|_| Liveness::Reachable)
+                            .unwrap_or_else(|| panic!("{id}: expected a selected replica"));
+                        observed.insert((picked.peer.store_id, picked.replica_read));
+                    }
+                    assert_eq!(
+                        observed, expected,
+                        "{id}: selected targets mismatch vs client-go"
+                    );
+                }
+                "replica_failover" => {
+                    failover_count += 1;
+                    let exp_first = (
+                        v["first_attempt"]["store_id"].as_u64().unwrap(),
+                        v["first_attempt"]["replica_read"].as_bool().unwrap(),
+                    );
+                    let exp_second: std::collections::BTreeSet<(u64, bool)> = v["second_allowed"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| {
+                            (
+                                t["store_id"].as_u64().unwrap(),
+                                t["replica_read"].as_bool().unwrap(),
+                            )
+                        })
+                        .collect();
+                    let exp_third = v.get("third_attempt").and_then(|t| {
+                        t.as_object().map(|_| {
+                            (
+                                t["store_id"].as_u64().unwrap(),
+                                t["replica_read"].as_bool().unwrap(),
+                            )
+                        })
+                    });
+                    let errs: Vec<&str> = v["injected_errors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e.as_str().unwrap())
+                        .collect();
+
+                    let samples = if exp_second.len() > 1 { 120 } else { 1 };
+                    let mut seen_second = std::collections::BTreeSet::new();
+
+                    for _ in 0..samples {
+                        let mut sel =
+                            ReplicaSelector::new_with_mode(region.clone(), is_read, rr.clone());
+                        if sel.needs_store_labels() {
+                            sel.set_store_labels(|sid| {
+                                store_labels.get(&sid).cloned().unwrap_or_default()
+                            });
+                        }
+                        sel.begin_round();
+                        let first = sel.next(|_| Liveness::Reachable).unwrap();
+                        assert_eq!(
+                            (first.peer.store_id, first.replica_read),
+                            exp_first,
+                            "{id}: first attempt mismatch"
+                        );
+
+                        let apply_err = |sel: &mut ReplicaSelector, err_name: &str| match err_name {
+                            "not_leader_hint_42" => {
+                                sel.on_not_leader();
+                                assert!(sel.switch_to_leader_mode_with_hint(&peer(102, 42)));
+                            }
+                            "not_leader_hint_43" => {
+                                sel.on_not_leader();
+                                assert!(sel.switch_to_leader_mode_with_hint(&peer(103, 43)));
+                            }
+                            "not_leader_nil" => {
+                                sel.on_not_leader();
+                            }
+                            "deadline_exceeded" => {
+                                sel.on_read_timeout();
+                            }
+                            "region_not_found" => {
+                                assert!(
+                                    sel.can_retry_leader_on_follower_error(|_| Liveness::Reachable)
+                                );
+                                sel.switch_to_leader_mode();
+                            }
+                            "flashback_in_progress" => {
+                                assert!(sel.can_retry_leader_on_flashback(|_| Liveness::Reachable));
+                                sel.switch_to_leader_mode();
+                            }
+                            "data_is_not_ready" => {
+                                sel.on_data_is_not_ready();
+                            }
+                            other => panic!("{id}: unknown injected error {other}"),
+                        };
+
+                        apply_err(&mut sel, errs[0]);
+                        let second = sel.next(|_| Liveness::Reachable).unwrap();
+                        seen_second.insert((second.peer.store_id, second.replica_read));
+
+                        if let Some(exp3) = exp_third {
+                            apply_err(&mut sel, errs[1]);
+                            let third = sel.next(|_| Liveness::Reachable).unwrap();
+                            assert_eq!(
+                                (third.peer.store_id, third.replica_read),
+                                exp3,
+                                "{id}: third attempt mismatch"
+                            );
+                        }
+                    }
+
+                    // Documented differences (specs/locate/spec.md §8):
+                    // 1. When follower NotLeader carries a leader hint, client-go's
+                    //    `nextForReplicaReadLeader` does not clear the sticky `req.ReplicaRead =
+                    //    true` left by attempt 1, whereas client-rust freshly computes
+                    //    `replica_read = false` when retrying the hinted leader.
+                    // 2. Outside deadline failover, Leader-mode follower fallback scans voters
+                    //    deterministically in region peer order rather than randomly among tied
+                    //    followers; the selected peer must be in client-go's allowed set.
+                    if id == "follower_not_leader_hint_43_switches_to_leader_mode" {
+                        assert_eq!(
+                            seen_second,
+                            std::collections::BTreeSet::from([(43, false)]),
+                            "{id}: expected hinted leader 43 with fresh replica_read=false"
+                        );
+                    } else if id == "leader_not_leader_nil_tries_follower" {
+                        assert!(!seen_second.is_empty());
+                        assert!(
+                            seen_second.is_subset(&exp_second),
+                            "{id}: observed {seen_second:?} not subset of client-go {exp_second:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            seen_second, exp_second,
+                            "{id}: second attempt mismatch vs client-go"
+                        );
+                    }
+                }
+                other => panic!("unexpected vector kind: {other}"),
+            }
+        }
+        assert_eq!(selection_count, 17, "expected 17 replica_selection vectors");
+        assert_eq!(failover_count, 9, "expected 9 replica_failover vectors");
     }
 }
