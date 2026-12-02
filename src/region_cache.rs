@@ -237,10 +237,18 @@ impl CachedRegion {
                 })
                 .collect()
         };
+        // go: client-go locate.newRegion L1
+        // Mirror `internal/locate/region_cache.go:426-428`: a region with PD-reported
+        // `down_peers` must expire after its remaining TTL instead of sliding forward forever.
+        let initial_flags = if region.has_down_peers() {
+            NEED_EXPIRE_AFTER_TTL
+        } else {
+            0
+        };
         Self {
             region,
             ttl_ms: AtomicI64::new(ttl_ms),
-            sync_flags: AtomicU32::new(0),
+            sync_flags: AtomicU32::new(initial_flags),
             store_tracks,
         }
     }
@@ -5608,5 +5616,51 @@ mod test {
                 ..
             }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_region_with_down_peers_freezes_ttl_and_expires() {
+        use super::RegionCacheConfig;
+        use std::time::Duration;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let config = RegionCacheConfig {
+            ttl: Duration::from_secs(600),
+            jitter: Duration::ZERO,
+            gc_interval: Duration::from_secs(3600),
+            gc_limit: 50,
+            store_refresh_interval: Duration::from_secs(3600),
+        };
+        let cache = RegionCache::with_config(pd, config);
+        cache.shutdown();
+
+        let healthy = region(1, vec![], vec![b'm']);
+        let with_down = region(2, vec![b'm'], vec![]).with_down_peers(true);
+        cache.add_region(healthy.clone()).await;
+        cache.add_region(with_down.clone()).await;
+
+        // At t = 400s, active lookups slide the healthy region's TTL forward to 1000s,
+        // while the down-peers region has NEED_EXPIRE_AFTER_TTL set so its TTL stays at 600s.
+        tokio::time::advance(Duration::from_secs(400)).await;
+        assert!(cache
+            .get_cached_region_by_ver_id(&healthy.ver_id())
+            .await
+            .is_some());
+        assert!(cache
+            .get_cached_region_by_ver_id(&with_down.ver_id())
+            .await
+            .is_some());
+
+        // At t = 650s (> 600s initial TTL, < 1000s slid TTL): healthy is still valid,
+        // down-peers region has expired.
+        tokio::time::advance(Duration::from_secs(250)).await;
+        assert!(cache
+            .get_cached_region_by_ver_id(&healthy.ver_id())
+            .await
+            .is_some());
+        assert!(cache
+            .get_cached_region_by_ver_id(&with_down.ver_id())
+            .await
+            .is_none());
     }
 }

@@ -2828,9 +2828,16 @@ mod tests {
         ))
     }
 
-    fn stale_command() -> crate::proto::errorpb::Error {
+    fn region_not_initialized() -> crate::proto::errorpb::Error {
         crate::proto::errorpb::Error {
-            stale_command: Some(crate::proto::errorpb::StaleCommand::default()),
+            region_not_initialized: Some(crate::proto::errorpb::RegionNotInitialized::default()),
+            ..Default::default()
+        }
+    }
+
+    fn region_not_found() -> crate::proto::errorpb::Error {
+        crate::proto::errorpb::Error {
+            region_not_found: Some(crate::proto::errorpb::RegionNotFound::default()),
             ..Default::default()
         }
     }
@@ -2854,7 +2861,7 @@ mod tests {
                 let n = gets_cloned.fetch_add(1, Ordering::SeqCst);
                 let resp = if n < 15 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(stale_command()),
+                        region_error: Some(region_not_initialized()),
                         ..Default::default()
                     }
                 } else {
@@ -2916,7 +2923,7 @@ mod tests {
                 {
                     let resp = if checks_cloned.fetch_add(1, Ordering::SeqCst) < 15 {
                         kvrpcpb::CheckTxnStatusResponse {
-                            region_error: Some(stale_command()),
+                            region_error: Some(region_not_initialized()),
                             ..Default::default()
                         }
                     } else {
@@ -3044,7 +3051,7 @@ mod tests {
                     .is_some()
                 {
                     Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
-                        region_error: Some(stale_command()),
+                        region_error: Some(region_not_initialized()),
                         ..Default::default()
                     }) as Box<dyn Any>)
                 } else {
@@ -3060,8 +3067,8 @@ mod tests {
         );
         let start = tokio::time::Instant::now();
         assert!(txn.get(b"k".to_vec()).await.is_err());
-        // The budget's 20 s plus at most one last staleCommand step (1 s); a separate budget
-        // for the resolution would have added another 20 s.
+        // The budget's 20 s plus at most one last regionNotInitialized step (1 s); a separate
+        // budget for the resolution would have added another 20 s.
         assert!(
             start.elapsed() < Duration::from_secs(21),
             "{:?}",
@@ -3165,7 +3172,7 @@ mod tests {
                     *n += 1;
                     let resp = if *n <= 22 {
                         kvrpcpb::CheckTxnStatusResponse {
-                            region_error: Some(stale_command()),
+                            region_error: Some(region_not_initialized()),
                             ..Default::default()
                         }
                     } else {
@@ -3219,7 +3226,7 @@ mod tests {
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |_: &dyn Any| {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(stale_command()),
+                    region_error: Some(region_not_initialized()),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
@@ -3232,10 +3239,10 @@ mod tests {
         );
         match txn.get(b"k".to_vec()).await {
             Err(crate::Error::BackoffExhausted { kind, last }) => {
-                assert_eq!(kind, crate::metrics::BackoffType::StaleCommand);
-                assert_eq!(kind.go_config(), "staleCommand");
+                assert_eq!(kind, crate::metrics::BackoffType::RegionNotInitialized);
+                assert_eq!(kind.go_config(), "regionNotInitialized");
                 assert!(
-                    matches!(*last, crate::Error::RegionError(ref e) if e.stale_command.is_some()),
+                    matches!(*last, crate::Error::RegionError(ref e) if e.region_not_initialized.is_some()),
                     "{last:?}"
                 );
             }
@@ -3344,7 +3351,7 @@ mod tests {
                 deadlines.push(deadline_ms(&req.context));
                 let resp = if deadlines.len() == 1 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(stale_command()),
+                        region_error: Some(region_not_found()),
                         ..Default::default()
                     }
                 } else {
@@ -3386,7 +3393,7 @@ mod tests {
                 let resp =
                     if req.keys == vec![vec![5u8]] && failed.fetch_add(1, Ordering::SeqCst) == 0 {
                         kvrpcpb::BatchGetResponse {
-                            region_error: Some(stale_command()),
+                            region_error: Some(region_not_found()),
                             ..Default::default()
                         }
                     } else {
@@ -3503,7 +3510,7 @@ mod tests {
                 let _ = req.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
                 let resp = if calls_cloned.fetch_add(1, Ordering::SeqCst) == 0 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(stale_command()),
+                        region_error: Some(region_not_initialized()),
                         ..Default::default()
                     }
                 } else {
@@ -3528,7 +3535,7 @@ mod tests {
         assert!(records.iter().any(|r| {
             r.level == log::Level::Debug
                 && r.message == "retry later"
-                && r.kv("type") == Some("staleCommand")
+                && r.kv("type") == Some("regionNotInitialized")
                 && r.kv("txnStartTS") == Some("9001")
         }));
 

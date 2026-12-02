@@ -433,7 +433,8 @@ fn regions_from_pb_regions(regions: Vec<pdpb::Region>) -> Vec<RegionWithLeader> 
         .filter_map(|r| {
             let region = r.region?;
             let leader = normalize_leader(r.leader);
-            Some(RegionWithLeader::new(region, leader))
+            let has_down_peers = !r.down_peers.is_empty();
+            Some(RegionWithLeader::new(region, leader).with_down_peers(has_down_peers))
         })
         .collect()
 }
@@ -461,10 +462,11 @@ fn region_from_response(
     err: impl FnOnce() -> Error,
 ) -> Result<RegionWithLeader> {
     let region = resp.region.take().ok_or_else(err)?;
-    Ok(RegionWithLeader::new(
-        region,
-        normalize_leader(resp.leader.take()),
-    ))
+    let has_down_peers = !resp.down_peers.is_empty();
+    Ok(
+        RegionWithLeader::new(region, normalize_leader(resp.leader.take()))
+            .with_down_peers(has_down_peers),
+    )
 }
 
 // A node-like thing that can be connected to.

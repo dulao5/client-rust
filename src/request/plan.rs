@@ -964,6 +964,7 @@ where
                 // In-round candidate failover (`region_request.go:937-939`, `sendTimes > 0`).
                 plan.mark_retry_request();
             }
+            let attempt_start = tokio::time::Instant::now();
             let attempt = Self::execute_candidate(
                 pd_client,
                 plan,
@@ -974,6 +975,7 @@ where
             )
             .await;
             if !matches!(attempt, CandidateAttempt::MapRegionToStoreError(_)) {
+                selector.record_attempt_duration(attempt_start.elapsed());
                 dispatched_in_round += 1;
             }
             match attempt {
@@ -1171,6 +1173,26 @@ where
                     // backing off (client-go `onServerIsBusy` + `canFastRetry`,
                     // `replica_selector.go:534-578`).
                     last_server_busy_response = Some(response);
+                }
+                CandidateAttempt::Response(response)
+                    if response
+                        .region_error
+                        .as_ref()
+                        .is_some_and(|err| err.stale_command.is_some()) =>
+                {
+                    // go: client-go locate.RegionRequestSender.onRegionError L2
+                    // client-go `region_request.go:1969-1981`: with a replica selector active,
+                    // `StaleCommand` neither sleeps nor invalidates the cached region; retry in
+                    // place via `ReplicaSelector::on_stale_command()` (leader up to
+                    // `MAX_REPLICA_ATTEMPT = 10` and `MAX_REPLICA_ATTEMPT_TIME = 50s`, then
+                    // remaining voters; or next untried peer in non-Leader modes), falling
+                    // through to round exhaustion + backoff if `StaleCommand` persists.
+                    if let Some(region_err) = response.region_error {
+                        metrics::region_error(&region_err, target.peer.store_id);
+                        last_routing_error = Some(Error::RegionError(Box::new(region_err)));
+                    }
+                    selector.on_stale_command();
+                    continue;
                 }
                 CandidateAttempt::Response(response)
                     if response
@@ -8081,13 +8103,16 @@ mod test {
             //   except in-place `epoch_not_match_with_current_regions`), Go's caller performs one
             //   `BoRegionMiss` outside `SendReqCtx`; `RetryableMultiRegion` owns that caller retry loop.
             // - `not_leader_with_hint` charges 1 `regionMiss` step without sleeping (0 ms) to bound
-            //   hint loops, and `stale_command` in `RetryableMultiRegion` uses `staleCommand` (2 ms).
+            //   hint loops.
             if !exp_go_backoff_times.is_empty() {
                 assert_eq!(
                     actual_backoff_times, exp_go_backoff_times,
                     "vector {id}: backoff_times mismatch"
                 );
-            } else if id == "epoch_not_match_with_current_regions" || id == "data_is_not_ready" {
+            } else if id == "epoch_not_match_with_current_regions"
+                || id == "data_is_not_ready"
+                || id == "stale_command"
+            {
                 assert!(
                     actual_backoff_times.is_empty(),
                     "vector {id}: expected 0 backoffs, got {actual_backoff_times:?}"
@@ -8105,17 +8130,6 @@ mod test {
                     actual_backoff_times,
                     std::collections::BTreeMap::from([("regionMiss".to_owned(), 1)]),
                     "vector {id}: leader hint charges bounded regionMiss step without sleeping"
-                );
-            } else if id == "stale_command" {
-                assert_eq!(
-                    actual_backoff_times,
-                    std::collections::BTreeMap::from([("staleCommand".to_owned(), 1)]),
-                    "vector {id}: stale_command uses BoStaleCmd in RetryableMultiRegion"
-                );
-                assert_eq!(
-                    elapsed,
-                    Duration::from_millis(2),
-                    "vector {id}: staleCommand first sleep"
                 );
             } else {
                 assert!(
@@ -8254,6 +8268,96 @@ mod test {
                 } if matches!(**last, Error::RegionError(ref re) if re.data_is_not_ready.is_some())
             ),
             "expected scanner BackoffExhausted(RegionMiss, DataIsNotReady), got {scan_err:?}"
+        );
+        let scan_attempts = attempts.load(Ordering::SeqCst);
+        assert!(
+            (10..=100).contains(&scan_attempts),
+            "expected bounded scanner retry count, got {scan_attempts}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_stale_command_retries_in_place_and_terminates_cleanly() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+            attempts_hook.fetch_add(1, Ordering::SeqCst);
+            let region_error = Some(errorpb::Error {
+                stale_command: Some(errorpb::StaleCommand {}),
+                ..Default::default()
+            });
+            if req.is::<kvrpcpb::GetRequest>() {
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    region_error,
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>);
+            }
+            if req.is::<kvrpcpb::ScanRequest>() {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error,
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>);
+            }
+            panic!("unexpected request in persistent_stale_command_retries_in_place_and_terminates_cleanly");
+        });
+        let pd_client =
+            PlanCachePdClient::new(vec![multi_peer_region(1, vec![], vec![], 1, &[41, 42])], kv);
+
+        // 1. RetryableMultiRegion exhausts cleanly after bounded in-place leader retries.
+        let req = kvrpcpb::GetRequest {
+            key: b"a".to_vec(),
+            version: 100,
+            ..Default::default()
+        };
+        let err = crate::request::PlanBuilder::new(pd_client.clone(), Keyspace::Disable, req)
+            .retry_multi_region(Backoff::time_budget(20).start())
+            .merge(CollectSingle)
+            .plan()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::RegionMiss,
+                    ref last,
+                } if matches!(**last, Error::RegionError(ref re) if re.stale_command.is_some())
+            ),
+            "expected BackoffExhausted(RegionMiss, StaleCommand), got {err:?}"
+        );
+        let plan_attempts = attempts.swap(0, Ordering::SeqCst);
+        assert!(
+            (10..=100).contains(&plan_attempts),
+            "expected bounded retry count, got {plan_attempts}"
+        );
+
+        // 2. KVScanner exhausts cleanly after bounded in-place leader retries.
+        let txn = crate::Transaction::new(
+            crate::Timestamp::from_version(100),
+            pd_client,
+            crate::TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(crate::RetryOptions::new(
+                    Backoff::time_budget(20),
+                    Backoff::no_backoff(),
+                )),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (b"a".to_vec()..b"z".to_vec()).into(),
+            crate::ScanOptions::default(),
+        );
+        let scan_err = scanner.next().await.unwrap_err();
+        assert!(
+            matches!(
+                scan_err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::RegionMiss,
+                    ref last,
+                } if matches!(**last, Error::RegionError(ref re) if re.stale_command.is_some())
+            ),
+            "expected scanner BackoffExhausted(RegionMiss, StaleCommand), got {scan_err:?}"
         );
         let scan_attempts = attempts.load(Ordering::SeqCst);
         assert!(

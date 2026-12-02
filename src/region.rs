@@ -34,6 +34,7 @@ pub struct RegionVerId {
 pub struct RegionWithLeader {
     pub region: Arc<metapb::Region>,
     pub leader: Option<metapb::Peer>,
+    has_down_peers: bool,
 }
 
 impl Eq for RegionWithLeader {}
@@ -44,7 +45,20 @@ impl RegionWithLeader {
         Self {
             region: region.into(),
             leader,
+            has_down_peers: false,
         }
+    }
+
+    /// Record whether PD reported any `down_peers` for this region
+    /// (`client-go` `newRegion`, `internal/locate/region_cache.go:426-428`).
+    pub fn with_down_peers(mut self, has_down_peers: bool) -> Self {
+        self.has_down_peers = has_down_peers;
+        self
+    }
+
+    /// Returns `true` when PD reported at least one down peer for this region.
+    pub fn has_down_peers(&self) -> bool {
+        self.has_down_peers
     }
 
     /// Update the cached leader peer without reallocating the underlying [`metapb::Region`].

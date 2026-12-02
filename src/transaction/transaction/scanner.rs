@@ -996,7 +996,9 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 )
                 .plan();
 
+            let attempt_start = tokio::time::Instant::now();
             let result = plan.execute().await;
+            selector.record_attempt_duration(attempt_start.elapsed());
             dispatched_in_round += 1;
             let sent_with_read_timeout = plan.sent_with_read_timeout();
             plan.clear_last_read_timeout();
@@ -1155,6 +1157,19 @@ impl<PdC: PdClient> KVScanner<PdC> {
                                 .map_or(0, |busy| busy.estimated_wait_ms);
                             selector.on_server_is_busy(wait_ms);
                             last_server_busy = Some((region_store, region_error, target));
+                            continue;
+                        }
+                        if region_error.stale_command.is_some() {
+                            // go: client-go locate.RegionRequestSender.onRegionError L2
+                            // Retry `StaleCommand` in place with 0 ms backoff while bounded by
+                            // `ReplicaSelector::on_stale_command()` (`region_request.go:1969-1981`).
+                            crate::metrics::region_error(&region_error, target.peer.store_id);
+                            last_routing_error = Some((
+                                candidate_region,
+                                Error::RegionError(Box::new(region_error)),
+                                false,
+                            ));
+                            selector.on_stale_command();
                             continue;
                         }
                         if region_error.data_is_not_ready.is_some() {
