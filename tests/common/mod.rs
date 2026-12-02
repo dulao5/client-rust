@@ -143,13 +143,24 @@ async fn cleanup_all_locks(client: &TransactionClient) {
         async_commit_only: false,
         ..Default::default()
     };
-    for _ in 0..30 {
+    for attempt in 0..30 {
         let safepoint = client.current_timestamp().await.unwrap();
-        client.cleanup_locks(.., &safepoint, options).await.unwrap();
+        if let Err(err) = client.cleanup_locks(.., &safepoint, options).await {
+            if attempt + 1 < 30 {
+                warn!("cleanup_all_locks retry {attempt} after transient error: {err}");
+                sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            panic!("cleanup_all_locks failed after retries: {err}");
+        }
         let ts = client.current_timestamp().await.unwrap();
-        let locks = client.scan_locks(&ts, .., 1024).await.unwrap();
-        if locks.is_empty() {
-            return;
+        match client.scan_locks(&ts, .., 1024).await {
+            Ok(locks) if locks.is_empty() => return,
+            Ok(_) => {}
+            Err(err) if attempt + 1 < 30 => {
+                warn!("cleanup_all_locks scan_locks retry {attempt} after transient error: {err}");
+            }
+            Err(err) => panic!("cleanup_all_locks scan_locks failed after retries: {err}"),
         }
         sleep(Duration::from_millis(500)).await;
     }

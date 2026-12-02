@@ -1898,6 +1898,88 @@ mod tests {
         assert_eq!(expand_shared_lock(plain.clone()), vec![plain]);
     }
 
+    // go: client-go txnlock.LockResolver.resolveLocks L2
+    //
+    // Verifies `resolve_locks_impl` refuses a `SharedLock` wrapper before dispatching any
+    // TiKV RPC, while resolving an extracted `SharedPessimisticLock` member normally.
+    #[tokio::test]
+    #[serial]
+    async fn resolve_locks_impl_refuses_shared_lock_wrapper_and_resolves_member() {
+        let member = kvrpcpb::LockInfo {
+            key: vec![2],
+            primary_lock: vec![1],
+            lock_version: 8,
+            lock_ttl: 100,
+            lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+            ..Default::default()
+        };
+        let wrapper = kvrpcpb::LockInfo {
+            key: vec![2],
+            lock_type: kvrpcpb::Op::SharedLock as i32,
+            shared_lock_infos: vec![member.clone()],
+            ..Default::default()
+        };
+
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let dispatched_hook = dispatched.clone();
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                dispatched_hook.fetch_add(1, Ordering::SeqCst);
+                if let Some(req) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                    assert_eq!(req.lock_ts, 8);
+                    assert_eq!(req.primary_key, vec![1]);
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 0,
+                        lock_ttl: 0,
+                        action: kvrpcpb::Action::TtlExpireRollback as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::PessimisticRollbackRequest>() {
+                    assert_eq!(req.start_version, 8);
+                    assert_eq!(req.keys, vec![vec![2]]);
+                    return Ok(
+                        Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>
+                    );
+                }
+                panic!("unexpected request type: {:?}", req.type_id());
+            },
+        )));
+
+        // Direct wrapper resolution must fail immediately with zero RPCs dispatched.
+        let err = resolve_locks_impl(
+            vec![wrapper],
+            Timestamp::from_version(20),
+            client.clone(),
+            Keyspace::Disable,
+            false,
+            false,
+            DEFAULT_REGION_BACKOFF,
+        )
+        .await
+        .expect_err("shared lock wrapper must be rejected by resolve_locks_impl");
+        assert!(
+            err.to_string().contains("shared lock"),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+
+        // Resolving the extracted `SharedPessimisticLock` member succeeds normally.
+        let res = resolve_locks_impl(
+            vec![member],
+            Timestamp::from_version(20),
+            client,
+            Keyspace::Disable,
+            false,
+            false,
+            DEFAULT_REGION_BACKOFF,
+        )
+        .await
+        .expect("extracted SharedPessimisticLock member must resolve cleanly");
+        assert!(res.live.is_empty());
+        assert!(dispatched.load(Ordering::SeqCst) >= 2);
+    }
+
     /// The read's view of `CheckTxnStatus` (lock_resolver.go:624-639), for a read at 10 meeting
     /// a lock of transaction 1 (TTL not expired under the mock PD clock):
     /// (commit_version, lock_ttl, action) → (live, ignorable, accessible, ResolveLock sent).
