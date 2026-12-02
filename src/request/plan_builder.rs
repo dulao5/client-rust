@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::plan::PreserveShard;
+use super::plan::{PreserveShard, PrewriteLockMode};
 use super::Keyspace;
 use crate::backoff::Backoff;
 use crate::backoff::DEFAULT_REGION_BACKOFF;
@@ -149,16 +149,16 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 keyspace,
                 read_hints: None,
                 lite: false,
-                optimistic_prewrite: false,
+                prewrite_mode: PrewriteLockMode::None,
             },
             phantom: PhantomData,
         }
     }
 
     /// [`resolve_lock`](PlanBuilder::resolve_lock) for an optimistic `Prewrite` (client-go
-    /// `actionPrewrite.handleSingleBatch`, `txnkv/transaction/prewrite.go:443-499`): returns
-    /// `WriteConflict` immediately if any encountered lock (plain or shared-lock member) has
-    /// `lock_version > start_ts` instead of waiting on its TTL.
+    /// `actionPrewrite.handleSingleBatch`, `txnkv/transaction/prewrite.go:443-499`): expands
+    /// `shared_lock_infos` and returns `WriteConflict` immediately if any encountered lock
+    /// (plain or shared-lock member) has `lock_version > start_ts` instead of waiting on TTL.
     pub fn resolve_lock_for_optimistic_prewrite(
         self,
         timestamp: Timestamp,
@@ -169,7 +169,25 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P::Result: HasLocks,
     {
         let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
-        builder.plan.optimistic_prewrite = true;
+        builder.plan.prewrite_mode = PrewriteLockMode::Optimistic;
+        builder
+    }
+
+    /// [`resolve_lock`](PlanBuilder::resolve_lock) for a pessimistic `Prewrite` (client-go
+    /// `actionPrewrite.handleSingleBatch`, `txnkv/transaction/prewrite.go:443-467`): expands
+    /// `shared_lock_infos` into member locks before resolution without the optimistic
+    /// early-`WriteConflict` exit.
+    pub fn resolve_lock_for_pessimistic_prewrite(
+        self,
+        timestamp: Timestamp,
+        backoff: Backoff,
+        keyspace: Keyspace,
+    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+    where
+        P::Result: HasLocks,
+    {
+        let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
+        builder.plan.prewrite_mode = PrewriteLockMode::Pessimistic;
         builder
     }
 

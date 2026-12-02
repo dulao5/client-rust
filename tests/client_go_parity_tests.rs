@@ -2,8 +2,8 @@
 //
 // Real-cluster integration test suites mirroring `client-go/integration_tests/`
 // (`snapshot_test.go`, `scan_test.go`, `split_test.go`, `safepoint_test.go`,
-// `isolation_test.go`, `lock_test.go`).
-// See `specs/testing/spec.md` §3-§6 for the traceability matrix and known differences.
+// `isolation_test.go`, `lock_test.go`, `1pc_test.go`, `async_commit_test.go`, `2pc_test.go`).
+// See `specs/testing/spec.md` §3-§7 for the traceability matrix and known differences.
 
 #![cfg(feature = "integration-tests")]
 #![allow(clippy::result_large_err)]
@@ -1769,5 +1769,652 @@ async fn txn_lock_prewrite_encounters_larger_ts_and_batch_resolve() -> Result<()
         delete_keys(&client, &[k_ac_lo, k_ac_hi]).await?;
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// Suite 7: One-Phase Commit (`client-go/integration_tests/1pc_test.go`)
+// ============================================================================
+
+// go: client-go integration_tests.Test1PC L2
+// go: client-go integration_tests.Test1PCIsolation L2
+// go: client-go integration_tests.Test1PCDisallowMultiRegion L2
+// go: client-go integration_tests.Test1PCLinearizability L2
+//
+// Exercises single-region 1PC commits (verified to bypass `commit_secondary`), MVCC
+// overwrite visibility at `commit_ts` vs `commit_ts - 1`, 1PC Snapshot Isolation,
+// linearizability (`t2` committing before `t1` gets a smaller `commit_ts`), and transparent
+// fallback from 1PC to 2PC across a live PD region split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_one_pc_basic_isolation_and_multi_region_fallback() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    let client = new_client().await?;
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("cg_1pc_{run_id}");
+    defer!({
+        fail::remove("before-commit-secondary");
+    });
+
+    // 1. Single-region 1PC multi-key commit + MVCC overwrite (`Test1PC`).
+    //    Enable `before-commit-secondary = return(0)` to prove true 1PC does not invoke
+    //    `commit_secondary` and leaves 0 locks immediately upon return.
+    let k1 = format!("{prefix}_a_k1").into_bytes();
+    let k2 = format!("{prefix}_a_k2").into_bytes();
+    let k3 = format!("{prefix}_a_k3").into_bytes();
+    // Ensure k1..k3 live in one region (no split between them).
+    let r_k1 = ctl::find_region_for_txn_key(&k1).await?;
+    let r_k3 = ctl::find_region_for_txn_key(&k3).await?;
+    assert_eq!(
+        r_k1.id, r_k3.id,
+        "single-region 1PC keys must share one region"
+    );
+
+    fail::cfg("before-commit-secondary", "return(0)").unwrap();
+    let mut txn = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    let start_ts = txn.start_timestamp().version();
+    txn.put(k1.clone(), b"v1".to_vec()).await?;
+    txn.put(k2.clone(), b"v2".to_vec()).await?;
+    txn.put(k3.clone(), b"v3".to_vec()).await?;
+    let commit_ts = txn
+        .commit()
+        .await?
+        .expect("1PC commit must return commit_ts");
+    assert!(commit_ts.version() > start_ts);
+
+    // True 1PC leaves 0 locks immediately even while `before-commit-secondary = return(0)`.
+    let ts_now = client.current_timestamp().await?;
+    assert!(
+        client
+            .scan_locks(&ts_now, k1.clone()..=k3.clone(), 64)
+            .await?
+            .is_empty(),
+        "single-region 1PC must not leave uncommitted secondary locks"
+    );
+    fail::remove("before-commit-secondary");
+
+    // Atomic visibility at `commit_ts` vs absence at `commit_ts - 1`.
+    let mut snap_at = client.snapshot(commit_ts.clone(), TransactionOptions::new_optimistic());
+    assert_eq!(snap_at.get(k1.clone()).await?, Some(b"v1".to_vec()));
+    assert_eq!(snap_at.get(k2.clone()).await?, Some(b"v2".to_vec()));
+    assert_eq!(snap_at.get(k3.clone()).await?, Some(b"v3".to_vec()));
+
+    let mut snap_before = client.snapshot(
+        Timestamp::from_version(commit_ts.version() - 1),
+        TransactionOptions::new_optimistic(),
+    );
+    assert_eq!(snap_before.get(k1.clone()).await?, None);
+    assert_eq!(snap_before.get(k2.clone()).await?, None);
+    assert_eq!(snap_before.get(k3.clone()).await?, None);
+
+    // Overwrite `k3` via 1PC and verify both old and new MVCC versions.
+    let mut ov = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    ov.put(k3.clone(), b"v3_new".to_vec()).await?;
+    let ov_ts = ov
+        .commit()
+        .await?
+        .expect("1PC overwrite must return commit_ts");
+    assert!(ov_ts.version() > commit_ts.version());
+    assert_eq!(
+        client
+            .snapshot(ov_ts.clone(), TransactionOptions::new_optimistic())
+            .get(k3.clone())
+            .await?,
+        Some(b"v3_new".to_vec())
+    );
+    assert_eq!(
+        client
+            .snapshot(
+                Timestamp::from_version(ov_ts.version() - 1),
+                TransactionOptions::new_optimistic()
+            )
+            .get(k3.clone())
+            .await?,
+        Some(b"v3".to_vec())
+    );
+
+    // 2. 1PC Snapshot Isolation (`Test1PCIsolation`).
+    let k_iso = format!("{prefix}_b_iso").into_bytes();
+    let mut seed = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    seed.put(k_iso.clone(), b"iso_v1".to_vec()).await?;
+    seed.commit().await?;
+
+    let mut t_write = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    t_write.put(k_iso.clone(), b"iso_v2".to_vec()).await?;
+    for _ in 0..10 {
+        let _ = client.current_timestamp().await?;
+    }
+    let mut t_read = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    assert_eq!(t_read.get(k_iso.clone()).await?, Some(b"iso_v1".to_vec()));
+
+    let write_cts = t_write
+        .commit()
+        .await?
+        .expect("1PC write commit must return commit_ts");
+    // `t_read` started before `t_write` committed and must keep seeing `iso_v1`.
+    assert_eq!(t_read.get(k_iso.clone()).await?, Some(b"iso_v1".to_vec()));
+    t_read.rollback().await?;
+    assert_eq!(
+        client
+            .snapshot(write_cts.clone(), TransactionOptions::new_optimistic())
+            .get(k_iso.clone())
+            .await?,
+        Some(b"iso_v2".to_vec())
+    );
+    assert_eq!(
+        client
+            .snapshot(
+                Timestamp::from_version(write_cts.version() - 1),
+                TransactionOptions::new_optimistic()
+            )
+            .get(k_iso.clone())
+            .await?,
+        Some(b"iso_v1".to_vec())
+    );
+
+    // 3. 1PC Linearizability (`Test1PCLinearizability`): `t2` commits before `t1` -> `cts2 < cts1`.
+    let k_lin1 = format!("{prefix}_c_lin1").into_bytes();
+    let k_lin2 = format!("{prefix}_c_lin2").into_bytes();
+    let mut t1 = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    let mut t2 = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    t1.put(k_lin1.clone(), b"l1".to_vec()).await?;
+    t2.put(k_lin2.clone(), b"l2".to_vec()).await?;
+    let cts2 = t2.commit().await?.unwrap().version();
+    let cts1 = t1.commit().await?.unwrap().version();
+    assert!(
+        cts2 < cts1,
+        "expected t2 commit_ts ({cts2}) < t1 commit_ts ({cts1})"
+    );
+
+    // 4. Multi-region 1PC fallback (`Test1PCDisallowMultiRegion`):
+    //    Split live between `k_mr_lo` and `k_mr_hi`; `try_one_pc()` must disable 1PC on both
+    //    shards and commit cleanly via 2PC.
+    let k_mr_lo = format!("{prefix}_d_mr_a").into_bytes();
+    let split_mid = format!("{prefix}_d_mr_m").into_bytes();
+    let k_mr_hi = format!("{prefix}_d_mr_z").into_bytes();
+    let reg_before = ctl::find_region_for_txn_key(&split_mid).await?;
+    let reg_after = ctl::split_region_at_txn_key(&split_mid).await?;
+    assert!(reg_after.id != reg_before.id || reg_after.version > reg_before.version);
+    assert_ne!(
+        ctl::find_region_for_txn_key(&k_mr_lo).await?.id,
+        ctl::find_region_for_txn_key(&k_mr_hi).await?.id
+    );
+
+    let mut mr = client
+        .begin_with_options(TransactionOptions::new_optimistic().try_one_pc())
+        .await?;
+    let mr_start = mr.start_timestamp().version();
+    mr.put(k_mr_lo.clone(), b"mr_lo".to_vec()).await?;
+    mr.put(k_mr_hi.clone(), b"mr_hi".to_vec()).await?;
+    let mr_cts = mr
+        .commit()
+        .await?
+        .expect("multi-region 1PC fallback must commit");
+    assert!(mr_cts.version() > mr_start);
+    wait_for_no_locks(&client, k_mr_lo.clone()..=k_mr_hi.clone()).await?;
+
+    let mut mr_snap = client.snapshot(mr_cts.clone(), TransactionOptions::new_optimistic());
+    assert_eq!(mr_snap.get(k_mr_lo.clone()).await?, Some(b"mr_lo".to_vec()));
+    assert_eq!(mr_snap.get(k_mr_hi.clone()).await?, Some(b"mr_hi".to_vec()));
+    let mut mr_before = client.snapshot(
+        Timestamp::from_version(mr_cts.version() - 1),
+        TransactionOptions::new_optimistic(),
+    );
+    assert_eq!(mr_before.get(k_mr_lo.clone()).await?, None);
+    assert_eq!(mr_before.get(k_mr_hi.clone()).await?, None);
+
+    delete_keys(
+        &client,
+        &[k1, k2, k3, k_iso, k_lin1, k_lin2, k_mr_lo, k_mr_hi],
+    )
+    .await?;
+    Ok(())
+}
+
+// ============================================================================
+// Suite 8: Async Commit (`client-go/integration_tests/async_commit_test.go`)
+// ============================================================================
+
+// go: client-go integration_tests.TestRepeatableRead L2
+// go: client-go integration_tests.TestAsyncCommitLinearizability L2
+// go: client-go integration_tests.TestPessimisticTxnResolveAsyncCommitLock L2
+//
+// Verifies repeatable read under async commit (both optimistic and pessimistic), async-commit
+// linearizability (`t2` committing before `t1` gets smaller `commit_ts`), and a pessimistic
+// transaction resolving an expired multi-region async-commit lock via `get_for_update`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_async_commit_repeatable_read_and_multi_region() -> Result<()> {
+    init().await?;
+    let _scenario = FailScenario::setup();
+    let client = new_client().await?;
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("cg_ac_{run_id}");
+    defer!({
+        fail::remove("after-prewrite");
+    });
+
+    // 1. Repeatable read for both optimistic and pessimistic async-commit transactions.
+    for is_pessimistic in [false, true] {
+        let k = format!("{prefix}_rr_{is_pessimistic}").into_bytes();
+        let mut seed = client
+            .begin_with_options(TransactionOptions::new_optimistic().use_async_commit())
+            .await?;
+        seed.put(k.clone(), b"v1".to_vec()).await?;
+        seed.commit().await?;
+        wait_for_no_locks(&client, k.clone()..=k.clone()).await?;
+
+        let opts1 = if is_pessimistic {
+            TransactionOptions::new_pessimistic().use_async_commit()
+        } else {
+            TransactionOptions::new_optimistic().use_async_commit()
+        };
+        let mut txn1 = client.begin_with_options(opts1).await?;
+        assert_eq!(txn1.get(k.clone()).await?, Some(b"v1".to_vec()));
+        txn1.put(k.clone(), b"v2".to_vec()).await?;
+
+        for _ in 0..20 {
+            let _ = client.current_timestamp().await?;
+        }
+        let mut txn2 = client
+            .begin_with_options(TransactionOptions::new_optimistic().use_async_commit())
+            .await?;
+        assert_eq!(txn2.get(k.clone()).await?, Some(b"v1".to_vec()));
+
+        let cts1 = txn1
+            .commit()
+            .await?
+            .expect("async commit must return commit_ts");
+        assert!(cts1.version() > txn1.start_timestamp().version());
+        wait_for_no_locks(&client, k.clone()..=k.clone()).await?;
+
+        // `txn2` must keep seeing `v1` (repeatable read).
+        assert_eq!(txn2.get(k.clone()).await?, Some(b"v1".to_vec()));
+        txn2.rollback().await?;
+
+        // A fresh transaction observes `v2`.
+        let mut txn3 = client
+            .begin_with_options(TransactionOptions::new_optimistic().use_async_commit())
+            .await?;
+        assert_eq!(txn3.get(k.clone()).await?, Some(b"v2".to_vec()));
+        txn3.rollback().await?;
+        delete_keys(&client, &[k]).await?;
+    }
+
+    // 2. Async-commit linearizability (`TestAsyncCommitLinearizability`).
+    {
+        let ka = format!("{prefix}_lin_a").into_bytes();
+        let kb = format!("{prefix}_lin_b").into_bytes();
+        let mut t1 = client
+            .begin_with_options(TransactionOptions::new_optimistic().use_async_commit())
+            .await?;
+        let mut t2 = client
+            .begin_with_options(TransactionOptions::new_optimistic().use_async_commit())
+            .await?;
+        t1.put(ka.clone(), b"a1".to_vec()).await?;
+        t2.put(kb.clone(), b"b1".to_vec()).await?;
+        let cts2 = t2.commit().await?.unwrap().version();
+        let cts1 = t1.commit().await?.unwrap().version();
+        assert!(
+            cts2 < cts1,
+            "async commit linearizability violated: t2 ({cts2}) >= t1 ({cts1})"
+        );
+        wait_for_no_locks(&client, ka.clone()..=kb.clone()).await?;
+        delete_keys(&client, &[ka, kb]).await?;
+    }
+
+    // 3. Pessimistic transaction resolves an expired multi-region async-commit lock
+    //    (`TestPessimisticTxnResolveAsyncCommitLock`).
+    {
+        let k_pri = format!("{prefix}_pess_a_pri").into_bytes();
+        let split_mid = format!("{prefix}_pess_m_split").into_bytes();
+        let k_sec = format!("{prefix}_pess_z_sec").into_bytes();
+
+        let reg_before = ctl::find_region_for_txn_key(&split_mid).await?;
+        let reg_after = ctl::split_region_at_txn_key(&split_mid).await?;
+        assert!(reg_after.id != reg_before.id || reg_after.version > reg_before.version);
+        assert_ne!(
+            ctl::find_region_for_txn_key(&k_pri).await?.id,
+            ctl::find_region_for_txn_key(&k_sec).await?.id
+        );
+
+        fail::cfg("after-prewrite", "return").unwrap();
+        let mut ac = client
+            .begin_with_options(
+                TransactionOptions::new_optimistic()
+                    .use_async_commit()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+            )
+            .await?;
+        ac.put(k_pri.clone(), b"ac_pri_val".to_vec()).await?;
+        ac.put(k_sec.clone(), b"ac_sec_val".to_vec()).await?;
+        assert!(ac.commit().await.is_err());
+        fail::remove("after-prewrite");
+
+        let ts_locked = client.current_timestamp().await?;
+        assert_eq!(
+            client
+                .scan_locks(&ts_locked, k_pri.clone()..=k_sec.clone(), 16)
+                .await?
+                .len(),
+            2
+        );
+
+        // Wait past 3 s prewrite TTL; pessimistic `get_for_update` on `k_sec` must recover
+        // and commit the async-commit txn and return `ac_sec_val`.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        let mut ptxn = client.begin_pessimistic().await?;
+        assert_eq!(
+            ptxn.get_for_update(k_sec.clone()).await?,
+            Some(b"ac_sec_val".to_vec())
+        );
+        ptxn.put(k_sec.clone(), b"pess_updated".to_vec()).await?;
+        ptxn.commit().await?;
+
+        wait_for_no_locks(&client, k_pri.clone()..=k_sec.clone()).await?;
+        let read_ts = client.current_timestamp().await?;
+        let mut snap = client.snapshot(read_ts, TransactionOptions::new_optimistic());
+        assert_eq!(snap.get(k_pri.clone()).await?, Some(b"ac_pri_val".to_vec()));
+        assert_eq!(
+            snap.get(k_sec.clone()).await?,
+            Some(b"pess_updated".to_vec())
+        );
+        delete_keys(&client, &[k_pri, k_sec]).await?;
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Suite 9: 2PC & Pessimistic Transactions (`client-go/integration_tests/2pc_test.go`)
+// ============================================================================
+
+// go: client-go integration_tests.TestCommitRollback L2
+// go: client-go integration_tests.TestPrewriteRollback L2
+// go: client-go integration_tests.TestDeleteAllYourWrites L2
+// go: client-go integration_tests.TestCommitMultipleRegions L2
+//
+// Exercises commit vs rollback semantics (including post-commit operation rejection),
+// delete-all-your-writes across split regions (optimistic & pessimistic), and atomic
+// multi-region 2PC commits spanning 3+ live-split regions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_two_pc_commit_rollback_delete_your_writes_and_multi_region() -> Result<()> {
+    init().await?;
+    let client = new_client().await?;
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("cg_2pc_{run_id}");
+
+    // 1. Commit / Rollback + OperationAfterCommitError (`TestCommitRollback`).
+    {
+        let k_rb = format!("{prefix}_rb").into_bytes();
+        let k_cm = format!("{prefix}_cm").into_bytes();
+
+        let mut t_rb = client.begin_optimistic().await?;
+        t_rb.put(k_rb.clone(), b"rolled_back".to_vec()).await?;
+        t_rb.rollback().await?;
+
+        let mut t_cm = client.begin_optimistic().await?;
+        t_cm.put(k_cm.clone(), b"committed".to_vec()).await?;
+        let cts = t_cm.commit().await?.expect("commit must return commit_ts");
+        assert!(cts.version() > t_cm.start_timestamp().version());
+        // Mutating or committing again after commit must fail with `OperationAfterCommitError`.
+        assert!(matches!(
+            t_cm.put(k_cm.clone(), b"late".to_vec()).await,
+            Err(Error::OperationAfterCommitError)
+        ));
+        assert!(matches!(
+            t_cm.commit().await,
+            Err(Error::OperationAfterCommitError)
+        ));
+
+        let ts = client.current_timestamp().await?;
+        let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic());
+        assert_eq!(snap.get(k_rb).await?, None);
+        assert_eq!(snap.get(k_cm.clone()).await?, Some(b"committed".to_vec()));
+        delete_keys(&client, &[k_cm]).await?;
+    }
+
+    // 2. Multi-region splits for DeleteAllYourWrites + CommitMultipleRegions.
+    let keys: Vec<Vec<u8>> = (0..32)
+        .map(|i| format!("{prefix}_mr_{i:04}").into_bytes())
+        .collect();
+    let split_1 = [keys[10].as_slice(), b"_mid"].concat();
+    let split_2 = [keys[21].as_slice(), b"_mid"].concat();
+    ctl::split_region_at_txn_key(&split_1).await?;
+    ctl::split_region_at_txn_key(&split_2).await?;
+    let r0 = ctl::find_region_for_txn_key(&keys[0]).await?.id;
+    let r1 = ctl::find_region_for_txn_key(&keys[15]).await?.id;
+    let r2 = ctl::find_region_for_txn_key(&keys[31]).await?.id;
+    assert!(
+        r0 != r1 && r1 != r2 && r0 != r2,
+        "expected 3 distinct regions, got {r0}, {r1}, {r2}"
+    );
+
+    // 3. Delete-all-your-writes across 3 regions for both optimistic & pessimistic txns.
+    for is_pessimistic in [false, true] {
+        let mut txn = if is_pessimistic {
+            client.begin_pessimistic().await?
+        } else {
+            client.begin_optimistic().await?
+        };
+        for &idx in &[0usize, 15, 31] {
+            txn.put(keys[idx].clone(), b"ephemeral".to_vec()).await?;
+            txn.delete(keys[idx].clone()).await?;
+        }
+        txn.commit().await?;
+        wait_for_no_locks(&client, keys[0].clone()..=keys[31].clone()).await?;
+
+        let ts = client.current_timestamp().await?;
+        let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic());
+        for &idx in &[0usize, 15, 31] {
+            assert_eq!(snap.get(keys[idx].clone()).await?, None);
+        }
+    }
+
+    // 4. Multi-region atomic 2PC commit across all 32 keys (optimistic then pessimistic).
+    for (round, is_pessimistic) in [false, true].into_iter().enumerate() {
+        let mut txn = if is_pessimistic {
+            client.begin_pessimistic().await?
+        } else {
+            client.begin_optimistic().await?
+        };
+        for (i, k) in keys.iter().enumerate() {
+            txn.put(k.clone(), format!("r{round}_v{i:04}").into_bytes())
+                .await?;
+        }
+        let cts = txn
+            .commit()
+            .await?
+            .expect("multi-region 2PC must return commit_ts");
+        wait_for_no_locks(&client, keys[0].clone()..=keys[31].clone()).await?;
+
+        let mut snap_at = client.snapshot(cts.clone(), TransactionOptions::new_optimistic());
+        let bg_at: HashMap<Key, Value> = snap_at
+            .batch_get(keys.clone())
+            .await?
+            .map(|p| (p.0, p.1))
+            .collect();
+        assert_eq!(bg_at.len(), keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(
+                bg_at.get(&Key::from(k.clone())),
+                Some(&format!("r{round}_v{i:04}").into_bytes())
+            );
+        }
+
+        let mut snap_before = client.snapshot(
+            Timestamp::from_version(cts.version() - 1),
+            TransactionOptions::new_optimistic(),
+        );
+        let bg_before: HashMap<Key, Value> = snap_before
+            .batch_get(keys.clone())
+            .await?
+            .map(|p| (p.0, p.1))
+            .collect();
+        if round == 0 {
+            assert!(bg_before.is_empty());
+        } else {
+            assert_eq!(bg_before.len(), keys.len());
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(
+                    bg_before.get(&Key::from(k.clone())),
+                    Some(&format!("r0_v{i:04}").into_bytes())
+                );
+            }
+        }
+    }
+
+    delete_keys(&client, &keys).await?;
+    Ok(())
+}
+
+// go: client-go integration_tests.TestPessimisticLockReturnValues L2
+// go: client-go integration_tests.TestPessimisticPrewriteRequest L2
+// go: client-go integration_tests.TestPessimisticLockPrimary L3
+//
+// Exercises pessimistic `get_for_update` / `batch_get_for_update` advancing `for_update_ts`
+// to read newer committed values, cross-region pessimistic lock contention & recovery after
+// the holder commits, and mixed locked-only + mutated keys commit/rollback with zero residual
+// locks verified via both `scan_locks` and `mvcc_get_by_key`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_pessimistic_lock_values_primary_conflict_and_rollback() -> Result<()> {
+    init().await?;
+    let client = new_client().await?;
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("cg_pess_{run_id}");
+    let region_backoff = || Backoff::no_jitter_backoff(2, 500, 10);
+
+    let k1 = format!("{prefix}_a_k1").into_bytes();
+    let split_mid = format!("{prefix}_m_split").into_bytes();
+    let k2 = format!("{prefix}_y_k2").into_bytes();
+    let k_missing = format!("{prefix}_z_missing").into_bytes();
+
+    ctl::split_region_at_txn_key(&split_mid).await?;
+    assert_ne!(
+        ctl::find_region_for_txn_key(&k1).await?.id,
+        ctl::find_region_for_txn_key(&k2).await?.id
+    );
+
+    // Seed k1 and k2.
+    let mut seed = client.begin_optimistic().await?;
+    seed.put(k1.clone(), b"v1_init".to_vec()).await?;
+    seed.put(k2.clone(), b"v2_init".to_vec()).await?;
+    seed.commit().await?;
+    wait_for_no_locks(&client, k1.clone()..=k2.clone()).await?;
+
+    // 1. Pessimistic `get_for_update` & `batch_get_for_update` advance `for_update_ts` to read
+    //    values committed AFTER `ptxn.start_timestamp()` (`TestPessimisticLockReturnValues`).
+    let mut ptxn = client.begin_pessimistic().await?;
+    let mut concurrent = client.begin_optimistic().await?;
+    concurrent
+        .put(k1.clone(), b"v1_after_start".to_vec())
+        .await?;
+    concurrent
+        .put(k2.clone(), b"v2_after_start".to_vec())
+        .await?;
+    concurrent.commit().await?;
+    wait_for_no_locks(&client, k1.clone()..=k2.clone()).await?;
+
+    // Snapshot `get` at `ptxn.start_timestamp()` sees the old value, while `get_for_update`
+    // and `batch_get_for_update` lock at latest `for_update_ts` and return the new values.
+    assert_eq!(ptxn.get(k1.clone()).await?, Some(b"v1_init".to_vec()));
+    assert_eq!(
+        ptxn.get_for_update(k1.clone()).await?,
+        Some(b"v1_after_start".to_vec())
+    );
+    let bg_fu: HashMap<Key, Value> = ptxn
+        .batch_get_for_update(vec![k1.clone(), k2.clone(), k_missing.clone()])
+        .await?
+        .into_iter()
+        .map(|p| (p.0, p.1))
+        .collect();
+    assert_eq!(bg_fu.len(), 2);
+    assert_eq!(
+        bg_fu.get(&Key::from(k1.clone())),
+        Some(&b"v1_after_start".to_vec())
+    );
+    assert_eq!(
+        bg_fu.get(&Key::from(k2.clone())),
+        Some(&b"v2_after_start".to_vec())
+    );
+    assert!(!bg_fu.contains_key(&Key::from(k_missing.clone())));
+    ptxn.rollback().await?;
+    wait_for_no_locks(&client, k1.clone()..=k_missing.clone()).await?;
+
+    // 2. Cross-region pessimistic contention: `holder` locks `k1` (region 1), `contender`
+    //    with `no_resolve_locks` fails immediately on `k1`, `holder` updates `k1` + locks `k2`
+    //    (locked-only, untouched) and commits; then `contender` retries and observes `holder`'s
+    //    new value (`TestPessimisticLockPrimary` / `TestPessimisticPrewriteRequest`).
+    let mut holder = client.begin_pessimistic().await?;
+    holder.lock_keys(vec![k1.clone()]).await?;
+
+    let mut contender = client
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .no_resolve_locks()
+                .drop_check(CheckLevel::None),
+        )
+        .await?;
+    assert!(
+        contender.lock_keys(vec![k1.clone()]).await.is_err(),
+        "contender must fail while holder holds pessimistic lock on k1"
+    );
+
+    // Holder mutates `k1` and acquires a lock-only pessimistic lock on `k2` (different region).
+    holder.lock_keys(vec![k2.clone()]).await?;
+    holder.put(k1.clone(), b"v1_by_holder".to_vec()).await?;
+    holder.commit().await?;
+    wait_for_no_locks(&client, k1.clone()..=k2.clone()).await?;
+
+    // Verify `mvcc_get_by_key` reports zero remaining locks on both mutated `k1` and lock-only `k2`.
+    for k in [&k1, &k2] {
+        let mvcc = client.mvcc_get_by_key(k.clone(), region_backoff()).await?;
+        assert!(
+            mvcc.info.as_ref().and_then(|i| i.lock.as_ref()).is_none(),
+            "expected no residual pessimistic lock on {:?}",
+            k
+        );
+    }
+
+    // Contender now acquires `k1` and sees `v1_by_holder`.
+    assert_eq!(
+        contender.get_for_update(k1.clone()).await?,
+        Some(b"v1_by_holder".to_vec())
+    );
+    contender.rollback().await?;
+    wait_for_no_locks(&client, k1.clone()..=k2.clone()).await?;
+
+    delete_keys(&client, &[k1, k2]).await?;
     Ok(())
 }
