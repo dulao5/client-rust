@@ -194,6 +194,8 @@ pub use crate::transaction::ScanOptions;
 #[doc(inline)]
 pub use crate::transaction::Scanner;
 #[doc(inline)]
+pub use crate::transaction::SchemaValidator;
+#[doc(inline)]
 pub use crate::transaction::Snapshot;
 #[doc(inline)]
 pub use crate::transaction::SyncSnapshot;

@@ -86,6 +86,20 @@ pub use scanner::Scanner;
 /// txn.commit().await.unwrap();
 /// # });
 /// ```
+/// Pre-commit schema-validity checker, matching `client-go`'s `SchemaLeaseChecker`
+/// (`txnkv/transaction/2pc.go:2076-2110`).
+///
+/// Invoked by [`Transaction::commit`]:
+/// 1. Before sending prewrite in async-commit / 1PC mode with `current_ts`
+///    (`2pc.go:2112-2120`), preventing TiKV from assigning a `commit_ts` under a stale schema.
+/// 2. After fetching `commit_ts` and before sending `Commit` on the primary key in 2PC mode
+///    (`2pc.go:1933-1938`), including after an async-commit / 1PC fallback to 2PC or a
+///    `CommitTsExpired` retry.
+///
+/// Returning `Err(..)` aborts commit before the commit point without marking the outcome
+/// undetermined.
+pub type SchemaValidator = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
+
 pub struct Transaction<PdC: PdClient = PdRpcClient> {
     status: Arc<AtomicU8>,
     timestamp: Timestamp,
@@ -103,6 +117,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// The snapshot's lock hints (client-go `KVSnapshot.resolvedLocks` / `committedLocks`,
     /// txnsnapshot/snapshot.go:124): shared by its point and batch gets.
     lock_hints: ReadLockHints,
+    /// Optional pre-commit schema-validity hook (`client-go` `KVTxn.schemaLeaseChecker`).
+    schema_validator: Option<SchemaValidator>,
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
@@ -148,7 +164,26 @@ impl<PdC: PdClient> Transaction<PdC> {
             prewritten: false,
             start_instant: std::time::Instant::now(),
             lock_hints: ReadLockHints::new(timestamp_version),
+            schema_validator: None,
         }
+    }
+
+    /// Install a pre-commit schema-validity validator (`client-go` `KVTxn.SetSchemaLeaseChecker`,
+    /// `txnkv/transaction/txn.go:1182`, `2pc.go:1933-1938, 2091-2120`).
+    ///
+    /// Called with `current_ts` before prewrite when async commit or 1PC is enabled, and with
+    /// `commit_ts` before committing the primary key in normal 2PC (including fallback paths).
+    // go: client-go transaction.KVTxn.SetSchemaLeaseChecker L2
+    pub fn set_schema_validator(
+        &mut self,
+        validator: impl Fn(u64) -> Result<()> + Send + Sync + 'static,
+    ) {
+        self.schema_validator = Some(Arc::new(validator));
+    }
+
+    /// Clear any previously installed pre-commit schema-validity validator.
+    pub fn clear_schema_validator(&mut self) {
+        self.schema_validator = None;
     }
 
     /// Create a new 'get' request
@@ -761,6 +796,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.keyspace,
             self.buffer.get_write_size() as u64,
             self.start_instant,
+            self.schema_validator.clone(),
         )
         .commit()
         .await;
@@ -827,6 +863,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.keyspace,
             self.buffer.get_write_size() as u64,
             self.start_instant,
+            None,
         )
         .rollback(prewritten)
         .await;
@@ -1761,6 +1798,7 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     undetermined: bool,
     write_size: u64,
     start_instant: Instant,
+    schema_validator: Option<SchemaValidator>,
 }
 
 /// Default async-commit / 1PC safe window (2 seconds), matching `client-go`'s
@@ -1769,6 +1807,21 @@ const ASYNC_COMMIT_SAFE_WINDOW_MS: u64 = 2_000;
 const TS_LOGICAL_BITS: u32 = 18;
 
 impl<PdC: PdClient> Committer<PdC> {
+    /// Validate that the schema has not changed incompatibly at `check_ts`
+    /// (`client-go` `twoPhaseCommitter.checkSchemaValid`, `txnkv/transaction/2pc.go:2091-2110`).
+    // go: client-go transaction.twoPhaseCommitter.checkSchemaValid L2
+    fn check_schema_valid(&self, check_ts: u64) -> Result<()> {
+        fail_point!("fail-check-schema-valid", |_| {
+            Err(Error::StringError(
+                "mock check schema valid failure".to_owned(),
+            ))
+        });
+        if let Some(validator) = &self.schema_validator {
+            validator(check_ts)?;
+        }
+        Ok(())
+    }
+
     async fn commit(mut self) -> Result<Option<Timestamp>> {
         debug!(start_ts = self.start_version.version(); "committing (2pc)");
 
@@ -1797,6 +1850,9 @@ impl<PdC: PdClient> Committer<PdC> {
                 .start_version
                 .version()
                 .saturating_add(elapsed_ms.saturating_mul(1 << TS_LOGICAL_BITS));
+            // Validate schema before async-commit / 1PC prewrite (`2pc.go:2112-2120`):
+            // TiKV chooses `commit_ts` during prewrite, so stale schemas must abort here.
+            self.check_schema_valid(current_ts)?;
             let max_commit_ts =
                 current_ts.saturating_add(ASYNC_COMMIT_SAFE_WINDOW_MS << TS_LOGICAL_BITS);
             (min_commit_ts, max_commit_ts)
@@ -2011,6 +2067,10 @@ impl<PdC: PdClient> Committer<PdC> {
         debug!(start_ts = self.start_version.version(); "committing primary");
         let primary_key = self.primary_key.clone().into_iter();
         let commit_version = self.rpc.clone().get_timestamp().await?;
+        // Validate schema at `commit_version` before committing the primary key
+        // (`2pc.go:1933-1938`); covers normal 2PC, async-commit/1PC fallbacks, and
+        // `CommitTsExpired` retries.
+        self.check_schema_valid(commit_version.version())?;
         let req = new_commit_request(
             primary_key,
             self.start_version.clone(),
@@ -4731,5 +4791,174 @@ mod tests {
         assert_eq!(min_ts, for_update_ts + 1);
         assert_eq!(max_ts, 0);
         assert!(secondaries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn schema_validator_checks_async_commit_1pc_and_2pc_commit_points() {
+        use super::TS_LOGICAL_BITS;
+        use crate::Error;
+        let start_ts: u64 = 100 << TS_LOGICAL_BITS;
+        let commit_ts: u64 = 250 << TS_LOGICAL_BITS;
+
+        // 1. Async commit & 1PC reject BEFORE prewrite: 0 prewrite RPCs, not UndeterminedError.
+        for (use_async, use_1pc) in [(true, false), (false, true)] {
+            let prewrite_calls = Arc::new(AtomicUsize::new(0));
+            let prewrite_calls_hook = prewrite_calls.clone();
+            let seen_ts = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let seen_ts_hook = seen_ts.clone();
+            let pd = Arc::new(
+                MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                    if req.is::<kvrpcpb::PrewriteRequest>() {
+                        prewrite_calls_hook.fetch_add(1, Ordering::SeqCst);
+                        return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                    }
+                    panic!("unexpected RPC before prewrite rejection");
+                }))
+                .with_timestamp_hook(move || Timestamp::from_version(commit_ts)),
+            );
+            let mut opts = TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None);
+            if use_async {
+                opts = opts.use_async_commit();
+            }
+            if use_1pc {
+                opts = opts.try_one_pc();
+            }
+            let mut txn = Transaction::new(
+                Timestamp::from_version(start_ts),
+                pd,
+                opts,
+                Keyspace::Disable,
+            );
+            txn.set_schema_validator(move |ts| {
+                seen_ts_hook.lock().unwrap().push(ts);
+                Err(Error::StringError(
+                    "information schema is changed".to_owned(),
+                ))
+            });
+            txn.put(vec![1u8], b"v1".to_vec()).await.unwrap();
+            let err = txn.commit().await.unwrap_err();
+            assert!(
+                !matches!(err, Error::UndeterminedError(_)),
+                "pre-prewrite schema failure must not be UndeterminedError: {err:?}"
+            );
+            assert!(err.to_string().contains("information schema is changed"));
+            assert_eq!(prewrite_calls.load(Ordering::SeqCst), 0);
+            let checked = seen_ts.lock().unwrap();
+            assert_eq!(checked.len(), 1);
+            assert!(checked[0] >= start_ts);
+        }
+
+        // 2. Normal 2PC rejects AFTER prewrite and BEFORE CommitRequest; rollback cleans locks.
+        let prewrite_calls = Arc::new(AtomicUsize::new(0));
+        let commit_calls = Arc::new(AtomicUsize::new(0));
+        let rollback_calls = Arc::new(AtomicUsize::new(0));
+        let (pw_c, cm_c, rb_c) = (
+            prewrite_calls.clone(),
+            commit_calls.clone(),
+            rollback_calls.clone(),
+        );
+        let seen_ts = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_ts_hook = seen_ts.clone();
+        let pd2 = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PrewriteRequest>() {
+                    pw_c.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CommitRequest>() {
+                    cm_c.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::BatchRollbackRequest>() {
+                    rb_c.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in 2PC schema validator test");
+            }))
+            .with_timestamp_hook(move || Timestamp::from_version(commit_ts)),
+        );
+        let mut txn2 = Transaction::new(
+            Timestamp::from_version(start_ts),
+            pd2,
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn2.set_schema_validator(move |ts| {
+            seen_ts_hook.lock().unwrap().push(ts);
+            Err(Error::StringError("schema changed at commit_ts".to_owned()))
+        });
+        txn2.put(vec![1u8], b"v1".to_vec()).await.unwrap();
+        let err = txn2.commit().await.unwrap_err();
+        assert!(!matches!(err, Error::UndeterminedError(_)));
+        assert!(err.to_string().contains("schema changed at commit_ts"));
+        assert_eq!(prewrite_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(commit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*seen_ts.lock().unwrap(), vec![commit_ts]);
+        txn2.rollback().await.unwrap();
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Async-commit fallback to 2PC (min_commit_ts == 0) checks schema BEFORE prewrite
+        //    with `current_ts` AND again BEFORE 2PC CommitRequest with `commit_ts`.
+        let seen_ts3 = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_ts3_hook = seen_ts3.clone();
+        let tso_seq = Arc::new(AtomicUsize::new(0));
+        let tso_seq_hook = tso_seq.clone();
+        let commit_calls3 = Arc::new(AtomicUsize::new(0));
+        let commit_calls3_hook = commit_calls3.clone();
+        let pd3 = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PrewriteRequest>() {
+                    // min_commit_ts == 0 forces fallback to 2PC.
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        min_commit_ts: 0,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CommitRequest>() {
+                    commit_calls3_hook.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in fallback schema validator test");
+            }))
+            .with_timestamp_hook(move || {
+                let n = tso_seq_hook.fetch_add(1, Ordering::SeqCst);
+                Timestamp::from_version(if n == 0 {
+                    200u64 << TS_LOGICAL_BITS
+                } else {
+                    commit_ts
+                })
+            }),
+        );
+        let mut txn3 = Transaction::new(
+            Timestamp::from_version(start_ts),
+            pd3,
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn3.set_schema_validator(move |ts| {
+            let mut guard = seen_ts3_hook.lock().unwrap();
+            guard.push(ts);
+            if guard.len() == 2 {
+                return Err(Error::StringError(
+                    "schema changed on 2pc fallback".to_owned(),
+                ));
+            }
+            Ok(())
+        });
+        txn3.put(vec![1u8], b"v1".to_vec()).await.unwrap();
+        let err3 = txn3.commit().await.unwrap_err();
+        assert!(err3.to_string().contains("schema changed on 2pc fallback"));
+        assert_eq!(commit_calls3.load(Ordering::SeqCst), 0);
+        let checked3 = seen_ts3.lock().unwrap();
+        assert_eq!(checked3.len(), 2);
+        assert!(checked3[0] >= start_ts);
+        assert_eq!(checked3[1], commit_ts);
     }
 }
