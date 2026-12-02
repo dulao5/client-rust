@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::Duration;
 
 use rand::Rng;
 
@@ -116,6 +117,12 @@ const FLAG_NOT_SLOW: u8 = 1 << 4;
 /// leader in place without marking `not_leader` (such as `StaleCommand`).
 pub(crate) const MAX_REPLICA_ATTEMPT: u32 = 10;
 
+/// Maximum cumulative RPC attempt duration against the cached leader in
+/// [`ReplicaReadType::Leader`] mode before stepping through remaining voters (`client-go`
+/// `maxReplicaAttemptTime = 50 * time.Second`, `internal/locate/region_request.go:713`).
+// go: client-go locate.maxReplicaAttemptTime L1
+pub(crate) const MAX_REPLICA_ATTEMPT_TIME: Duration = Duration::from_secs(50);
+
 /// Returns `true` when `store_labels` contains every `(key, value)` pair in `target_labels`
 /// (including trivially when `target_labels` is empty), matching client-go `Store.IsLabelsMatch`
 /// (`internal/locate/store_cache.go:360-386`).
@@ -146,6 +153,7 @@ pub(crate) struct Replica {
     pub(crate) peer: metapb::Peer,
     pub(crate) is_leader: bool,
     pub(crate) attempts: u32,
+    pub(crate) attempted_time: Duration,
     pub(crate) attempted_in_round: bool,
     pub(crate) flags: ReplicaFlags,
     pub(crate) labels: Vec<metapb::StoreLabel>,
@@ -157,6 +165,7 @@ impl Replica {
             peer,
             is_leader,
             attempts: 0,
+            attempted_time: Duration::ZERO,
             attempted_in_round: false,
             flags: ReplicaFlags::default(),
             labels: Vec::new(),
@@ -257,6 +266,7 @@ pub(crate) struct ReplicaSelector {
     leader_idx: Option<usize>,
     current_idx: Option<usize>,
     fast_leader_attempts: u32,
+    fast_leader_attempted_time: Duration,
     fast_leader_attempted_in_round: bool,
     fast_leader_selected: bool,
     busy_leader_peer_id: Option<u64>,
@@ -304,6 +314,7 @@ impl ReplicaSelector {
             leader_idx,
             current_idx: None,
             fast_leader_attempts: 0,
+            fast_leader_attempted_time: Duration::ZERO,
             fast_leader_attempted_in_round: false,
             fast_leader_selected: false,
             busy_leader_peer_id: None,
@@ -321,6 +332,7 @@ impl ReplicaSelector {
         if self.fast_leader_attempts > 0 || self.fast_leader_attempted_in_round {
             if let Some(idx) = leader_idx {
                 replicas[idx].attempts = self.fast_leader_attempts;
+                replicas[idx].attempted_time = self.fast_leader_attempted_time;
                 replicas[idx].attempted_in_round = self.fast_leader_attempted_in_round;
                 if self.fast_leader_selected {
                     self.current_idx = Some(idx);
@@ -879,18 +891,34 @@ impl ReplicaSelector {
         self.busy_count = self.busy_count.saturating_add(1);
     }
 
+    /// Accumulate the elapsed wall-clock duration of the just-completed RPC attempt onto the
+    /// currently selected replica (`client-go` `replica.onAttemptCompleted`,
+    /// `internal/locate/region_request.go:620-628`).
+    // go: client-go locate.replica.onAttemptCompleted L2
+    pub(crate) fn record_attempt_duration(&mut self, elapsed: Duration) {
+        if !self.replicas_initialized {
+            if self.fast_leader_selected {
+                self.fast_leader_attempted_time =
+                    self.fast_leader_attempted_time.saturating_add(elapsed);
+            }
+            return;
+        }
+        if let Some(idx) = self.current_idx {
+            self.replicas[idx].attempted_time =
+                self.replicas[idx].attempted_time.saturating_add(elapsed);
+        }
+    }
+
     /// Record a `StaleCommand` response on the currently selected replica.
     ///
     /// Mirrors `client-go`'s `isLeaderCandidate` (`internal/locate/replica_selector.go:233-248`,
-    /// `internal/locate/region_request.go:709`): in `Leader` mode (outside deadline failover or
-    /// one-shot follower probe), keeps the cached leader selectable for up to
-    /// [`MAX_REPLICA_ATTEMPT`] (10) attempts before stepping through the remaining voters once each;
-    /// in non-`Leader` modes (`Follower`, `Mixed`, `PreferLeader`), leaves `attempted_in_round` set
-    /// so the selector immediately moves to the next untried candidate.
-    ///
-    /// Intentional go-gap: [`MAX_REPLICA_ATTEMPT`] = 10 does not yet enforce `client-go`'s 50 s
-    /// `maxReplicaAttemptTime` wall-clock cap (`isExhausted`, `region_request.go:620-628, 713`).
-    // go: client-go locate.isLeaderCandidate L2
+    /// `internal/locate/region_request.go:620-628, 709-713`): in `Leader` mode (outside deadline
+    /// failover or one-shot follower probe), keeps the cached leader selectable while BOTH
+    /// `attempts < MAX_REPLICA_ATTEMPT` (10) AND `attempted_time < MAX_REPLICA_ATTEMPT_TIME`
+    /// (50 s) before stepping through the remaining voters once each; in non-`Leader` modes
+    /// (`Follower`, `Mixed`, `PreferLeader`), leaves `attempted_in_round` set so the selector
+    /// immediately moves to the next untried candidate.
+    // go: client-go locate.isLeaderCandidate L1
     pub(crate) fn on_stale_command(&mut self) {
         self.ensure_replicas();
         let Some(idx) = self.current_idx else {
@@ -899,7 +927,10 @@ impl ReplicaSelector {
         if !self.is_non_leader_mode() && !self.followers_only_round && !self.in_deadline_failover()
         {
             let replica = &mut self.replicas[idx];
-            if replica.is_leader && replica.attempts < MAX_REPLICA_ATTEMPT {
+            if replica.is_leader
+                && replica.attempts < MAX_REPLICA_ATTEMPT
+                && replica.attempted_time < MAX_REPLICA_ATTEMPT_TIME
+            {
                 replica.attempted_in_round = false;
             }
         }
@@ -1711,6 +1742,44 @@ mod tests {
         assert_eq!(follower_stores.len(), 3);
         let unique: HashSet<u64> = follower_stores.into_iter().collect();
         assert_eq!(unique, HashSet::from([41, 44, 45]));
+    }
+
+    #[test]
+    fn on_stale_command_stops_leader_retries_after_max_attempt_time() {
+        let p41 = peer(1, 41);
+        let p44 = peer(2, 44);
+        let p45 = peer(3, 45);
+        let region = region_with_peers(vec![p41.clone(), p44, p45], Some(p41));
+
+        let mut sel = ReplicaSelector::new(region, true);
+        assert!(!sel.begin_round());
+
+        // Attempt 1 (fast path): 25s (< 50s) keeps leader selectable.
+        let t1 = sel.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(t1.peer.store_id, 41);
+        sel.record_attempt_duration(Duration::from_secs(25));
+        sel.on_stale_command();
+
+        // Attempt 2: +25s = 50s (>= MAX_REPLICA_ATTEMPT_TIME) exhausts leader despite attempts == 2 < 10.
+        let t2 = sel.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(t2.peer.store_id, 41);
+        sel.record_attempt_duration(Duration::from_secs(25));
+        sel.on_stale_command();
+
+        // Next selections step through the remaining voters once each, then exhaust.
+        let t3 = sel.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(
+            (t3.peer.store_id, t3.is_fallback, t3.replica_read),
+            (44, true, false)
+        );
+        sel.on_stale_command();
+        let t4 = sel.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(
+            (t4.peer.store_id, t4.is_fallback, t4.replica_read),
+            (45, true, false)
+        );
+        sel.on_stale_command();
+        assert!(sel.next(|_| Liveness::Reachable).is_none());
     }
 
     #[test]

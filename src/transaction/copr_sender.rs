@@ -444,6 +444,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 rpc.set_lock_hints(resolved, committed);
             }
             let stats = tikv_stats(rpc.label());
+            let attempt_start = tokio::time::Instant::now();
             let result: Result<coprocessor::Response> = stats
                 .done(region_store.client.dispatch(&rpc).await)
                 .map(|resp| {
@@ -451,6 +452,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                         .downcast()
                         .expect("Downcast failed: request and response type mismatch")
                 });
+            selector.record_attempt_duration(attempt_start.elapsed());
 
             let mut resp = match result {
                 Ok(resp) => resp,

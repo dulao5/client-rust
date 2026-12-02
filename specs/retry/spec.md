@@ -54,7 +54,7 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
 | `IsWitness` | Invalidate region cache only, `BoIsWitness`, reload (`:1858`) | Invalidate region cache only, `BackoffType::IsWitness`, reload | Region only |
 | `MismatchPeerId` | Invalidate region cache only, reload (`:2083`) | Invalidate region cache only, `BoRegionMiss`, reload | Region only |
 | `ServerIsBusy` | Retry same region with `BoTiKVServerBusy` (`:1958`) | Retry same region with `BoTiKVServerBusy` (plus 1-shot follower probe for wait=0) | None |
-| `StaleCommand` | Retry same region (`BoStaleCmd` without selector, `:1975`) | Retry same region (`BoStaleCmd` on `RetryableMultiRegion`/`KVScanner`, bounded selector retry on `CopSender`) | None |
+| `StaleCommand` | Retry same region (`0 ms` via `replicaSelector`, or `BoStaleCmd` without selector, `:1969-1981`) | Bounded in-round retry (`0 ms` sleep via `ReplicaSelector::on_stale_command`, leader up to 10 attempts / 50 s then voters) across `RetryableMultiRegion`, `KVScanner`, and `CopSender`; falls through to round exhaustion + backoff if persistent | None |
 | `ReadIndexNotReady` / `ProposalInMergingMode` | Retry same region with `BoRegionScheduling` (`:2028-2051`) | Retry same region with `BoRegionScheduling` | None |
 | `RegionNotInitialized` | Retry same region with `BoMaxRegionNotInitialized` (`:2013`) | Retry same region with `BoMaxRegionNotInitialized` | None |
 | `MaxTimestampNotSynced` | Retry same region with `BoMaxTsNotSynced` (`:2003`) | Retry same region with `BackoffType::MaxTimestampNotSynced` (no longer terminal) | None |
