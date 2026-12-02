@@ -1773,23 +1773,25 @@ impl<PdC: PdClient> Committer<PdC> {
         debug!(start_ts = self.start_version.version(); "committing (2pc)");
 
         // go: client-go transaction.twoPhaseCommitter.execute L1
-        // When async commit or 1PC may calculate `commit_ts` on TiKV, fetch a fresh PD TSO
-        // before prewrite starts so `min_commit_ts > latest_ts` preserves linearizability
-        // (`2pc.go:1776-1801`), and compute `max_commit_ts` (`2pc.go:2112-2132`).
-        // Fetching before prewrite also ensures a PD TSO failure is NOT misclassified as
-        // `UndeterminedError` (no prewrite RPC has been sent yet).
-        let commit_ts_bounds = if self.options.async_commit || self.options.try_one_pc {
+        // Every prewrite sets `min_commit_ts >= max(start_ts, for_update_ts) + 1`
+        // (`prewrite.go:121-125`). When async commit or 1PC may calculate `commit_ts` on TiKV,
+        // additionally fetch a fresh PD TSO before prewrite starts so `min_commit_ts > latest_ts`
+        // preserves linearizability (`2pc.go:1776-1801`), and compute `max_commit_ts`
+        // (`2pc.go:2112-2132`). Fetching before prewrite also ensures a PD TSO failure is NOT
+        // misclassified as `UndeterminedError` (no prewrite RPC has been sent yet).
+        let for_update_ts = match &self.options.kind {
+            TransactionKind::Optimistic => 0,
+            TransactionKind::Pessimistic(ts) => ts.version(),
+        };
+        let min_floor = self
+            .start_version
+            .version()
+            .max(for_update_ts)
+            .saturating_add(1);
+        let (min_commit_ts, max_commit_ts) = if self.options.async_commit || self.options.try_one_pc
+        {
             let latest_ts = self.rpc.clone().get_timestamp().await?;
             let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-            let for_update_ts = match &self.options.kind {
-                TransactionKind::Optimistic => 0,
-                TransactionKind::Pessimistic(ts) => ts.version(),
-            };
-            let min_floor = self
-                .start_version
-                .version()
-                .max(for_update_ts)
-                .saturating_add(1);
             let min_commit_ts = latest_ts.version().saturating_add(1).max(min_floor);
             let current_ts = self
                 .start_version
@@ -1797,12 +1799,12 @@ impl<PdC: PdClient> Committer<PdC> {
                 .saturating_add(elapsed_ms.saturating_mul(1 << TS_LOGICAL_BITS));
             let max_commit_ts =
                 current_ts.saturating_add(ASYNC_COMMIT_SAFE_WINDOW_MS << TS_LOGICAL_BITS);
-            Some((min_commit_ts, max_commit_ts))
+            (min_commit_ts, max_commit_ts)
         } else {
-            None
+            (min_floor, 0)
         };
 
-        let min_commit_ts = match self.prewrite(commit_ts_bounds).await {
+        let min_commit_ts = match self.prewrite(min_commit_ts, max_commit_ts).await {
             Ok(ts) => ts,
             Err(e) => {
                 // With async commit or 1PC the PREWRITE is the commit point: when the
@@ -1870,7 +1872,8 @@ impl<PdC: PdClient> Committer<PdC> {
 
     async fn prewrite(
         &mut self,
-        commit_ts_bounds: Option<(u64, u64)>,
+        min_commit_ts: u64,
+        max_commit_ts: u64,
     ) -> Result<Option<Timestamp>> {
         debug!(
             start_ts = self.start_version.version(),
@@ -1906,20 +1909,26 @@ impl<PdC: PdClient> Committer<PdC> {
                 .map(|m| m.key.clone())
                 .collect();
         }
-        if let Some((min_commit_ts, max_commit_ts)) = commit_ts_bounds {
-            request.min_commit_ts = min_commit_ts;
-            request.max_commit_ts = max_commit_ts;
-            // Ensure pessimistic async-commit lock TTL exceeds `max_commit_ts - start_ts`
-            // (`prewrite.go:143-148`) so resolving an expired lock falls back to 2PC.
-            if self.options.async_commit
-                && matches!(self.options.kind, TransactionKind::Pessimistic(_))
-            {
-                let safe_ttl = (max_commit_ts >> TS_LOGICAL_BITS)
-                    .saturating_sub(self.start_version.version() >> TS_LOGICAL_BITS)
-                    .saturating_add(1);
-                if safe_ttl > request.lock_ttl {
-                    request.lock_ttl = safe_ttl;
-                }
+        request.min_commit_ts = min_commit_ts;
+        let force_zero_min_commit_ts = (|| {
+            fail_point!("mock-zero-min-commit-ts", |_| true);
+            false
+        })();
+        if force_zero_min_commit_ts {
+            request.min_commit_ts = 0;
+        }
+        request.max_commit_ts = max_commit_ts;
+        // Ensure pessimistic async-commit lock TTL exceeds `max_commit_ts - start_ts`
+        // (`prewrite.go:143-148`) so resolving an expired lock falls back to 2PC.
+        if self.options.async_commit
+            && max_commit_ts > 0
+            && matches!(self.options.kind, TransactionKind::Pessimistic(_))
+        {
+            let safe_ttl = (max_commit_ts >> TS_LOGICAL_BITS)
+                .saturating_sub(self.start_version.version() >> TS_LOGICAL_BITS)
+                .saturating_add(1);
+            if safe_ttl > request.lock_ttl {
+                request.lock_ttl = safe_ttl;
             }
         }
 
@@ -4626,8 +4635,9 @@ mod tests {
         assert!(use_ac);
         assert_eq!(secondaries, vec![vec![2u8]]);
 
-        // Case 3: Plain 2PC leaves `min_commit_ts == 0`, `max_commit_ts == 0`, and
-        // `secondaries` empty, and does NOT issue an extra pre-prewrite TSO call.
+        // Case 3: Plain 2PC optimistic sets `min_commit_ts == start_ts + 1` (`prewrite.go:121-125`),
+        // leaves `max_commit_ts == 0` and `secondaries` empty, and does NOT issue an extra
+        // pre-prewrite TSO call.
         let tso_calls = Arc::new(AtomicUsize::new(0));
         let tso_calls_hook = tso_calls.clone();
         let seen_2pc = Arc::new(Mutex::new(None::<(u64, u64, Vec<Vec<u8>>)>));
@@ -4666,7 +4676,59 @@ mod tests {
         assert_eq!(ts3.version(), 500u64 << TS_LOGICAL_BITS);
         assert_eq!(tso_calls.load(Ordering::SeqCst), 1);
         let (min_ts, max_ts, secondaries) = seen_2pc.lock().unwrap().take().unwrap();
-        assert_eq!(min_ts, 0);
+        assert_eq!(min_ts, start_ts + 1);
+        assert_eq!(max_ts, 0);
+        assert!(secondaries.is_empty());
+
+        // Case 4: Plain 2PC pessimistic sets `min_commit_ts == for_update_ts + 1`
+        // (`prewrite.go:121-125`), leaves `max_commit_ts == 0` and `secondaries` empty,
+        // and issues no extra pre-prewrite TSO call.
+        let pess_tso_calls = Arc::new(AtomicUsize::new(0));
+        let pess_tso_hook = pess_tso_calls.clone();
+        let seen_pess_2pc = Arc::new(Mutex::new(None::<(u64, u64, Vec<Vec<u8>>)>));
+        let seen_pess_2pc_hook = seen_pess_2pc.clone();
+        let pd4 = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PessimisticLockRequest>() {
+                    return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    *seen_pess_2pc_hook.lock().unwrap() = Some((
+                        req.min_commit_ts,
+                        req.max_commit_ts,
+                        req.secondaries.clone(),
+                    ));
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CommitRequest>() {
+                    return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in plain pessimistic 2PC test");
+            }))
+            .with_timestamp_hook(move || {
+                // Call 0: pessimistic lock `for_update_ts`; Call 1: 2PC `commit_ts`.
+                let n = pess_tso_hook.fetch_add(1, Ordering::SeqCst);
+                Timestamp::from_version(if n == 0 {
+                    for_update_ts
+                } else {
+                    500u64 << TS_LOGICAL_BITS
+                })
+            }),
+        );
+        let mut txn4 = Transaction::new(
+            Timestamp::from_version(start_ts),
+            pd4,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn4.put(vec![1u8], b"v1".to_vec()).await.unwrap();
+        let ts4 = txn4.commit().await.unwrap().expect("expected 2PC ts");
+        assert_eq!(ts4.version(), 500u64 << TS_LOGICAL_BITS);
+        assert_eq!(pess_tso_calls.load(Ordering::SeqCst), 2);
+        let (min_ts, max_ts, secondaries) = seen_pess_2pc.lock().unwrap().take().unwrap();
+        assert_eq!(min_ts, for_update_ts + 1);
         assert_eq!(max_ts, 0);
         assert!(secondaries.is_empty());
     }

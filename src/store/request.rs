@@ -79,6 +79,11 @@ pub trait Request: Any + Sync + Send + 'static {
     /// deadline TiKV gives up at. A request with a deadline is also sent with it as its RPC
     /// timeout. Requests without a `kvrpcpb::Context` ignore it.
     fn set_max_execution_duration(&mut self, _duration: Duration) {}
+    /// Mark `Context.is_retry_request` before retrying a request that was already dispatched at
+    /// least once (`client-go` `RegionRequestSender.SendReqCtx`,
+    /// `internal/locate/region_request.go:937-939`, and `actionPrewrite.handleSingleBatch`,
+    /// `txnkv/transaction/prewrite.go:286-288`). Requests without a `kvrpcpb::Context` ignore it.
+    fn set_is_retry_request(&mut self, _is_retry: bool) {}
     /// The request as a command of a `BatchCommands` stream, with its RPC timeout, or `None`
     /// if client-go sends it as a unary RPC (client-go `tikvrpc.Request.ToBatchCommandsRequest`,
     /// tikvrpc/tikvrpc.go:639-706). `timeout` is the default RPC timeout, as in
@@ -354,6 +359,11 @@ macro_rules! impl_request {
             fn set_max_execution_duration(&mut self, duration: Duration) {
                 let ctx = self.context.get_or_insert(kvrpcpb::Context::default());
                 ctx.max_execution_duration_ms = duration.as_millis() as u64;
+            }
+
+            fn set_is_retry_request(&mut self, is_retry: bool) {
+                let ctx = self.context.get_or_insert(kvrpcpb::Context::default());
+                ctx.is_retry_request = is_retry;
             }
 
             $($batch_fns)*

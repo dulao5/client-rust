@@ -601,6 +601,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         let mut region_backoff = retry_options.region_backoff.clone();
         let mut lock_backoff = LockBackoff::new(retry_options.lock_backoff);
         let page_read_timeout = self.read_timeout.map(|d| ReadTimeout::new(d, false));
+        let mut is_retry_request = false;
 
         'locate: loop {
             let (enc_lower, enc_upper) = if !self.reverse {
@@ -665,6 +666,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                         &req_lower,
                         &req_upper,
                         &page_read_timeout,
+                        &mut is_retry_request,
                     )
                     .await?
                 {
@@ -873,9 +875,17 @@ impl<PdC: PdClient> KVScanner<PdC> {
         req_lower: &[u8],
         req_upper: &[u8],
         page_read_timeout: &Option<ReadTimeout>,
+        is_retry_request: &mut bool,
     ) -> Result<ScanRoundOutcome> {
         let result = self
-            .scan_round_inner(selector, region, req_lower, req_upper, page_read_timeout)
+            .scan_round_inner(
+                selector,
+                region,
+                req_lower,
+                req_upper,
+                page_read_timeout,
+                is_retry_request,
+            )
             .await;
         // Short read timeout applies across one selector round (including immediate follower
         // failover on replica timeouts); exiting the round consumes it so subsequent rounds
@@ -893,6 +903,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         req_lower: &[u8],
         req_upper: &[u8],
         page_read_timeout: &Option<ReadTimeout>,
+        is_retry_request: &mut bool,
     ) -> Result<ScanRoundOutcome> {
         let followers_only = selector.begin_round();
         let mut last_map_error: Option<(RegionWithLeader, Error)> = None;
@@ -939,6 +950,12 @@ impl<PdC: PdClient> KVScanner<PdC> {
             );
             request.sample_step = self.sample_step;
             apply_read_context(&self.read_context, &mut request.context);
+            if *is_retry_request {
+                request
+                    .context
+                    .get_or_insert_with(Default::default)
+                    .is_retry_request = true;
+            }
 
             let plan = PlanBuilder::new(self.pd_client.clone(), self.keyspace, request)
                 .read_lock_hints(self.lock_hints.clone())
@@ -952,6 +969,10 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 .plan();
 
             let result = plan.execute().await;
+            // go: client-go txnsnapshot.Scanner.getData L2
+            // Any subsequent scan attempt for this page (replica failover, region error, or
+            // lock-resolution retry) must set `Context.is_retry_request = true` (`scan.go:258`).
+            *is_retry_request = true;
             let sent_with_read_timeout = plan.sent_with_read_timeout();
             plan.clear_last_read_timeout();
 
@@ -6080,5 +6101,59 @@ mod tests {
                 .ver_id(),
             v2.ver_id()
         );
+    }
+
+    // go: client-go txnsnapshot.Scanner.getData L2
+    #[tokio::test]
+    async fn scanner_sets_is_retry_request_on_retry() {
+        let flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let flags_hook = flags.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let scan = req
+                    .downcast_ref::<kvrpcpb::ScanRequest>()
+                    .expect("expected ScanRequest");
+                flags_hook
+                    .lock()
+                    .unwrap()
+                    .push(scan.context.as_ref().is_some_and(|c| c.is_retry_request));
+                if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        region_error: Some(errorpb::Error {
+                            stale_command: Some(errorpb::StaleCommand {}),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: vec![2u8],
+                        value: b"v1".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(crate::RetryOptions::new(
+                    crate::Backoff::no_jitter_backoff(1, 50, 5),
+                    crate::Backoff::no_backoff(),
+                )),
+            Keyspace::Disable,
+        );
+        // Range `[1, 9)` stays within `MockPdClient`'s first region `[0, 10)`.
+        let mut scanner =
+            txn.owned_scanner((vec![1u8]..vec![9u8]).into(), super::ScanOptions::default());
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(got, vec![KvPair::new(vec![2u8], b"v1".to_vec())]);
+        assert_eq!(*flags.lock().unwrap(), vec![false, true]);
     }
 }
