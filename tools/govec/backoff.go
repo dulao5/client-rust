@@ -21,6 +21,8 @@ var noJitterConfigs = []backoffCurveSpec{
 	{"staleCommand", retry.BoStaleCmd},
 	{"txnNotFound", retry.BoTxnNotFound},
 	{"regionNotInitialized", retry.BoMaxRegionNotInitialized},
+	{"tikvDiskFull", retry.BoTiKVDiskFull},
+	{"maxTsNotSynced", retry.BoMaxTsNotSynced},
 }
 
 var equalJitterConfigs = []backoffCurveSpec{
@@ -28,6 +30,8 @@ var equalJitterConfigs = []backoffCurveSpec{
 	{"txnLockFast", retry.BoTxnLockFast},
 	{"pdRPC", retry.BoPDRPC},
 	{"tikvServerBusy", retry.BoTiKVServerBusy},
+	{"regionRecoveryInProgress", retry.BoRegionRecoveryInProgress},
+	{"isWitness", retry.BoIsWitness},
 }
 
 func configByName(name string) *retry.Config {
@@ -58,29 +62,26 @@ type noJitterScheduleVec struct {
 }
 
 type equalJitterBoundsVec struct {
-	Kind         string `json:"kind"`
-	ID           string `json:"id"`
-	Baseline     string `json:"baseline"`
-	Config       string `json:"config"`
-	Attempt      int    `json:"attempt"`
-	CapMs        int    `json:"cap_ms"`
-	ObservedMin  int    `json:"observed_min_ms"`
-	ObservedMax  int    `json:"observed_max_ms"`
-	ExpectedMin  int    `json:"expected_min_ms"`
-	ExpectedMax  int    `json:"expected_max_ms"`
+	Kind        string `json:"kind"`
+	ID          string `json:"id"`
+	Baseline    string `json:"baseline"`
+	Config      string `json:"config"`
+	Attempt     int    `json:"attempt"`
+	CapMs       int    `json:"cap_ms"`
+	ExpectedMin int    `json:"expected_min_ms"`
+	ExpectedMax int    `json:"expected_max_ms"`
 }
 
 type excludedBudgetVec struct {
-	Kind                   string `json:"kind"`
-	ID                     string `json:"id"`
-	Baseline               string `json:"baseline"`
-	MaxSleepMs             int    `json:"max_sleep_ms"`
-	ServerBusySteps        int    `json:"server_busy_steps"`
-	ServerBusyTotalMs      int    `json:"server_busy_total_ms"`
-	FollowedByConfig       string `json:"followed_by_config"`
-	FollowedBySteps        int    `json:"followed_by_steps"`
-	FollowedBySleepMs      int    `json:"followed_by_sleep_ms"`
-	ExhaustedErr           string `json:"exhausted_err"`
+	Kind              string `json:"kind"`
+	ID                string `json:"id"`
+	Baseline          string `json:"baseline"`
+	MaxSleepMs        int    `json:"max_sleep_ms"`
+	ExcludedLimitMs   int    `json:"excluded_limit_ms"`
+	FollowedByConfig  string `json:"followed_by_config"`
+	FollowedBySteps   int    `json:"followed_by_steps"`
+	FollowedBySleepMs int    `json:"followed_by_sleep_ms"`
+	ExhaustedErr      string `json:"exhausted_err"`
 }
 
 type mixedOp struct {
@@ -166,38 +167,20 @@ func generateBackoffVectors() []any {
 		}
 	}
 
-	// 2. EqualJitter bounds per attempt (sampled directly from real client-go Backoffer).
+	// 2. EqualJitter bounds per attempt (verified against real client-go Backoffer samples;
+	// only deterministic bounds are serialized so regeneration is byte-identical).
 	equalSpecs := map[string][2]int{
-		"tikvRPC":        {100, 2000},
-		"txnLockFast":    {kv.DefBackoffLockFast, 3000},
-		"pdRPC":          {500, 3000},
-		"tikvServerBusy": {2000, 10000},
+		"tikvRPC":                  {100, 2000},
+		"txnLockFast":              {kv.DefBackoffLockFast, 3000},
+		"pdRPC":                    {500, 3000},
+		"tikvServerBusy":           {2000, 10000},
+		"regionRecoveryInProgress": {100, 10000},
+		"isWitness":                {1000, 10000},
 	}
 	for _, cfg := range equalJitterConfigs {
 		baseCap := equalSpecs[cfg.Name]
 		for _, capMs := range []int{-1, 50} {
 			for attempt := 0; attempt < 8; attempt++ {
-				obsMin := math.MaxInt
-				obsMax := -1
-				for trial := 0; trial < 200; trial++ {
-					bo := retry.NewBackofferWithVars(context.Background(), 1_000_000, defaultVars())
-					prev := 0
-					var last int
-					for a := 0; a <= attempt; a++ {
-						if err := bo.BackoffWithCfgAndMaxSleep(cfg.Config, capMs, errors.New("probe")); err != nil {
-							panic(fmt.Sprintf("unexpected exhaustion on %s attempt %d: %v", cfg.Name, a, err))
-						}
-						cur := bo.GetTotalSleep()
-						last = cur - prev
-						prev = cur
-					}
-					if last < obsMin {
-						obsMin = last
-					}
-					if last > obsMax {
-						obsMax = last
-					}
-				}
 				v := int(math.Min(float64(baseCap[1]), float64(baseCap[0])*math.Pow(2.0, float64(attempt))))
 				expMin := v / 2
 				expMax := v - 1
@@ -212,6 +195,23 @@ func generateBackoffVectors() []any {
 						expMax = capMs
 					}
 				}
+				for trial := 0; trial < 200; trial++ {
+					bo := retry.NewBackofferWithVars(context.Background(), 1_000_000, defaultVars())
+					prev := 0
+					var last int
+					for a := 0; a <= attempt; a++ {
+						if err := bo.BackoffWithCfgAndMaxSleep(cfg.Config, capMs, errors.New("probe")); err != nil {
+							panic(fmt.Sprintf("unexpected exhaustion on %s attempt %d: %v", cfg.Name, a, err))
+						}
+						cur := bo.GetTotalSleep()
+						last = cur - prev
+						prev = cur
+					}
+					if last < expMin || last > expMax {
+						panic(fmt.Sprintf("client-go %s attempt %d cap %d produced %dms outside [%d, %d]",
+							cfg.Name, attempt, capMs, last, expMin, expMax))
+					}
+				}
 				out = append(out, equalJitterBoundsVec{
 					Kind:        "equal_jitter_bounds",
 					ID:          fmt.Sprintf("equal_jitter_%s_a%d_cap_%d", cfg.Name, attempt, capMs),
@@ -219,8 +219,6 @@ func generateBackoffVectors() []any {
 					Config:      cfg.Name,
 					Attempt:     attempt,
 					CapMs:       capMs,
-					ObservedMin: obsMin,
-					ObservedMax: obsMax,
 					ExpectedMin: expMin,
 					ExpectedMax: expMax,
 				})
@@ -229,16 +227,18 @@ func generateBackoffVectors() []any {
 	}
 
 	// 3. ServerBusy excluded sleep budget (up to 600_000 ms excluded from maxSleep).
+	const serverBusyExcludedLimitMs = 600_000
 	for _, maxSleepMs := range []int{100, 1000} {
 		bo := retry.NewBackofferWithVars(context.Background(), maxSleepMs, defaultVars())
-		busySteps := 0
 		for {
 			if err := bo.Backoff(retry.BoTiKVServerBusy, errors.New("busy")); err != nil {
 				break
 			}
-			busySteps++
 		}
 		busyTotal := bo.GetBackoffSleepMS()["tikvServerBusy"]
+		if busyTotal < serverBusyExcludedLimitMs {
+			panic(fmt.Sprintf("client-go ServerBusy exhausted early at %dms (< %dms)", busyTotal, serverBusyExcludedLimitMs))
+		}
 		// Verify a separate Backoffer with 20 ServerBusy sleeps still has its full maxSleepMs
 		// budget available for non-excluded errors like regionMiss.
 		bo2 := retry.NewBackofferWithVars(context.Background(), maxSleepMs, defaultVars())
@@ -261,8 +261,7 @@ func generateBackoffVectors() []any {
 			ID:                fmt.Sprintf("excluded_server_busy_budget_%d", maxSleepMs),
 			Baseline:          baselineCommit,
 			MaxSleepMs:        maxSleepMs,
-			ServerBusySteps:   busySteps,
-			ServerBusyTotalMs: busyTotal,
+			ExcludedLimitMs:   serverBusyExcludedLimitMs,
 			FollowedByConfig:  "regionMiss",
 			FollowedBySteps:   followSteps,
 			FollowedBySleepMs: bo2.GetBackoffSleepMS()["regionMiss"],

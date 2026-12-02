@@ -313,6 +313,25 @@ impl Backoff {
             .map(|(t, _)| t)
     }
 
+    #[cfg(test)]
+    pub(crate) fn backoff_times_map(&self) -> std::collections::BTreeMap<&'static str, u32> {
+        let mut out = std::collections::BTreeMap::new();
+        let BackoffKind::TimeBudget(TimeBudget {
+            state: Some(state), ..
+        }) = &self.kind
+        else {
+            return out;
+        };
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        for kind in BackoffType::ALL {
+            let times = state.backoff_times[kind as usize];
+            if times > 0 {
+                out.insert(kind.go_config(), times);
+            }
+        }
+        out
+    }
+
     /// The error to return when this backoff refuses another retry after `error`,
     /// associating the exhaustion with `t` when known. A [`time_budget`](Backoff::time_budget)
     /// reports, as client-go does, the kind of error it slept on longest
@@ -707,6 +726,18 @@ const fn go_curve(t: BackoffType) -> (u64, u64, Jitter) {
         // BoPDRPC (config.go:125).
         // go: client-go retry.BoPDRPC L1
         BackoffType::PdRpc => (500, 3000, Jitter::Equal),
+        // BoTiKVDiskFull (config.go:130).
+        // go: client-go retry.BoTiKVDiskFull L1
+        BackoffType::DiskFull => (500, 5000, Jitter::No),
+        // BoMaxTsNotSynced (config.go:135).
+        // go: client-go retry.BoMaxTsNotSynced L1
+        BackoffType::MaxTimestampNotSynced => (2, 500, Jitter::No),
+        // BoRegionRecoveryInProgress (config.go:131).
+        // go: client-go retry.BoRegionRecoveryInProgress L1
+        BackoffType::RegionRecoveryInProgress => (100, 10000, Jitter::Equal),
+        // BoIsWitness (config.go:138).
+        // go: client-go retry.BoIsWitness L1
+        BackoffType::IsWitness => (1000, 10000, Jitter::Equal),
     }
 }
 
@@ -1271,6 +1302,10 @@ mod test {
                 "txnNotFound" => BackoffType::TxnNotFound,
                 "regionNotInitialized" => BackoffType::RegionNotInitialized,
                 "pdRPC" => BackoffType::PdRpc,
+                "tikvDiskFull" => BackoffType::DiskFull,
+                "maxTsNotSynced" => BackoffType::MaxTimestampNotSynced,
+                "regionRecoveryInProgress" => BackoffType::RegionRecoveryInProgress,
+                "isWitness" => BackoffType::IsWitness,
                 other => panic!("unexpected backoff config in vector: {other}"),
             }
         }
@@ -1321,12 +1356,6 @@ mod test {
                     let cap = (cap_ms >= 0).then(|| Duration::from_millis(cap_ms as u64));
                     let exp_min = v["expected_min_ms"].as_u64().unwrap();
                     let exp_max = v["expected_max_ms"].as_u64().unwrap();
-                    let obs_min = v["observed_min_ms"].as_u64().unwrap();
-                    let obs_max = v["observed_max_ms"].as_u64().unwrap();
-                    assert!(
-                        obs_min >= exp_min && obs_max <= exp_max,
-                        "vector {id}: Go observed [{obs_min}, {obs_max}] outside [{exp_min}, {exp_max}]"
-                    );
 
                     for _ in 0..64 {
                         let mut bo = Backoff::time_budget(1_000_000).start();
@@ -1345,9 +1374,14 @@ mod test {
                 }
                 "excluded_server_busy" => {
                     let max_sleep_ms = v["max_sleep_ms"].as_u64().unwrap();
+                    let excluded_limit_ms = v["excluded_limit_ms"].as_u64().unwrap();
                     let follow_cfg = parse_config(v["followed_by_config"].as_str().unwrap());
                     let expected_follow_steps = v["followed_by_steps"].as_u64().unwrap() as usize;
                     let expected_follow_ms = v["followed_by_sleep_ms"].as_u64().unwrap();
+                    assert_eq!(
+                        excluded_limit_ms, SERVER_BUSY_EXCLUDED_MS,
+                        "vector {id}: excluded limit mismatch"
+                    );
 
                     // Exhausting ServerBusy alone must exceed SERVER_BUSY_EXCLUDED_MS (600s).
                     let mut bo = Backoff::time_budget(max_sleep_ms).start();
@@ -1467,6 +1501,6 @@ mod test {
                 other => panic!("unexpected backoff vector kind: {other}"),
             }
         }
-        assert_eq!(replayed, 115, "expected all 115 backoff vectors to replay");
+        assert_eq!(replayed, 165, "expected all 165 backoff vectors to replay");
     }
 }

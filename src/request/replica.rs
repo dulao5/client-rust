@@ -901,6 +901,18 @@ impl ReplicaSelector {
             }
         }
     }
+
+    /// Record a `DataIsNotReady` response on the currently selected replica.
+    ///
+    /// Mirrors `client-go`'s `onDataIsNotReady` (`internal/locate/replica_selector.go:326-335, 507-511`):
+    /// retries in-round with zero backoff while keeping attempts bounded (up to
+    /// [`MAX_REPLICA_ATTEMPT`] in Leader mode, or advancing to the next untried candidate in
+    /// non-Leader modes) so persistent `DataIsNotReady` errors exhaust the round and fall
+    /// through to backoff / cache reload instead of spinning forever.
+    // go: client-go locate.replicaSelector.onDataIsNotReady L2
+    pub(crate) fn on_data_is_not_ready(&mut self) {
+        self.on_stale_command();
+    }
 }
 
 fn fmt_replica_entry(

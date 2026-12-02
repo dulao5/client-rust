@@ -18,12 +18,29 @@ if [[ "$ACTUAL_COMMIT" != "$EXPECTED_COMMIT" ]]; then
   exit 1
 fi
 
-TMP_MOD="$(mktemp -d)"
-trap 'rm -rf "$TMP_MOD"' EXIT
-cp "$SCRIPT_DIR/go.mod" "$TMP_MOD/go.mod"
-cp "$CLIENT_GO_DIR/go.sum" "$TMP_MOD/go.sum"
-printf '\nreplace github.com/tikv/client-go/v2 => %s\n' "$CLIENT_GO_DIR" >>"$TMP_MOD/go.mod"
+CHECK_MODE=0
+if [[ "${1:-}" == "--check" ]]; then
+  CHECK_MODE=1
+elif [[ $# -gt 0 ]]; then
+  echo "usage: $0 [--check]" >&2
+  exit 2
+fi
 
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+cp "$SCRIPT_DIR/go.mod" "$TMP_DIR/go.mod"
+cp "$CLIENT_GO_DIR/go.sum" "$TMP_DIR/go.sum"
+printf '\nreplace github.com/tikv/client-go/v2 => %s\n' "$CLIENT_GO_DIR" >>"$TMP_DIR/go.mod"
+
+VECTORS_DIR="$REPO_ROOT/tests/vectors/client_go_v2"
 cd "$SCRIPT_DIR"
-GOWORK=off "$GO_BIN" mod tidy -modfile="$TMP_MOD/go.mod"
-GOWORK=off "$GO_BIN" run -modfile="$TMP_MOD/go.mod" . --out "$REPO_ROOT/tests/vectors/client_go_v2"
+GOWORK=off "$GO_BIN" mod tidy -modfile="$TMP_DIR/go.mod"
+
+if [[ "$CHECK_MODE" -eq 1 ]]; then
+  OUT_DIR="$TMP_DIR/out"
+  GOWORK=off "$GO_BIN" run -modfile="$TMP_DIR/go.mod" . --out "$OUT_DIR"
+  diff -ru "$VECTORS_DIR" "$OUT_DIR"
+  echo "govec --check: vectors match pinned client-go ($EXPECTED_COMMIT) byte-for-byte."
+else
+  GOWORK=off "$GO_BIN" run -modfile="$TMP_DIR/go.mod" . --out "$VECTORS_DIR"
+fi

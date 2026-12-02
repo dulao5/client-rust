@@ -740,8 +740,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                             || error.proposal_in_merging_mode.is_some()
                             || error.region_not_initialized.is_some()
                             || error.max_timestamp_not_synced.is_some()
-                            || error.disk_full.is_some()
-                            || error.data_is_not_ready.is_some();
+                            || error.disk_full.is_some();
                         let stay_on_region = deadline_fallback_busy
                             || non_leader_busy
                             || in_place_region_err
@@ -1112,6 +1111,16 @@ impl<PdC: PdClient> KVScanner<PdC> {
                                 .map_or(0, |busy| busy.estimated_wait_ms);
                             selector.on_server_is_busy(wait_ms);
                             last_server_busy = Some((region_store, region_error, target));
+                            continue;
+                        }
+                        if region_error.data_is_not_ready.is_some() {
+                            crate::metrics::region_error(&region_error, target.peer.store_id);
+                            last_routing_error = Some((
+                                candidate_region,
+                                Error::RegionError(Box::new(region_error)),
+                                false,
+                            ));
+                            selector.on_data_is_not_ready();
                             continue;
                         }
                         if !target.is_fallback {

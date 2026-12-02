@@ -1146,6 +1146,22 @@ where
                     // `replica_selector.go:534-578`).
                     last_server_busy_response = Some(response);
                 }
+                CandidateAttempt::Response(response)
+                    if response
+                        .region_error
+                        .as_ref()
+                        .is_some_and(|err| err.data_is_not_ready.is_some()) =>
+                {
+                    // client-go `region_request.go:2056-2070` & `replica_selector.go:326-335, 507-511`:
+                    // retry in-round with 0 ms backoff while bounded by `ReplicaSelector`, falling
+                    // through to round exhaustion + backoff if `DataIsNotReady` persists.
+                    if let Some(region_err) = response.region_error {
+                        metrics::region_error(&region_err, target.peer.store_id);
+                        last_routing_error = Some(Error::RegionError(Box::new(region_err)));
+                    }
+                    selector.on_data_is_not_ready();
+                    continue;
+                }
                 CandidateAttempt::OtherError(error) => {
                     return CandidateRoundResult::OtherError(error);
                 }
@@ -1552,7 +1568,6 @@ where
             || error.region_not_initialized.is_some()
             || error.max_timestamp_not_synced.is_some()
             || error.disk_full.is_some()
-            || error.data_is_not_ready.is_some()
         {
             return match retry_on_region_error(
                 context.pd_client.clone(),
@@ -1699,9 +1714,9 @@ pub(crate) async fn retry_on_region_error<PdC: PdClient>(
         return Ok(());
     }
     let backoff_type = metrics::backoff_type_for_region_error(&error);
-    if (error.epoch_not_match.is_some() || error.data_is_not_ready.is_some()) && !force_sleep {
-        // When `current_regions` updates the cache directly (or `DataIsNotReady`, `region_request.go:2056-2070`),
-        // retry immediately without charging or sleeping backoff.
+    if error.epoch_not_match.is_some() && !force_sleep {
+        // When `current_regions` updates the cache directly, retry immediately without charging
+        // or sleeping backoff.
         if handle_region_error(pd_client, &error, region_store).await? {
             return Ok(());
         }
@@ -7631,6 +7646,13 @@ mod test {
             let exp_region_invalidated = v["region_cache_invalidated"].as_bool().unwrap();
             let exp_store_closed = v["store_addr_closed"].as_bool().unwrap();
             let exp_second_addr = v["second_attempt_addr"].as_str().unwrap_or("");
+            let exp_returned_region_err = v["returned_region_err"].as_bool().unwrap();
+            let exp_go_backoff_times: std::collections::BTreeMap<String, u32> = v["backoff_times"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, val)| (k.clone(), val.as_u64().unwrap() as u32))
+                .collect();
             replayed += 1;
 
             let injected = make_err(id);
@@ -7680,14 +7702,20 @@ mod test {
                 version: 100,
                 ..Default::default()
             };
+            let bo = Backoff::time_budget(20_000).start();
             let start = tokio::time::Instant::now();
             let res = crate::request::PlanBuilder::new(pd_client.clone(), Keyspace::Disable, req)
-                .retry_multi_region(Backoff::time_budget(20_000).start())
+                .retry_multi_region(bo.clone())
                 .merge(CollectSingle)
                 .plan()
                 .execute()
                 .await;
             let elapsed = start.elapsed();
+            let actual_backoff_times: std::collections::BTreeMap<String, u32> = bo
+                .backoff_times_map()
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect();
 
             if exp_terminal {
                 assert!(
@@ -7704,6 +7732,10 @@ mod test {
                     elapsed,
                     Duration::ZERO,
                     "vector {id}: no backoff on terminal"
+                );
+                assert!(
+                    actual_backoff_times.is_empty(),
+                    "vector {id}: terminal error must record no backoff, got {actual_backoff_times:?}"
                 );
                 continue;
             }
@@ -7732,8 +7764,26 @@ mod test {
                 "vector {id}: store cache invalidation mismatch (rust={invalidated_store}, go={exp_store_closed})"
             );
 
-            // Leader hint switch (`127.0.0.1:20162` => store 42) must hit store 42 immediately.
-            if id == "not_leader_with_hint" {
+            // Assert exact backoff config name, count, and first-step sleep for every vector:
+            // - Whenever Go's sender itself records a backoff (`!exp_go_backoff_times.is_empty()`),
+            //   `RetryableMultiRegion` must match that exact config name and count.
+            // - For caller-retried cache-miss errors (`exp_returned_region_err && exp_go_backoff_times.is_empty()`
+            //   except in-place `epoch_not_match_with_current_regions`), Go's caller performs one
+            //   `BoRegionMiss` outside `SendReqCtx`; `RetryableMultiRegion` owns that caller retry loop.
+            // - `not_leader_with_hint` charges 1 `regionMiss` step without sleeping (0 ms) to bound
+            //   hint loops, and `stale_command` in `RetryableMultiRegion` uses `staleCommand` (2 ms).
+            if !exp_go_backoff_times.is_empty() {
+                assert_eq!(
+                    actual_backoff_times, exp_go_backoff_times,
+                    "vector {id}: backoff_times mismatch"
+                );
+            } else if id == "epoch_not_match_with_current_regions" || id == "data_is_not_ready" {
+                assert!(
+                    actual_backoff_times.is_empty(),
+                    "vector {id}: expected 0 backoffs, got {actual_backoff_times:?}"
+                );
+                assert_eq!(elapsed, Duration::ZERO, "vector {id}: expected 0ms sleep");
+            } else if id == "not_leader_with_hint" {
                 assert_eq!(exp_second_addr, "127.0.0.1:20162");
                 assert_eq!(*seen_stores.lock().unwrap(), vec![41, 42]);
                 assert_eq!(
@@ -7741,19 +7791,164 @@ mod test {
                     Duration::ZERO,
                     "vector {id}: no sleep on leader hint"
                 );
+                assert_eq!(
+                    actual_backoff_times,
+                    std::collections::BTreeMap::from([("regionMiss".to_owned(), 1)]),
+                    "vector {id}: leader hint charges bounded regionMiss step without sleeping"
+                );
+            } else if id == "stale_command" {
+                assert_eq!(
+                    actual_backoff_times,
+                    std::collections::BTreeMap::from([("staleCommand".to_owned(), 1)]),
+                    "vector {id}: stale_command uses BoStaleCmd in RetryableMultiRegion"
+                );
+                assert_eq!(
+                    elapsed,
+                    Duration::from_millis(2),
+                    "vector {id}: staleCommand first sleep"
+                );
+            } else {
+                assert!(
+                    exp_returned_region_err,
+                    "vector {id}: unexpected empty Go backoff_times without returned_region_err"
+                );
+                assert_eq!(
+                    actual_backoff_times,
+                    std::collections::BTreeMap::from([("regionMiss".to_owned(), 1)]),
+                    "vector {id}: caller-retried cache miss must use BoRegionMiss"
+                );
+                assert_eq!(
+                    elapsed,
+                    Duration::from_millis(2),
+                    "vector {id}: regionMiss first sleep"
+                );
             }
 
-            // `data_is_not_ready` and `epoch_not_match_with_current_regions` retry with 0 sleep.
-            if matches!(
-                id,
-                "data_is_not_ready" | "epoch_not_match_with_current_regions"
-            ) {
-                assert_eq!(elapsed, Duration::ZERO, "vector {id}: expected 0ms sleep");
+            // Verify first-step sleep matches each dedicated client-go curve.
+            match id {
+                "disk_full" => assert_eq!(elapsed, Duration::from_millis(500), "vector {id}"),
+                "max_timestamp_not_synced"
+                | "read_index_not_ready"
+                | "proposal_in_merging_mode"
+                | "region_not_initialized"
+                | "not_leader_without_hint" => {
+                    assert_eq!(elapsed, Duration::from_millis(2), "vector {id}");
+                }
+                "recovery_in_progress" => assert!(
+                    (Duration::from_millis(50)..Duration::from_millis(100)).contains(&elapsed),
+                    "vector {id}: expected EqualJitter(100ms) in [50ms, 100ms), got {elapsed:?}"
+                ),
+                "is_witness" => assert!(
+                    (Duration::from_millis(500)..Duration::from_millis(1000)).contains(&elapsed),
+                    "vector {id}: expected EqualJitter(1000ms) in [500ms, 1000ms), got {elapsed:?}"
+                ),
+                "server_is_busy_zero_wait" | "server_is_busy_with_wait" => assert!(
+                    (Duration::from_millis(1000)..Duration::from_millis(2000)).contains(&elapsed),
+                    "vector {id}: expected EqualJitter(2000ms) in [1000ms, 2000ms), got {elapsed:?}"
+                ),
+                _ => {}
             }
         }
         assert_eq!(
             replayed, 22,
             "expected all 22 region_error vectors to replay"
+        );
+    }
+
+    // go: client-go locate.replicaSelector.onDataIsNotReady L2
+    // Persistent `DataIsNotReady` must stay bounded by `ReplicaSelector` + backoff budget
+    // instead of spinning in a 0 ms infinite loop on both `RetryableMultiRegion` and `KVScanner`.
+    #[tokio::test(start_paused = true)]
+    async fn persistent_data_is_not_ready_terminates_cleanly() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+            attempts_hook.fetch_add(1, Ordering::SeqCst);
+            let err = errorpb::Error {
+                data_is_not_ready: Some(errorpb::DataIsNotReady {
+                    region_id: 1,
+                    peer_id: 101,
+                    safe_ts: 10,
+                }),
+                ..Default::default()
+            };
+            if req.is::<kvrpcpb::GetRequest>() {
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    region_error: Some(err),
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>);
+            }
+            if req.is::<kvrpcpb::ScanRequest>() {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    region_error: Some(err),
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>);
+            }
+            panic!("unexpected request in persistent_data_is_not_ready_terminates_cleanly");
+        });
+        let pd_client =
+            PlanCachePdClient::new(vec![multi_peer_region(1, vec![], vec![], 1, &[41, 42])], kv);
+
+        // 1. PlanBuilder::retry_multi_region terminates cleanly when budget exhausts.
+        let req = kvrpcpb::GetRequest {
+            key: b"a".to_vec(),
+            version: 100,
+            ..Default::default()
+        };
+        let err = crate::request::PlanBuilder::new(pd_client.clone(), Keyspace::Disable, req)
+            .retry_multi_region(Backoff::time_budget(20).start())
+            .merge(CollectSingle)
+            .plan()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::RegionMiss,
+                    ref last,
+                } if matches!(**last, Error::RegionError(ref re) if re.data_is_not_ready.is_some())
+            ),
+            "expected BackoffExhausted(RegionMiss, DataIsNotReady), got {err:?}"
+        );
+        let plan_attempts = attempts.swap(0, Ordering::SeqCst);
+        assert!(
+            (10..=100).contains(&plan_attempts),
+            "expected bounded retry count, got {plan_attempts}"
+        );
+
+        // 2. KVScanner terminates cleanly when budget exhausts.
+        let txn = crate::Transaction::new(
+            crate::Timestamp::from_version(100),
+            pd_client,
+            crate::TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(crate::RetryOptions::new(
+                    Backoff::time_budget(20),
+                    Backoff::no_backoff(),
+                )),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (b"a".to_vec()..b"z".to_vec()).into(),
+            crate::ScanOptions::default(),
+        );
+        let scan_err = scanner.next().await.unwrap_err();
+        assert!(
+            matches!(
+                scan_err,
+                Error::BackoffExhausted {
+                    kind: BackoffType::RegionMiss,
+                    ref last,
+                } if matches!(**last, Error::RegionError(ref re) if re.data_is_not_ready.is_some())
+            ),
+            "expected scanner BackoffExhausted(RegionMiss, DataIsNotReady), got {scan_err:?}"
+        );
+        let scan_attempts = attempts.load(Ordering::SeqCst);
+        assert!(
+            (10..=100).contains(&scan_attempts),
+            "expected bounded scanner retry count, got {scan_attempts}"
         );
     }
 }
