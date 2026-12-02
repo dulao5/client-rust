@@ -375,13 +375,23 @@ impl RegionCacheMap {
             }
             if old_ver == &new_ver && (preserve_existing_leader || region.leader.is_none()) {
                 if let Some(existing) = self.ver_id_to_region.get(old_ver) {
-                    if existing.region.leader.is_some() {
-                        if !existing.need_expire_after_ttl() {
+                    if let Some(existing_leader) = existing.region.leader.as_ref() {
+                        let peer_set_changed = existing.region.has_down_peers()
+                            != region.has_down_peers()
+                            || existing.region.region.peers != region.region.peers;
+                        let existing_leader_in_incoming = region.region.peers.is_empty()
+                            || region.region.peers.iter().any(|p| {
+                                p.id == existing_leader.id && p.store_id == existing_leader.store_id
+                            });
+                        if !existing.need_expire_after_ttl()
+                            && !region.has_down_peers()
+                            && !peer_set_changed
+                        {
                             existing.refresh_ttl(ttl_ms);
                             return;
                         }
-                        if region.leader.is_none() {
-                            preserved_leader = existing.region.leader.clone();
+                        if region.leader.is_none() && existing_leader_in_incoming {
+                            preserved_leader = Some(existing_leader.clone());
                         }
                     }
                 }
@@ -5662,5 +5672,106 @@ mod test {
             .get_cached_region_by_ver_id(&with_down.ver_id())
             .await
             .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_ver_id_reload_with_down_peers_updates_peers_freezes_ttl_and_does_not_resurrect_down_leader(
+    ) {
+        use super::RegionCacheConfig;
+        use std::time::Duration;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let config = RegionCacheConfig {
+            ttl: Duration::from_secs(600),
+            jitter: Duration::ZERO,
+            gc_interval: Duration::from_secs(3600),
+            gc_limit: 50,
+            store_refresh_interval: Duration::from_secs(3600),
+        };
+        let cache = RegionCache::with_config(pd, config);
+        cache.shutdown();
+
+        let p1 = metapb::Peer {
+            id: 101,
+            store_id: 41,
+            ..Default::default()
+        };
+        let p2 = metapb::Peer {
+            id: 102,
+            store_id: 42,
+            ..Default::default()
+        };
+        let p3 = metapb::Peer {
+            id: 103,
+            store_id: 43,
+            ..Default::default()
+        };
+        let make_region = |peers: Vec<metapb::Peer>, leader: Option<metapb::Peer>, down: bool| {
+            RegionWithLeader::new(
+                metapb::Region {
+                    id: 1,
+                    start_key: vec![],
+                    end_key: vec![],
+                    region_epoch: Some(RegionEpoch {
+                        conf_ver: 1,
+                        version: 1,
+                    }),
+                    peers,
+                    ..Default::default()
+                },
+                leader,
+            )
+            .with_down_peers(down)
+        };
+
+        // 1. Healthy cached region [p1(leader), p2, p3] at t = 0s.
+        let healthy = make_region(
+            vec![p1.clone(), p2.clone(), p3.clone()],
+            Some(p1.clone()),
+            false,
+        );
+        let ver_id = healthy.ver_id();
+        cache.add_region(healthy.clone()).await;
+
+        // 2. Same ver_id batch reload where follower p3 is down (preserve_existing_leader = true):
+        //    must replace cached peers & freeze TTL instead of taking the refresh_ttl fast path.
+        tokio::time::advance(Duration::from_secs(100)).await;
+        let follower_down = make_region(vec![p1.clone(), p2.clone()], Some(p1.clone()), true);
+        cache.insert_regions_batch(&[follower_down]).await;
+        let cached = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+        assert!(cached.has_down_peers());
+        assert_eq!(cached.leader, Some(p1.clone()));
+        assert_eq!(cached.region.peers, vec![p1.clone(), p2.clone()]);
+
+        // 3. Same ver_id reload where leader p1 itself was filtered out as a down peer
+        //    (existing already has NEED_EXPIRE_AFTER_TTL set): must NOT resurrect p1 into leader.
+        let leader_down = make_region(vec![p2.clone(), p3.clone()], None, true);
+        cache.add_region(leader_down.clone()).await;
+        let cached = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+        assert!(cached.has_down_peers());
+        assert_eq!(cached.leader, None);
+        assert_eq!(cached.region.peers, vec![p2.clone(), p3.clone()]);
+
+        // 4. Same check starting from a healthy (unfrozen) cached region: must neither take the
+        //    refresh_ttl early exit nor resurrect p1.
+        cache.add_region(healthy.clone()).await;
+        let restored = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+        assert!(!restored.has_down_peers());
+        assert_eq!(
+            restored.region.peers,
+            vec![p1.clone(), p2.clone(), p3.clone()]
+        );
+
+        cache.add_region(leader_down).await;
+        let cached = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+        assert!(cached.has_down_peers());
+        assert_eq!(cached.leader, None);
+        assert_eq!(cached.region.peers, vec![p2, p3]);
+
+        // Confirm TTL stays frozen at 600s from insertion (does not slide forward on lookup).
+        tokio::time::advance(Duration::from_secs(400)).await;
+        assert!(cache.get_cached_region_by_ver_id(&ver_id).await.is_some());
+        tokio::time::advance(Duration::from_secs(250)).await;
+        assert!(cache.get_cached_region_by_ver_id(&ver_id).await.is_none());
     }
 }

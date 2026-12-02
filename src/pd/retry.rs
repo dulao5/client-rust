@@ -427,14 +427,57 @@ fn normalize_leader(leader: Option<metapb::Peer>) -> Option<metapb::Peer> {
     leader.filter(|p| p.id != 0 || p.store_id != 0)
 }
 
+// go: client-go locate.isSamePeer L1
+fn is_same_peer(lhs: &metapb::Peer, rhs: &metapb::Peer) -> bool {
+    lhs.id == rhs.id && lhs.store_id == rhs.store_id
+}
+
+// go: client-go locate.newRegion L2
+// Mirror `internal/locate/region_cache.go:392-428`: record `has_down_peers` (so
+// `CachedRegion::new` sets `NEED_EXPIRE_AFTER_TTL`) and filter PD-reported down peers out
+// of `region.peers` whenever at least one healthy peer remains.
+fn build_region_with_leader(
+    mut region: metapb::Region,
+    leader: Option<metapb::Peer>,
+    down_peers: &[pdpb::PeerStats],
+) -> RegionWithLeader {
+    let mut leader = normalize_leader(leader);
+    let has_down_peers = !down_peers.is_empty();
+    if has_down_peers && !region.peers.is_empty() {
+        let is_down = |peer: &metapb::Peer| {
+            down_peers
+                .iter()
+                .filter_map(|dp| dp.peer.as_ref())
+                .any(|dp| is_same_peer(dp, peer))
+        };
+        let available: Vec<metapb::Peer> = region
+            .peers
+            .iter()
+            .filter(|peer| !is_down(peer))
+            .cloned()
+            .collect();
+        let first_selectable_voter = available
+            .iter()
+            .find(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
+            .cloned();
+        if let Some(fallback_leader) = first_selectable_voter {
+            if leader.as_ref().is_some_and(is_down) {
+                // Mirror `client-go` `newRegion` (`region_cache.go:375, 422`): when the reported
+                // leader is filtered out as down, fall back to the first remaining selectable voter.
+                leader = Some(fallback_leader);
+            }
+            region.peers = available;
+        }
+    }
+    RegionWithLeader::new(region, leader).with_down_peers(has_down_peers)
+}
+
 fn regions_from_pb_regions(regions: Vec<pdpb::Region>) -> Vec<RegionWithLeader> {
     regions
         .into_iter()
         .filter_map(|r| {
             let region = r.region?;
-            let leader = normalize_leader(r.leader);
-            let has_down_peers = !r.down_peers.is_empty();
-            Some(RegionWithLeader::new(region, leader).with_down_peers(has_down_peers))
+            Some(build_region_with_leader(region, r.leader, &r.down_peers))
         })
         .collect()
 }
@@ -462,11 +505,11 @@ fn region_from_response(
     err: impl FnOnce() -> Error,
 ) -> Result<RegionWithLeader> {
     let region = resp.region.take().ok_or_else(err)?;
-    let has_down_peers = !resp.down_peers.is_empty();
-    Ok(
-        RegionWithLeader::new(region, normalize_leader(resp.leader.take()))
-            .with_down_peers(has_down_peers),
-    )
+    Ok(build_region_with_leader(
+        region,
+        resp.leader.take(),
+        &resp.down_peers,
+    ))
 }
 
 // A node-like thing that can be connected to.
@@ -1535,5 +1578,169 @@ mod test {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn pd_responses_propagate_and_filter_down_peers() {
+        let peer = |id: u64, store_id: u64| metapb::Peer {
+            id,
+            store_id,
+            ..Default::default()
+        };
+        let p1 = peer(101, 41);
+        let p2 = peer(102, 42);
+        let p3 = peer(103, 43);
+        let base_region = |id: u64| metapb::Region {
+            id,
+            peers: vec![p1.clone(), p2.clone(), p3.clone()],
+            ..Default::default()
+        };
+
+        // 1. GetRegionResponse with a down follower filters out p3 and sets has_down_peers().
+        let get_resp = pdpb::GetRegionResponse {
+            region: Some(base_region(1)),
+            leader: Some(p1.clone()),
+            down_peers: vec![pdpb::PeerStats {
+                peer: Some(p3.clone()),
+                down_seconds: 60,
+            }],
+            ..Default::default()
+        };
+        let parsed = region_from_response(get_resp, || Error::RegionNotFoundInResponse {
+            region_id: 1,
+        })
+        .unwrap();
+        assert!(parsed.has_down_peers());
+        assert_eq!(parsed.leader, Some(p1.clone()));
+        assert_eq!(parsed.region.peers, vec![p1.clone(), p2.clone()]);
+
+        // 2. ScanRegionsResponse & BatchScanRegionsResponse propagate has_down_peers() and filter.
+        let pb_regions = vec![
+            pdpb::Region {
+                region: Some(base_region(2)),
+                leader: Some(p1.clone()),
+                down_peers: vec![pdpb::PeerStats {
+                    peer: Some(p2.clone()),
+                    down_seconds: 30,
+                }],
+                ..Default::default()
+            },
+            pdpb::Region {
+                region: Some(base_region(3)),
+                leader: Some(p2.clone()),
+                down_peers: vec![],
+                ..Default::default()
+            },
+        ];
+        let scanned = regions_from_scan_response(pdpb::ScanRegionsResponse {
+            regions: pb_regions.clone(),
+            ..Default::default()
+        });
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned[0].has_down_peers());
+        assert_eq!(scanned[0].region.peers, vec![p1.clone(), p3.clone()]);
+        assert!(!scanned[1].has_down_peers());
+        assert_eq!(
+            scanned[1].region.peers,
+            vec![p1.clone(), p2.clone(), p3.clone()]
+        );
+
+        let batch_scanned = regions_from_batch_scan_response(pdpb::BatchScanRegionsResponse {
+            regions: pb_regions,
+            ..Default::default()
+        });
+        assert_eq!(batch_scanned, scanned);
+
+        // 3. If the reported leader itself is in down_peers while selectable voters remain,
+        //    fall back to the first remaining selectable voter (matching client-go `region_cache.go:375, 422`).
+        let leader_down = region_from_response(
+            pdpb::GetRegionResponse {
+                region: Some(base_region(4)),
+                leader: Some(p1.clone()),
+                down_peers: vec![pdpb::PeerStats {
+                    peer: Some(p1.clone()),
+                    down_seconds: 45,
+                }],
+                ..Default::default()
+            },
+            || Error::RegionNotFoundInResponse { region_id: 4 },
+        )
+        .unwrap();
+        assert!(leader_down.has_down_peers());
+        assert_eq!(leader_down.leader, Some(p2.clone()));
+        assert_eq!(leader_down.region.peers, vec![p2.clone(), p3.clone()]);
+
+        // 4. Safety fallback: if every peer is listed in down_peers, keep peers intact while
+        //    still marking has_down_peers() so TTL stays frozen.
+        let all_down = region_from_response(
+            pdpb::GetRegionResponse {
+                region: Some(base_region(5)),
+                leader: Some(p1.clone()),
+                down_peers: vec![
+                    pdpb::PeerStats {
+                        peer: Some(p1.clone()),
+                        down_seconds: 60,
+                    },
+                    pdpb::PeerStats {
+                        peer: Some(p2.clone()),
+                        down_seconds: 60,
+                    },
+                    pdpb::PeerStats {
+                        peer: Some(p3.clone()),
+                        down_seconds: 60,
+                    },
+                ],
+                ..Default::default()
+            },
+            || Error::RegionNotFoundInResponse { region_id: 5 },
+        )
+        .unwrap();
+        assert!(all_down.has_down_peers());
+        assert_eq!(all_down.leader, Some(p1.clone()));
+        assert_eq!(all_down.region.peers, vec![p1.clone(), p2.clone(), p3]);
+
+        // 5. Safety fallback: if filtering down_peers would leave only Learner or Witness peers
+        //    (zero selectable voters), keep peers intact so ReplicaSelector still has candidates.
+        let learner = metapb::Peer {
+            id: 104,
+            store_id: 44,
+            role: metapb::PeerRole::Learner as i32,
+            ..Default::default()
+        };
+        let witness = metapb::Peer {
+            id: 105,
+            store_id: 45,
+            is_witness: true,
+            ..Default::default()
+        };
+        let only_non_voters_left = region_from_response(
+            pdpb::GetRegionResponse {
+                region: Some(metapb::Region {
+                    id: 6,
+                    peers: vec![p1.clone(), p2.clone(), learner.clone(), witness.clone()],
+                    ..Default::default()
+                }),
+                leader: Some(p1.clone()),
+                down_peers: vec![
+                    pdpb::PeerStats {
+                        peer: Some(p1.clone()),
+                        down_seconds: 60,
+                    },
+                    pdpb::PeerStats {
+                        peer: Some(p2.clone()),
+                        down_seconds: 60,
+                    },
+                ],
+                ..Default::default()
+            },
+            || Error::RegionNotFoundInResponse { region_id: 6 },
+        )
+        .unwrap();
+        assert!(only_non_voters_left.has_down_peers());
+        assert_eq!(only_non_voters_left.leader, Some(p1.clone()));
+        assert_eq!(
+            only_non_voters_left.region.peers,
+            vec![p1, p2, learner, witness]
+        );
     }
 }
