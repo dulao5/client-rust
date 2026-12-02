@@ -1329,6 +1329,8 @@ async fn get_at_max_ts<PdC: PdClient>(
         read_ctx.priority = Some(kvrpcpb::CommandPri::High);
     }
     loop {
+        // go: client-go txnsnapshot.KVSnapshot.get beforeSendPointGet L1
+        fail_point!("before-send-point-get");
         let mut request = new_get_request(key.clone(), Timestamp::from_version(u64::MAX));
         apply_read_context(&read_ctx, &mut request.context);
         // A lock fails the plan at once (no lock backoff): it is handled below.
