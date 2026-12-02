@@ -777,4 +777,95 @@ mod tests {
         assert!(err.to_string().contains("invalid prevSecond"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    // go: client-go oracle.pdOracle.ValidateReadTS L2
+    // Replays all 31 differential oracle vectors (`tso_compose`, `validate_read_ts`, `stale_ts`)
+    // in `tests/vectors/client_go_v2/oracle.jsonl` generated from pinned `client-go`
+    // (`c3b50791b9fb`, `oracle/oracle.go` & `oracle/oracles/pd.go`).
+    #[tokio::test(start_paused = true)]
+    async fn govec_replay_oracle_vectors() {
+        let raw = include_str!("../../tests/vectors/client_go_v2/oracle.jsonl");
+        let mut replayed = 0usize;
+        for (line_no, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("oracle.jsonl:{}: {e}", line_no + 1));
+            let kind = v["kind"].as_str().unwrap();
+            let id = v["id"].as_str().unwrap();
+            replayed += 1;
+
+            match kind {
+                "tso_compose" => {
+                    let physical = v["physical"].as_i64().unwrap();
+                    let logical = v["logical"].as_i64().unwrap();
+                    let exp_composed = v["composed"].as_u64().unwrap();
+                    let exp_phys = v["extracted_physical"].as_i64().unwrap();
+                    let exp_log = v["extracted_logical"].as_i64().unwrap();
+
+                    let ts = ts_from_physical_logical(physical, logical);
+                    assert_eq!(ts.version(), exp_composed, "vector {id}: ComposeTS");
+                    let roundtrip = Timestamp::from_version(exp_composed);
+                    assert_eq!(roundtrip.physical, exp_phys, "vector {id}: ExtractPhysical");
+                    assert_eq!(roundtrip.logical, exp_log, "vector {id}: ExtractLogical");
+                }
+                "validate_read_ts" => {
+                    let cached_phys = v["cached_physical_ms"].as_i64().unwrap();
+                    let cached_log = v["cached_logical"].as_i64().unwrap();
+                    let fresh_phys = v["fresh_physical_ms"].as_i64().unwrap();
+                    let fresh_log = v["fresh_logical"].as_i64().unwrap();
+                    let read_ts = v["read_ts"].as_u64().unwrap();
+                    let is_stale_read = v["is_stale_read"].as_bool().unwrap();
+                    let exp_result = v["expected_result"].as_str().unwrap();
+                    let exp_pd_calls = v["expected_pd_calls"].as_u64().unwrap() as usize;
+
+                    let pd_calls = Arc::new(AtomicUsize::new(0));
+                    let pd_calls_c = pd_calls.clone();
+                    let lr = LowResolutionTs::with_fetcher(Arc::new(move || {
+                        pd_calls_c.fetch_add(1, Ordering::SeqCst);
+                        async move { Ok(ts_from_physical_logical(fresh_phys, fresh_log)) }.boxed()
+                    }));
+                    lr.set_last_ts(&ts_from_physical_logical(cached_phys, cached_log));
+
+                    let res = lr.validate_read_ts(read_ts, is_stale_read).await;
+                    let actual = match &res {
+                        Ok(()) => "ok",
+                        Err(Error::ReadTsOutOfRange { .. }) => "out_of_range",
+                        Err(Error::LatestStaleRead) => "latest_stale_read",
+                        Err(Error::FutureTsRead { .. }) => "future_ts_read",
+                        Err(other) => panic!("vector {id}: unexpected error variant: {other:?}"),
+                    };
+                    assert_eq!(actual, exp_result, "vector {id}: result mismatch ({res:?})");
+                    assert_eq!(
+                        pd_calls.load(Ordering::SeqCst),
+                        exp_pd_calls,
+                        "vector {id}: PD RPC count mismatch"
+                    );
+                }
+                "stale_ts" => {
+                    let cached_phys = v["cached_physical_ms"].as_i64().unwrap();
+                    let cached_log = v["cached_logical"].as_i64().unwrap();
+                    let prev_second = v["prev_second"].as_u64().unwrap();
+                    let expect_err = v["expect_err"].as_bool().unwrap();
+
+                    let lr = LowResolutionTs::new();
+                    lr.set_last_ts(&ts_from_physical_logical(cached_phys, cached_log));
+                    let res = lr.cached_stale_ts(prev_second);
+                    if expect_err {
+                        assert!(res.is_err(), "vector {id}: expected error, got {res:?}");
+                    } else {
+                        let exp_ts = v["expected_ts"].as_u64().unwrap();
+                        assert_eq!(
+                            res.unwrap(),
+                            exp_ts,
+                            "vector {id}: stale_ts mismatch under paused clock"
+                        );
+                    }
+                }
+                other => panic!("unexpected oracle vector kind: {other}"),
+            }
+        }
+        assert_eq!(replayed, 31, "expected all 31 oracle vectors to replay");
+    }
 }

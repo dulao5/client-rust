@@ -8,6 +8,8 @@ Generates ground-truth differential JSONL vectors from the pinned `client-go` v2
 |---|---|---|
 | `tests/vectors/client_go_v2/backoff.jsonl` (165 vectors) | `config/retry/{config,backoff}.go` (`Backoffer`, `newBackoffFn`, `isSleepExcluded`, `Fork`, `longestSleepCfg`) | `src/backoff.rs::test::govec_replay_backoff_vectors` |
 | `tests/vectors/client_go_v2/region_error.jsonl` (22 vectors) | `internal/locate/region_request.go:1789-2107` (`RegionRequestSender.onRegionError`) | `src/request/plan.rs::test::govec_replay_region_error_vectors`, `src/transaction/copr_sender.rs::tests::govec_replay_cop_sender_region_error_vectors` |
+| `tests/vectors/client_go_v2/key_encoding.jsonl` (102 vectors) | `util/codec/bytes.go`, `internal/apicodec/codec_v2.go` (`EncodeBytes`, `DecodeBytes`, `NewCodecV2`, `EncodeKey`, `EncodeRange`, `EncodeRegionRange`) | `src/kv/codec.rs::test::govec_replay_memcomparable_key_vectors`, `src/request/keyspace.rs::tests::govec_replay_keyspace_encoding_vectors` |
+| `tests/vectors/client_go_v2/oracle.jsonl` (31 vectors) | `oracle/oracle.go`, `oracle/oracles/pd.go` (`ComposeTS`, `ExtractPhysical`, `ExtractLogical`, `ValidateReadTS`, `GetStaleTimestamp`) | `src/pd/low_resolution_ts.rs::tests::govec_replay_oracle_vectors` |
 
 ## Regenerating & Checking
 

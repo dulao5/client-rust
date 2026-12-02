@@ -1341,19 +1341,15 @@ impl<PdC: PdClient> KVScanner<PdC> {
     }
 }
 
+// go: client-go apicodec.codecV2.EncodeRange L2
 fn encode_txn_bounds(lower: &Key, upper: Option<&Key>, keyspace: Keyspace) -> (Vec<u8>, Vec<u8>) {
     let enc_lower: Vec<u8> = lower.clone().encode_keyspace(keyspace, KeyMode::Txn).into();
     let enc_upper: Vec<u8> = match upper {
         Some(u) if !u.is_empty() => u.clone().encode_keyspace(keyspace, KeyMode::Txn).into(),
         _ => match keyspace {
-            Keyspace::Enable { keyspace_id } => Key::EMPTY
-                .encode_keyspace(
-                    Keyspace::Enable {
-                        keyspace_id: keyspace_id + 1,
-                    },
-                    KeyMode::Txn,
-                )
-                .into(),
+            Keyspace::Enable { keyspace_id } => {
+                crate::request::keyspace::keyspace_end_prefix(keyspace_id, KeyMode::Txn).to_vec()
+            }
             _ => Vec::new(),
         },
     };
@@ -2609,9 +2605,30 @@ mod tests {
         Ok(out)
     }
 
+    #[test]
+    fn encode_txn_bounds_max_keyspace_unbounded_does_not_wrap() {
+        let max_ks = Keyspace::Enable {
+            keyspace_id: 0x00ff_ffff,
+        };
+        let (lower, upper) = super::encode_txn_bounds(&Key::EMPTY, None, max_ks);
+        assert_eq!(lower, vec![b'x', 0xff, 0xff, 0xff]);
+        assert_eq!(upper, vec![b'y', 0x00, 0x00, 0x00]);
+        assert!(lower < upper);
+
+        let (lower2, upper2) = super::encode_txn_bounds(&Key::from(b"abc".to_vec()), None, max_ks);
+        assert_eq!(lower2, vec![b'x', 0xff, 0xff, 0xff, b'a', b'b', b'c']);
+        assert_eq!(upper2, vec![b'y', 0x00, 0x00, 0x00]);
+        assert!(lower2 < upper2);
+
+        let (lower3, upper3) = super::encode_txn_bounds(&Key::EMPTY, Some(&Key::EMPTY), max_ks);
+        assert_eq!(lower3, vec![b'x', 0xff, 0xff, 0xff]);
+        assert_eq!(upper3, vec![b'y', 0x00, 0x00, 0x00]);
+    }
+
     #[rstest::rstest]
     #[case(Keyspace::Disable)]
     #[case(Keyspace::Enable { keyspace_id: 0 })]
+    #[case(Keyspace::Enable { keyspace_id: 0x00ff_ffff })]
     #[tokio::test]
     async fn kv_scanner_forward_and_reverse_across_three_regions_with_region_cache(
         #[case] keyspace: Keyspace,

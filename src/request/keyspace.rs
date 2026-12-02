@@ -87,11 +87,8 @@ impl EncodeKeyspace for BoundRange {
                 Bound::Excluded(key.encode_keyspace(keyspace, key_mode))
             }
             _ => match keyspace {
-                Keyspace::Enable { keyspace_id } => Bound::Excluded(Key::EMPTY.encode_keyspace(
-                    Keyspace::Enable {
-                        keyspace_id: keyspace_id + 1,
-                    },
-                    key_mode,
+                Keyspace::Enable { keyspace_id } => Bound::Excluded(Key::from(
+                    keyspace_end_prefix(keyspace_id, key_mode).to_vec(),
                 )),
                 _ => Bound::Excluded(Key::EMPTY),
             },
@@ -262,6 +259,7 @@ impl EncodeKeyspace for Vec<crate::proto::kvrpcpb::LockInfo> {
     }
 }
 
+// go: client-go apicodec.NewCodecV2 L2
 fn keyspace_prefix(keyspace_id: u32, key_mode: KeyMode) -> [u8; KEYSPACE_PREFIX_LEN] {
     let mut prefix = keyspace_id.to_be_bytes();
     prefix[0] = match key_mode {
@@ -269,6 +267,21 @@ fn keyspace_prefix(keyspace_id: u32, key_mode: KeyMode) -> [u8; KEYSPACE_PREFIX_
         KeyMode::Txn => TXN_KEY_PREFIX,
     };
     prefix
+}
+
+/// Exclusive upper-bound prefix for an open-ended range in `keyspace_id` (`client-go`
+/// `internal/apicodec/codec_v2.go:88-89`: `binary.BigEndian.PutUint32(endKey, prefixVal + 1)`).
+///
+/// Carrying across the full big-endian 4-byte prefix ensures max 24-bit `keyspace_id = 0x00ff_ffff`
+/// advances `[b'x', 0xff, 0xff, 0xff]` → `[b'y', 0x00, 0x00, 0x00]` (and `b'r'` → `b's'`) instead
+/// of wrapping back to keyspace `0`.
+// go: client-go apicodec.NewCodecV2 L1
+pub(crate) fn keyspace_end_prefix(
+    keyspace_id: u32,
+    key_mode: KeyMode,
+) -> [u8; KEYSPACE_PREFIX_LEN] {
+    let prefix = keyspace_prefix(keyspace_id, key_mode);
+    (u32::from_be_bytes(prefix) + 1).to_be_bytes()
 }
 
 fn prepend_bytes<const N: usize>(vec: &mut Vec<u8>, prefix: &[u8; N]) {
@@ -646,5 +659,103 @@ mod tests {
         };
         let out = vec![malformed].truncate_keyspace(keyspace);
         assert_eq!(out[0].secondaries, vec![vec![], vec![b's']]);
+    }
+
+    // go: client-go apicodec.NewCodecV2 L2
+    // Replays all `keyspace_key` and `keyspace_range` differential vectors in
+    // `tests/vectors/client_go_v2/key_encoding.jsonl` generated from pinned `client-go`
+    // (`c3b50791b9fb`, `internal/apicodec/codec_v2.go`), including `maxKeyspaceID = 0x00ff_ffff`.
+    #[test]
+    fn govec_replay_keyspace_encoding_vectors() {
+        use crate::kv::codec::BytesEncoder;
+
+        fn decode_hex(s: &str) -> Vec<u8> {
+            assert_eq!(s.len() % 2, 0, "odd hex length: {s}");
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        fn memcmp_encode(raw: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.encode_bytes(raw, false).unwrap();
+            out
+        }
+
+        let raw = include_str!("../../tests/vectors/client_go_v2/key_encoding.jsonl");
+        let mut replayed_keys = 0usize;
+        let mut replayed_ranges = 0usize;
+        for (line_no, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("key_encoding.jsonl:{}: {e}", line_no + 1));
+            let kind = v["kind"].as_str().unwrap();
+            let id = v["id"].as_str().unwrap();
+
+            match kind {
+                "keyspace_key" => {
+                    replayed_keys += 1;
+                    let mode = match v["mode"].as_str().unwrap() {
+                        "txn" => KeyMode::Txn,
+                        "raw" => KeyMode::Raw,
+                        other => panic!("unexpected mode {other}"),
+                    };
+                    let ks = Keyspace::Enable {
+                        keyspace_id: v["keyspace_id"].as_u64().unwrap() as u32,
+                    };
+                    let logical = decode_hex(v["key_hex"].as_str().unwrap());
+                    let exp_enc = decode_hex(v["encoded_hex"].as_str().unwrap());
+                    let exp_reg = decode_hex(v["region_key_hex"].as_str().unwrap());
+
+                    let enc: Vec<u8> = Key::from(logical.clone()).encode_keyspace(ks, mode).into();
+                    assert_eq!(enc, exp_enc, "vector {id}: EncodeKey");
+                    assert_eq!(memcmp_encode(&enc), exp_reg, "vector {id}: EncodeRegionKey");
+
+                    let dec: Vec<u8> = Key::from(enc).truncate_keyspace(ks).into();
+                    assert_eq!(dec, logical, "vector {id}: DecodeKey roundtrip");
+                }
+                "keyspace_range" => {
+                    replayed_ranges += 1;
+                    let mode = match v["mode"].as_str().unwrap() {
+                        "txn" => KeyMode::Txn,
+                        "raw" => KeyMode::Raw,
+                        other => panic!("unexpected mode {other}"),
+                    };
+                    let ks = Keyspace::Enable {
+                        keyspace_id: v["keyspace_id"].as_u64().unwrap() as u32,
+                    };
+                    let start = decode_hex(v["start_hex"].as_str().unwrap());
+                    let end = decode_hex(v["end_hex"].as_str().unwrap());
+                    let exp_start = decode_hex(v["encoded_start_hex"].as_str().unwrap());
+                    let exp_end = decode_hex(v["encoded_end_hex"].as_str().unwrap());
+                    let exp_reg_start = decode_hex(v["region_start_hex"].as_str().unwrap());
+                    let exp_reg_end = decode_hex(v["region_end_hex"].as_str().unwrap());
+
+                    let br: BoundRange = (Key::from(start)..Key::from(end)).into();
+                    let (act_start, act_end) = br.encode_keyspace(ks, mode).into_keys();
+                    let act_start_bytes: Vec<u8> = act_start.into();
+                    let act_end_bytes: Vec<u8> = act_end.expect("keyspace end bound").into();
+                    assert_eq!(act_start_bytes, exp_start, "vector {id}: EncodeRange start");
+                    assert_eq!(act_end_bytes, exp_end, "vector {id}: EncodeRange end");
+                    assert_eq!(
+                        memcmp_encode(&act_start_bytes),
+                        exp_reg_start,
+                        "vector {id}: EncodeRegionRange start"
+                    );
+                    assert_eq!(
+                        memcmp_encode(&act_end_bytes),
+                        exp_reg_end,
+                        "vector {id}: EncodeRegionRange end"
+                    );
+                }
+                "memcomparable_bytes" | "memcomparable_decode_err" => {}
+                other => panic!("unexpected key_encoding vector kind: {other}"),
+            }
+        }
+        assert_eq!(replayed_keys, 36, "expected 36 keyspace_key vectors");
+        assert_eq!(replayed_ranges, 48, "expected 48 keyspace_range vectors");
     }
 }

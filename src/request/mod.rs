@@ -39,7 +39,7 @@ use crate::store::Request;
 use crate::store::{HasKeyErrors, Store};
 use crate::transaction::HasLocks;
 
-mod keyspace;
+pub(crate) mod keyspace;
 pub mod plan;
 mod plan_builder;
 pub(crate) mod replica;
