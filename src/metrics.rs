@@ -466,9 +466,21 @@ pub enum BackoffType {
     /// `BoPDRPC` (label `pdRPC`): PD RPC failures or incomplete/leaderless region scans.
     // go: client-go retry.BoPDRPC L1
     PdRpc,
+    /// `BoTiKVDiskFull` (label `tikvDiskFull`): TiKV reported disk full.
+    // go: client-go retry.BoTiKVDiskFull L1
+    DiskFull,
+    /// `BoMaxTsNotSynced`, whose metric is client-go's `BackoffHistogramEmpty` (label `""`).
+    // go: client-go retry.BoMaxTsNotSynced L1
+    MaxTimestampNotSynced,
+    /// `BoRegionRecoveryInProgress` (label `regionRecoveryInProgress`): region recovery in progress.
+    // go: client-go retry.BoRegionRecoveryInProgress L1
+    RegionRecoveryInProgress,
+    /// `BoIsWitness` (label `isWitness`): target peer is a Raft witness.
+    // go: client-go retry.BoIsWitness L1
+    IsWitness,
 }
 
-pub(crate) const BACKOFF_COUNT: usize = BackoffType::PdRpc as usize + 1;
+pub(crate) const BACKOFF_COUNT: usize = BackoffType::IsWitness as usize + 1;
 
 impl BackoffType {
     /// client-go's config name (`config/retry/config.go:122-140`), which TiDB maps to an error:
@@ -476,7 +488,9 @@ impl BackoffType {
     /// `regionMiss` / `regionScheduling` → `ErrRegionUnavailable`,
     /// `regionNotInitialized` → `ErrRegionNotInitialized`,
     /// `tikvServerBusy` → `ErrTiKVServerBusy`, `staleCommand` → `ErrTiKVStaleCommand`,
-    /// `txnLockFast` / `txnNotFound` → `ErrResolveLockTimeout`.
+    /// `txnLockFast` / `txnNotFound` → `ErrResolveLockTimeout`,
+    /// `tikvDiskFull` → `ErrTiKVDiskFull`, `maxTsNotSynced` → `ErrTiKVMaxTimestampNotSynced`,
+    /// `regionRecoveryInProgress` → `ErrRegionRecoveryInProgress`, `isWitness` → `ErrIsWitness`.
     pub fn go_config(self) -> &'static str {
         match self {
             BackoffType::TikvRpc => "tikvRPC",
@@ -488,6 +502,10 @@ impl BackoffType {
             BackoffType::TxnNotFound => "txnNotFound",
             BackoffType::RegionNotInitialized => "regionNotInitialized",
             BackoffType::PdRpc => "pdRPC",
+            BackoffType::DiskFull => "tikvDiskFull",
+            BackoffType::MaxTimestampNotSynced => "maxTsNotSynced",
+            BackoffType::RegionRecoveryInProgress => "regionRecoveryInProgress",
+            BackoffType::IsWitness => "isWitness",
         }
     }
 
@@ -501,6 +519,10 @@ impl BackoffType {
         BackoffType::TxnNotFound,
         BackoffType::RegionNotInitialized,
         BackoffType::PdRpc,
+        BackoffType::DiskFull,
+        BackoffType::MaxTimestampNotSynced,
+        BackoffType::RegionRecoveryInProgress,
+        BackoffType::IsWitness,
     ];
 }
 const BACKOFF_LABELS: [&str; BACKOFF_COUNT] = [
@@ -513,6 +535,10 @@ const BACKOFF_LABELS: [&str; BACKOFF_COUNT] = [
     "",
     "",
     "pdRPC",
+    "tikvDiskFull",
+    "",
+    "regionRecoveryInProgress",
+    "isWitness",
 ];
 
 static BACKOFF: LazyLock<HistogramVec> = LazyLock::new(|| {
@@ -538,6 +564,14 @@ pub(crate) fn backoff_type_for_region_error(e: &errorpb::Error) -> BackoffType {
         BackoffType::ServerBusy
     } else if e.stale_command.is_some() {
         BackoffType::StaleCommand
+    } else if e.disk_full.is_some() {
+        BackoffType::DiskFull
+    } else if e.max_timestamp_not_synced.is_some() {
+        BackoffType::MaxTimestampNotSynced
+    } else if e.recovery_in_progress.is_some() {
+        BackoffType::RegionRecoveryInProgress
+    } else if e.is_witness.is_some() {
+        BackoffType::IsWitness
     } else if e.not_leader.as_ref().is_some_and(|nl| nl.leader.is_none())
         || e.read_index_not_ready.is_some()
         || e.proposal_in_merging_mode.is_some()
