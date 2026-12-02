@@ -274,15 +274,20 @@ impl Shardable for kvrpcpb::PrewriteRequest {
             .boxed()
     }
 
+    // go: client-go transaction.actionPrewrite.buildPrewriteRequest L2
     fn apply_shard(&mut self, shard: Self::Shard) {
-        // Only need to set secondary keys if we're sending the primary key.
-        if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
-            self.secondaries = vec![];
+        let has_primary = shard.iter().any(|m| m.key == self.primary_lock);
+
+        // Only enable 1PC when the entire transaction fits in this single shard (checked BEFORE
+        // replacing `self.mutations` with `shard`, since `self.mutations.len()` is the total count).
+        if self.try_one_pc && (!has_primary || shard.len() != self.mutations.len()) {
+            self.try_one_pc = false;
         }
 
-        // Only if there is only one request to send
-        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
-            self.try_one_pc = false;
+        // Only need to set secondary keys on the shard that contains the primary key when using
+        // async commit (`prewrite.go:189-194`).
+        if !self.use_async_commit || !has_primary {
+            self.secondaries = vec![];
         }
 
         self.mutations = shard;
@@ -1452,5 +1457,66 @@ mod tests {
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0].0, (vec![0], vec![10]));
         assert_eq!(shards[0].1.id(), 1);
+    }
+
+    // go: client-go transaction.actionPrewrite.buildPrewriteRequest L2
+    #[test]
+    fn prewrite_apply_shard_clears_secondaries_and_one_pc_on_split_shards() {
+        use crate::request::Shardable;
+        use crate::transaction::lowering::new_prewrite_request;
+
+        let make_mut = |k: &[u8]| kvrpcpb::Mutation {
+            op: kvrpcpb::Op::Put as i32,
+            key: k.to_vec(),
+            value: b"v".to_vec(),
+            ..Default::default()
+        };
+        let m_pri = make_mut(b"k1");
+        let m_sec = make_mut(b"k2");
+
+        let mut base = new_prewrite_request(
+            vec![m_pri.clone(), m_sec.clone()],
+            b"k1".to_vec().into(),
+            Timestamp::from_version(10),
+            3_000,
+        );
+        base.use_async_commit = true;
+        base.try_one_pc = true;
+        base.secondaries = vec![b"k2".to_vec()];
+
+        // 1. Single shard containing both primary & secondary keeps `try_one_pc` and `secondaries`.
+        let mut single = base.clone();
+        single.apply_shard(vec![m_pri.clone(), m_sec.clone()]);
+        assert!(single.try_one_pc);
+        assert_eq!(single.secondaries, vec![b"k2".to_vec()]);
+
+        // 2. Primary-only shard of a multi-region split disables `try_one_pc` but keeps `secondaries`.
+        let mut pri_only = base.clone();
+        pri_only.apply_shard(vec![m_pri.clone()]);
+        assert!(!pri_only.try_one_pc);
+        assert_eq!(pri_only.secondaries, vec![b"k2".to_vec()]);
+
+        // 3. Secondary-only shard clears BOTH `try_one_pc` and `secondaries`.
+        //    (Previously `apply_shard` inspected `self.mutations` before updating it, so
+        //    `secondaries` was never cleared; and clearing `secondaries` before the 1PC length
+        //    check would have erroneously kept `try_one_pc = true` for a 1-key secondary shard.)
+        let mut sec_only = base.clone();
+        sec_only.apply_shard(vec![m_sec]);
+        assert!(!sec_only.try_one_pc);
+        assert!(sec_only.secondaries.is_empty());
+
+        // 4. 1PC-only (without `use_async_commit`) keeps `try_one_pc` when single-shard and
+        //    clears it when split, while keeping `secondaries` empty.
+        let mut one_pc_only = base;
+        one_pc_only.use_async_commit = false;
+        one_pc_only.secondaries.clear();
+        let mut one_pc_single = one_pc_only.clone();
+        one_pc_single.apply_shard(vec![m_pri.clone(), make_mut(b"k2")]);
+        assert!(one_pc_single.try_one_pc);
+        assert!(one_pc_single.secondaries.is_empty());
+        let mut one_pc_split = one_pc_only;
+        one_pc_split.apply_shard(vec![m_pri]);
+        assert!(!one_pc_split.try_one_pc);
+        assert!(one_pc_split.secondaries.is_empty());
     }
 }

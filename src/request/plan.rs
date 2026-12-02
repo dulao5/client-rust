@@ -2124,6 +2124,21 @@ impl<P: Plan, Pr: Process<P::Result>> Plan for ProcessResponse<P, Pr> {
 #[derive(Clone, Copy, Debug)]
 pub struct DefaultProcessor;
 
+/// Prewrite-specific lock-handling mode on [`ResolveLock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrewriteLockMode {
+    /// Non-prewrite request: shared-lock wrappers are refused by `reject_shared_locks`.
+    None,
+    /// Optimistic prewrite (`client-go` `txnkv/transaction/prewrite.go:443-499`): expand
+    /// non-empty `shared_lock_infos` into member locks and immediately return `WriteConflict`
+    /// if any plain lock or member has `lock_version > start_ts`.
+    Optimistic,
+    /// Pessimistic prewrite (`client-go` `txnkv/transaction/prewrite.go:443-467`): expand
+    /// non-empty `shared_lock_infos` into member locks before resolution without the
+    /// optimistic early-`WriteConflict` exit.
+    Pessimistic,
+}
+
 pub struct ResolveLock<P: Plan, PdC: PdClient> {
     pub inner: P,
     pub timestamp: Timestamp,
@@ -2142,11 +2157,8 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
     pub read_hints: Option<ReadLockHints>,
     /// With `read_hints`: resolve lite (client-go `ResolveLocksOptions.Lite`).
     pub lite: bool,
-    /// `true` for optimistic `Prewrite` (client-go `actionPrewrite.handleSingleBatch`,
-    /// `txnkv/transaction/prewrite.go:443-499`): encountering any lock (plain or shared-lock
-    /// member) with `lock_version > start_ts` returns `WriteConflict` immediately instead of
-    /// waiting to resolve it.
-    pub optimistic_prewrite: bool,
+    /// Prewrite lock handling (shared-lock expansion and optimistic early `WriteConflict`).
+    pub prewrite_mode: PrewriteLockMode,
 }
 
 impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
@@ -2160,7 +2172,7 @@ impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
             keyspace: self.keyspace,
             read_hints: self.read_hints.clone(),
             lite: self.lite,
-            optimistic_prewrite: self.optimistic_prewrite,
+            prewrite_mode: self.prewrite_mode,
         }
     }
 }
@@ -2226,25 +2238,26 @@ where
             if locks.is_empty() {
                 return Ok(result);
             }
-            if self.optimistic_prewrite {
+            if self.prewrite_mode != PrewriteLockMode::None {
                 // go: client-go transaction.actionPrewrite.handleSingleBatch L1
                 //
-                // If an optimistic prewrite meets a lock with `lock_version > start_ts` (plain
-                // lock or shared-lock member), this transaction is guaranteed to hit a write
-                // conflict; return `WriteConflict` immediately without waiting to resolve the
-                // lock (`txnkv/transaction/prewrite.go:443-499`).
+                // Both optimistic and pessimistic prewrites expand non-empty `shared_lock_infos`
+                // into member locks before resolution (`txnkv/transaction/prewrite.go:443-467`).
+                // Optimistic prewrite additionally returns `WriteConflict` immediately on any
+                // lock with `lock_version > start_ts` (`prewrite.go:456-461, 490-499`).
                 let start_ts = self.timestamp.version();
+                let early_conflict = self.prewrite_mode == PrewriteLockMode::Optimistic;
                 let mut expanded = Vec::with_capacity(locks.len());
                 for lock in locks {
                     if !lock.shared_lock_infos.is_empty() {
                         for member in lock.shared_lock_infos {
-                            if member.lock_version > start_ts {
+                            if early_conflict && member.lock_version > start_ts {
                                 return Err(optimistic_prewrite_write_conflict(start_ts, &member));
                             }
                             expanded.push(member);
                         }
                     } else {
-                        if lock.lock_version > start_ts {
+                        if early_conflict && lock.lock_version > start_ts {
                             return Err(optimistic_prewrite_write_conflict(start_ts, &lock));
                         }
                         expanded.push(lock);
@@ -2767,7 +2780,7 @@ mod test {
                 keyspace: Keyspace::Disable,
                 read_hints: None,
                 lite: false,
-                optimistic_prewrite: false,
+                prewrite_mode: PrewriteLockMode::None,
             },
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
@@ -7304,7 +7317,7 @@ mod test {
         )));
         let res =
             crate::request::PlanBuilder::new(pd_pess, Keyspace::Disable, make_prewrite_req(100))
-                .resolve_lock(
+                .resolve_lock_for_pessimistic_prewrite(
                     Timestamp::from_version(100),
                     Backoff::no_jitter_backoff(2, 100, 5),
                     Keyspace::Disable,
@@ -7318,5 +7331,81 @@ mod test {
         assert!(res.is_ok(), "pessimistic prewrite must resolve and retry");
         assert_eq!(pess_checks.load(Ordering::SeqCst), 1);
         assert_eq!(pess_attempts.load(Ordering::SeqCst), 2);
+
+        // 4. Pessimistic prewrite encountering a `SharedLock` wrapper expands `shared_lock_infos`
+        //    into member locks and resolves them instead of failing `reject_shared_locks`
+        //    (`dulao5/tidb-rs#650`, `prewrite.go:443-467`).
+        let pess_shared_attempts = Arc::new(AtomicUsize::new(0));
+        let pess_shared_attempts_hook = pess_shared_attempts.clone();
+        let pess_shared_rollbacks = Arc::new(AtomicUsize::new(0));
+        let pess_shared_rollbacks_hook = pess_shared_rollbacks.clone();
+        let pd_pess_shared = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PrewriteRequest>() {
+                    if pess_shared_attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                            errors: vec![kvrpcpb::KeyError {
+                                locked: Some(kvrpcpb::LockInfo {
+                                    key: vec![2u8],
+                                    lock_type: kvrpcpb::Op::SharedLock as i32,
+                                    shared_lock_infos: vec![kvrpcpb::LockInfo {
+                                        key: vec![2u8],
+                                        primary_lock: vec![1u8],
+                                        lock_version: 250,
+                                        lock_ttl: 0,
+                                        lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>);
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                    assert_eq!(req.lock_ts, 250);
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 0,
+                        lock_ttl: 0,
+                        action: kvrpcpb::Action::TtlExpireRollback as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::PessimisticRollbackRequest>() {
+                    assert_eq!(req.start_version, 250);
+                    assert_eq!(req.keys, vec![vec![2u8]]);
+                    pess_shared_rollbacks_hook.fetch_add(1, Ordering::SeqCst);
+                    return Ok(
+                        Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>
+                    );
+                }
+                panic!("unexpected RPC in pessimistic shared-lock prewrite test");
+            },
+        )));
+        let res = crate::request::PlanBuilder::new(
+            pd_pess_shared,
+            Keyspace::Disable,
+            make_prewrite_req(100),
+        )
+        .resolve_lock_for_pessimistic_prewrite(
+            Timestamp::from_version(100),
+            Backoff::no_jitter_backoff(2, 100, 5),
+            Keyspace::Disable,
+        )
+        .retry_multi_region(Backoff::no_jitter_backoff(2, 100, 5))
+        .merge(CollectError)
+        .extract_error()
+        .plan()
+        .execute()
+        .await;
+        assert!(
+            res.is_ok(),
+            "pessimistic prewrite must expand shared-lock wrapper and resolve member"
+        );
+        assert_eq!(pess_shared_rollbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(pess_shared_attempts.load(Ordering::SeqCst), 2);
     }
 }
