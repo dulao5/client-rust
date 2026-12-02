@@ -276,7 +276,10 @@ fn keyspace_prefix(keyspace_id: u32, key_mode: KeyMode) -> [u8; KEYSPACE_PREFIX_
 /// advances `[b'x', 0xff, 0xff, 0xff]` → `[b'y', 0x00, 0x00, 0x00]` (and `b'r'` → `b's'`) instead
 /// of wrapping back to keyspace `0`.
 // go: client-go apicodec.NewCodecV2 L1
-fn keyspace_end_prefix(keyspace_id: u32, key_mode: KeyMode) -> [u8; KEYSPACE_PREFIX_LEN] {
+pub(crate) fn keyspace_end_prefix(
+    keyspace_id: u32,
+    key_mode: KeyMode,
+) -> [u8; KEYSPACE_PREFIX_LEN] {
     let prefix = keyspace_prefix(keyspace_id, key_mode);
     (u32::from_be_bytes(prefix) + 1).to_be_bytes()
 }
