@@ -17,10 +17,13 @@ use tikv_client::transaction::Client;
 use tikv_client::transaction::HeartbeatOption;
 use tikv_client::transaction::ResolveLocksOptions;
 use tikv_client::Backoff;
+use tikv_client::BatchConfig;
 use tikv_client::CheckLevel;
 use tikv_client::Config;
 use tikv_client::Result;
 use tikv_client::RetryOptions;
+use tikv_client::Timestamp;
+use tikv_client::TimestampExt;
 use tikv_client::TransactionClient;
 use tikv_client::TransactionOptions;
 
@@ -61,6 +64,9 @@ const BAND_ASYNC_ALL: u32 = 3;
 const BAND_RANGE: u32 = 4;
 const BAND_2PC_NO_COMMIT: u32 = 5;
 const BAND_2PC_ALL: u32 = 6;
+const BAND_MAX_TS_SKIP_LOCK: u32 = 7;
+const BAND_MAX_TS_RESOLVE_TS: u32 = 8;
+const BAND_BATCH_STREAM_LOSS: u32 = 9;
 
 #[tokio::test]
 #[serial]
@@ -823,4 +829,446 @@ async fn write_data(
         assert_eq!(res.is_err(), commit_error, "error: {res:?}");
     }
     Ok(keys)
+}
+
+// Deterministic pause gate built on `fail::cfg_callback` (avoids `fail` 0.4's built-in `pause`
+// action, whose `eval()` holds `actions.read()` while waiting on the condvar).
+struct PauseGate {
+    hits: std::sync::atomic::AtomicUsize,
+    pause_on_hit: usize,
+    entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+    released: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl PauseGate {
+    fn new(pause_on_hit: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            hits: std::sync::atomic::AtomicUsize::new(0),
+            pause_on_hit,
+            entered: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            released: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    fn hook(&self) {
+        let hit = self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if hit != self.pause_on_hit {
+            return;
+        }
+        // Hand off this Tokio worker thread's LIFO slot and local run queue before parking on the
+        // condvar so tasks just spawned on the same worker (such as `resolve_in_background`) keep
+        // making progress while the failpoint is paused.
+        let wait = || {
+            {
+                let mut entered = self.entered.0.lock().unwrap();
+                *entered = true;
+                self.entered.1.notify_all();
+            }
+            let mut released = self.released.0.lock().unwrap();
+            while !*released {
+                released = self.released.1.wait(released).unwrap();
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
+    }
+
+    fn wait_entered(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut entered = self.entered.0.lock().unwrap();
+        while !*entered {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for failpoint pause gate");
+            let (g, res) = self.entered.1.wait_timeout(entered, rem).unwrap();
+            entered = g;
+            assert!(
+                !res.timed_out() || *entered,
+                "timed out waiting for failpoint pause gate"
+            );
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self.released.0.lock().unwrap();
+        *released = true;
+        self.released.1.notify_all();
+    }
+}
+
+// go: client-go integration_tests.TestRetryMaxTsPointGetSkipLock L2
+//
+// Verifies that a MaxTS (`u64::MAX`) point get only resolves the first transaction lock it
+// encounters; if a retry encounters a lock from a newer transaction, it records the newer lock's
+// `start_ts` in `resolved_locks` and bypasses it to read the earlier committed value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_max_ts_point_get_skip_lock() -> Result<()> {
+    init().await?;
+    let scenario = FailScenario::setup();
+    let gate = PauseGate::new(2);
+    let gate_cleanup = gate.clone();
+    defer! {{
+        gate_cleanup.release();
+        let _ = fail::cfg("after-prewrite", "off");
+        let _ = fail::cfg("before-send-point-get", "off");
+    }}
+
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let (lo, hi) = band_bounds(BAND_MAX_TS_SKIP_LOCK);
+    let k1 = (lo + 1).to_be_bytes().to_vec();
+    let k2 = (hi - 2).to_be_bytes().to_vec();
+
+    // 1. Prewrite (k1, k2) with async commit and stop before commit, leaving uncommitted locks.
+    fail::cfg("after-prewrite", "return").unwrap();
+    let mut txn1 = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    txn1.put(k1.clone(), b"v1".to_vec()).await?;
+    txn1.put(k2.clone(), b"v2".to_vec()).await?;
+    assert!(txn1.commit().await.is_err());
+
+    // Wait for txn1's default 3s prewrite lock TTL to expire so the MaxTS point get resolves it.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    // 2. Start a MaxTS point get on k2 that passes its first Get (hitting txn1's expired lock and
+    // resolving/committing txn1) and pauses right before sending the retry Get (2nd hit).
+    let gate_cb = gate.clone();
+    fail::cfg_callback("before-send-point-get", move || gate_cb.hook()).unwrap();
+    let mut snapshot = client.snapshot(
+        Timestamp::from_version(u64::MAX),
+        TransactionOptions::new_optimistic(),
+    );
+    let k2_read = k2.clone();
+    let reader = tokio::spawn(async move { snapshot.get(k2_read).await });
+
+    // Wait deterministically until the retry Get is parked at `before-send-point-get` (hit #2).
+    let gate_wait = gate.clone();
+    tokio::task::spawn_blocking(move || gate_wait.wait_entered(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert!(
+        !reader.is_finished(),
+        "MaxTS point get should still be paused at before-send-point-get"
+    );
+
+    // Wait briefly for txn1's background `resolve_in_background` lock cleanup on k2 to drain so
+    // txn2 can prewrite k1/k2 cleanly without hitting txn1's already-committed lock.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while count_locks_of_key(&client, k2.clone()).await? > 0
+        || count_locks_of_key(&client, k1.clone()).await? > 0
+    {
+        if tokio::time::Instant::now() >= drain_deadline {
+            let ts = client.current_timestamp().await?;
+            let l1 = client.scan_locks(&ts, k1.clone()..=k1.clone(), 16).await?;
+            let l2 = client.scan_locks(&ts, k2.clone()..=k2.clone(), 16).await?;
+            panic!("txn1 background lock cleanup did not drain: ts={ts:?} l1={l1:?} l2={l2:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. While the retry Get is paused, prewrite (k1, k2) again with a live async-commit txn2
+    // (stopped after prewrite so its locks stay active).
+    let mut txn2 = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .use_async_commit()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    txn2.put(k1.clone(), b"v3".to_vec()).await?;
+    txn2.put(k2.clone(), b"v4".to_vec()).await?;
+    assert!(txn2.commit().await.is_err());
+    assert_eq!(count_locks_of_key(&client, k2.clone()).await?, 1);
+
+    // 4. Resume the MaxTS point get: it must bypass txn2's live lock (different start_ts from
+    // `first_lock`) and return txn1's committed value `"v2"` promptly without waiting for TTL.
+    fail::cfg("before-send-point-get", "off").unwrap();
+    gate.release();
+    let val = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("MaxTS point get timed out instead of skipping second lock")
+        .unwrap()?;
+    assert_eq!(val, Some(b"v2".to_vec()));
+
+    // txn2's lock must still be present (skipped, not resolved).
+    assert_eq!(count_locks_of_key(&client, k2.clone()).await?, 1);
+
+    fail::cfg("after-prewrite", "off").unwrap();
+    scenario.teardown();
+    Ok(())
+}
+
+// go: client-go integration_tests.TestRetryPointGetResolveTS L2
+//
+// Verifies that a MaxTS (`u64::MAX`) point get encountering a live non-async-commit 2PC
+// secondary lock bypasses the uncommitted lock immediately (reading the prior committed value)
+// without stalling for the lock TTL or breaking the in-flight 2PC commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_max_ts_point_get_does_not_push_min_commit_ts() -> Result<()> {
+    init().await?;
+    let scenario = FailScenario::setup();
+    let gate = PauseGate::new(1);
+    let gate_cleanup = gate.clone();
+    defer! {{
+        gate_cleanup.release();
+        let _ = fail::cfg("after-prewrite", "off");
+    }}
+
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+    let (lo, hi) = band_bounds(BAND_MAX_TS_RESOLVE_TS);
+    let k1 = (lo + 1).to_be_bytes().to_vec();
+    let k2 = (hi - 2).to_be_bytes().to_vec();
+
+    // Pause a standard 2PC (non-async-commit, non-1PC) transaction right between prewrite and
+    // commit so both primary (`k1`) and secondary (`k2`) locks are live in TiKV.
+    let gate_cb = gate.clone();
+    fail::cfg_callback("after-prewrite", move || gate_cb.hook()).unwrap();
+    let mut txn = client
+        .begin_with_options(
+            TransactionOptions::new_optimistic()
+                .heartbeat_option(HeartbeatOption::FixedTime(Duration::from_secs(1)))
+                .drop_check(CheckLevel::Warn),
+        )
+        .await?;
+    txn.put(k1.clone(), b"v1".to_vec()).await?;
+    txn.put(k2.clone(), b"v2".to_vec()).await?;
+    let committer = tokio::spawn(async move { txn.commit().await });
+
+    // Wait deterministically until prewrite finishes and `after-prewrite` is parked.
+    let gate_wait = gate.clone();
+    tokio::task::spawn_blocking(move || gate_wait.wait_entered(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(count_locks_of_key(&client, k1.clone()).await?, 1);
+    assert_eq!(count_locks_of_key(&client, k2.clone()).await?, 1);
+
+    // A MaxTS point get on the secondary key `k2` must return `None` immediately (without waiting
+    // for the 3s lock TTL or rolling back the live transaction).
+    let mut max_snap = client.snapshot(
+        Timestamp::from_version(u64::MAX),
+        TransactionOptions::new_optimistic(),
+    );
+    let before_commit = tokio::time::timeout(Duration::from_secs(2), max_snap.get(k2.clone()))
+        .await
+        .expect("MaxTS point get stalled on live non-async-commit secondary lock")?;
+    assert_eq!(before_commit, None);
+
+    // Unpause the 2PC transaction and verify it commits cleanly and becomes visible at its
+    // commit timestamp (and at MaxTS).
+    fail::cfg("after-prewrite", "off").unwrap();
+    gate.release();
+    let commit_ts = committer
+        .await
+        .unwrap()?
+        .expect("2PC commit must return commit_ts");
+
+    let mut snap_at_commit = client.snapshot(commit_ts, TransactionOptions::new_optimistic());
+    assert_eq!(snap_at_commit.get(k2.clone()).await?, Some(b"v2".to_vec()));
+    let mut snap_after = client.snapshot(
+        Timestamp::from_version(u64::MAX),
+        TransactionOptions::new_optimistic(),
+    );
+    assert_eq!(snap_after.get(k2).await?, Some(b"v2".to_vec()));
+
+    scenario.teardown();
+    Ok(())
+}
+
+// go: client-go tikv.KVStore.updateSafeTS L2
+//
+// Exercises `SafeTsCache` against real TiKV stores with injected regression, `u64::MAX`, and
+// store RPC error failpoints, plus opt-in background refresh start/stop.
+#[tokio::test]
+#[serial]
+async fn txn_safe_ts_cache_failpoints() -> Result<()> {
+    init().await?;
+    let scenario = FailScenario::setup();
+    defer! {{
+        let _ = fail::cfg("safe-ts-store-error", "off");
+        let _ = fail::cfg("safe-ts-override", "off");
+    }}
+
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    // Background refresh is disabled by default; initial min_safe_ts is 0.
+    assert!(!client.is_safe_ts_refresh_enabled());
+    assert_eq!(client.get_min_safe_ts("global"), 0);
+
+    // Perform one transaction so real TiKV resolved_ts advances past 0, then refresh once.
+    let mut seed = client.begin_optimistic().await?;
+    seed.put(b"safe-ts-seed".to_vec(), b"1".to_vec()).await?;
+    seed.commit().await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ts1 = loop {
+        client.update_safe_ts().await?;
+        let cur = client.get_min_safe_ts("global");
+        if cur > 0 {
+            break cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "real TiKV cluster never reported non-zero safe_ts"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let now_ts = client.current_timestamp().await?.version();
+    assert!(ts1 > 0 && ts1 <= now_ts, "ts1={ts1}, now_ts={now_ts}");
+
+    // 1. Regressed safe_ts (< ts1) must be skipped (monotonic non-decreasing).
+    fail::cfg("safe-ts-override", "return(1)").unwrap();
+    client.update_safe_ts().await?;
+    assert_eq!(client.get_min_safe_ts("global"), ts1);
+
+    // 2. `u64::MAX` safe_ts must be rejected.
+    fail::cfg("safe-ts-override", "return(max)").unwrap();
+    client.update_safe_ts().await?;
+    assert_eq!(client.get_min_safe_ts("global"), ts1);
+    fail::cfg("safe-ts-override", "off").unwrap();
+
+    // 3. All-store RPC error must preserve the previously cached min_safe_ts.
+    fail::cfg("safe-ts-store-error", "return").unwrap();
+    client.update_safe_ts().await?;
+    assert_eq!(client.get_min_safe_ts("global"), ts1);
+    fail::cfg("safe-ts-store-error", "off").unwrap();
+
+    // 4. Clearing failpoints and enabling opt-in background refresh advances min_safe_ts cleanly.
+    client.set_safe_ts_update_interval(Duration::from_millis(200))?;
+    client.set_safe_ts_refresh_enabled(true);
+    assert!(client.is_safe_ts_refresh_enabled());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let ts2 = client.get_min_safe_ts("global");
+    assert!(ts2 >= ts1 && ts2 < u64::MAX, "ts1={ts1}, ts2={ts2}");
+    client.set_safe_ts_refresh_enabled(false);
+    assert!(!client.is_safe_ts_refresh_enabled());
+
+    scenario.teardown();
+    Ok(())
+}
+
+// go: client-go internal/client.batchCommandsClient.batchRecvLoop L2
+//
+// Exercises mid-flight `BatchCommands` stream loss and stream-reopen failures against a real
+// multi-region TiKV cluster, verifying pending reads fail fast and retry transparently on the
+// recreated stream across `get`, `batch_get`, `scan`, and `MaxTS` point get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn txn_batch_commands_stream_loss_recovery() -> Result<()> {
+    init().await?;
+    let scenario = FailScenario::setup();
+    defer! {{
+        let _ = fail::cfg("batch-commands-open-error", "off");
+        let _ = fail::cfg("batch-commands-recv-error", "off");
+    }}
+
+    // Pin to 1 gRPC connection per store with BatchCommands enabled so every read uses the
+    // single BatchCommands stream and stream-loss injection hits deterministically.
+    let cfg = Config::default()
+        .with_default_keyspace()
+        .with_grpc_connection_count(1)
+        .with_batch(BatchConfig {
+            max_batch_size: 128,
+            ..BatchConfig::default()
+        });
+    let client = TransactionClient::new_with_config(pd_addrs(), cfg).await?;
+
+    let (lo, hi) = band_bounds(BAND_BATCH_STREAM_LOSS);
+    let step = (hi - lo) / 8;
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..6u32)
+        .map(|i| {
+            let k = (lo + 1 + i * step).to_be_bytes().to_vec();
+            let v = format!("batch-val-{i}").into_bytes();
+            (k, v)
+        })
+        .collect();
+
+    let mut w = client.begin_optimistic().await?;
+    for (k, v) in &pairs {
+        w.put(k.clone(), v.clone()).await?;
+    }
+    w.commit().await?;
+
+    // Warm up BatchCommands streams and region cache.
+    let ts = client.current_timestamp().await?;
+    let mut warm = client.snapshot(ts.clone(), TransactionOptions::new_optimistic());
+    assert_eq!(
+        warm.get(pairs[0].0.clone()).await?,
+        Some(pairs[0].1.clone())
+    );
+
+    // 1. Inject two mid-flight stream recv errors during concurrent get / batch_get / scan /
+    // MaxTS point get; retries must transparently recreate the stream and return exact data.
+    fail::cfg("batch-commands-recv-error", "2*return").unwrap();
+    let read_opts = TransactionOptions::new_optimistic().retry_options(RetryOptions {
+        region_backoff: Backoff::time_budget(20_000),
+        lock_backoff: Backoff::time_budget(20_000),
+    });
+    let mut s_get = client.snapshot(ts.clone(), read_opts.clone());
+    let mut s_bget = client.snapshot(ts.clone(), read_opts.clone());
+    let mut s_scan = client.snapshot(ts.clone(), read_opts.clone());
+    let mut s_max = client.snapshot(Timestamp::from_version(u64::MAX), read_opts.clone());
+
+    let k0 = pairs[0].0.clone();
+    let all_keys: Vec<Vec<u8>> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let (r_lo, r_hi) = band_range_bytes(BAND_BATCH_STREAM_LOSS);
+    let k_last = pairs.last().unwrap().0.clone();
+
+    let (v_get, v_bget, v_scan, v_max) = tokio::try_join!(
+        async move { s_get.get(k0).await },
+        async move {
+            let res: Vec<_> = s_bget.batch_get(all_keys).await?.collect();
+            Ok(res)
+        },
+        async move {
+            let res: Vec<_> = s_scan.scan(r_lo..r_hi, 64).await?.collect();
+            Ok(res)
+        },
+        async move { s_max.get(k_last).await },
+    )?;
+
+    assert_eq!(v_get, Some(pairs[0].1.clone()));
+    assert_eq!(v_bget.len(), pairs.len());
+    for (k, v) in &pairs {
+        assert!(
+            v_bget
+                .iter()
+                .any(|kv| kv.key() == &tikv_client::Key::from(k.clone()) && kv.value() == v),
+            "missing batch_get pair for key {k:?}"
+        );
+    }
+    assert_eq!(v_scan.len(), pairs.len());
+    assert_eq!(v_max, Some(pairs.last().unwrap().1.clone()));
+
+    // 2. Drop the active stream and fail the next 2 stream-open attempts (exercising
+    // `recv_loop`'s `failed_unused` + `BoTiKVRPC` backoff); reads must recover once the 3rd
+    // stream open succeeds.
+    fail::cfg("batch-commands-open-error", "2*return").unwrap();
+    fail::cfg("batch-commands-recv-error", "1*return").unwrap();
+    let mut s_recover = client.snapshot(ts, read_opts);
+    assert_eq!(
+        s_recover.get(pairs[1].0.clone()).await?,
+        Some(pairs[1].1.clone())
+    );
+
+    fail::cfg("batch-commands-open-error", "off").unwrap();
+    fail::cfg("batch-commands-recv-error", "off").unwrap();
+    scenario.teardown();
+    Ok(())
 }

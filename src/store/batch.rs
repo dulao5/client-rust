@@ -27,6 +27,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
+use fail::fail_point;
 use futures::channel::mpsc as stream_mpsc;
 use log::debug;
 use log::info;
@@ -773,12 +774,30 @@ impl BatchCommandsClient {
     }
 
     /// Run one stream until it fails; `None` once the store's [`BatchConn`] is dropped.
+    // go: client-go internal/client.batchCommandsClient.batchRecvLoop L2
     async fn run_stream(
         &self,
         rx: stream_mpsc::UnboundedReceiver<BatchCommandsRequest>,
         healthy: &mut bool,
     ) -> Option<Status> {
         let mut closed = self.closed.clone();
+        let injected_open_err = || -> Option<Status> {
+            fail_point!("batch-commands-open-error", |val| {
+                let matched = match val.as_deref() {
+                    None | Some("") => true,
+                    Some(want) => want == self.target,
+                };
+                if matched {
+                    Some(Status::unavailable("failpoint: batch-commands-open-error"))
+                } else {
+                    None
+                }
+            });
+            None
+        };
+        if let Some(status) = injected_open_err() {
+            return Some(status);
+        }
         let mut grpc = self.grpc.clone();
         let call = grpc.batch_commands(rx);
         let resp = tokio::select! {
@@ -797,6 +816,23 @@ impl BatchCommandsClient {
             };
             match msg {
                 Ok(Some(resp)) => {
+                    let injected_recv_err = || -> Option<Status> {
+                        fail_point!("batch-commands-recv-error", |val| {
+                            let matched = match val.as_deref() {
+                                None | Some("") => true,
+                                Some(want) => want == self.target,
+                            };
+                            if matched {
+                                Some(Status::unavailable("failpoint: batch-commands-recv-error"))
+                            } else {
+                                None
+                            }
+                        });
+                        None
+                    };
+                    if let Some(status) = injected_recv_err() {
+                        return Some(status);
+                    }
                     *healthy = true;
                     self.on_response(resp);
                 }
@@ -1467,5 +1503,68 @@ mod tests {
         assert_eq!(RequestIdsDisplay(&[]).to_string(), "[]");
         assert_eq!(RequestIdsDisplay(&[7]).to_string(), "[7]");
         assert_eq!(RequestIdsDisplay(&[1, 2, 3]).to_string(), "[1,2,3]");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn batch_commands_failpoints_exercise_stream_loss_and_reopen_recovery() {
+        let scenario = fail::FailScenario::setup();
+        struct FailReset;
+        impl Drop for FailReset {
+            fn drop(&mut self) {
+                let _ = fail::cfg("batch-commands-open-error", "off");
+                let _ = fail::cfg("batch-commands-recv-error", "off");
+            }
+        }
+        let _reset = FailReset;
+
+        let fake = FakeTikv::default();
+        let addr = start_fake(fake.clone()).await;
+        let client = connect(&addr, usize::MAX).await;
+
+        // Warm up the first BatchCommands stream.
+        assert_eq!(value_of(&client, &get("warm")).await.unwrap(), b"warm");
+        assert_eq!(fake.streams.load(Ordering::SeqCst), 1);
+
+        // 1. Mid-flight recv error fails pending request with Unavailable and recreates stream.
+        fail::cfg("batch-commands-recv-error", &format!("1*return({addr})")).unwrap();
+        let err = value_of(&client, &get("drop-once")).await.unwrap_err();
+        assert_eq!(grpc_code(&err), Code::Unavailable, "{err:?}");
+        assert!(format!("{err:?}").contains("batch-commands-recv-error"));
+
+        // Next call succeeds on the recreated stream.
+        assert_eq!(
+            value_of(&client, &get("after-recv-err")).await.unwrap(),
+            b"after-recv-err"
+        );
+        assert_eq!(fake.streams.load(Ordering::SeqCst), 2);
+
+        // 2. Drop stream and fail the next 2 open attempts (exercising recreate backoff),
+        // then verify subsequent request succeeds once the 3rd open attempt passes.
+        fail::cfg("batch-commands-open-error", &format!("2*return({addr})")).unwrap();
+        fail::cfg("batch-commands-recv-error", &format!("1*return({addr})")).unwrap();
+        let err = value_of(&client, &get("drop-and-reopen"))
+            .await
+            .unwrap_err();
+        assert_eq!(grpc_code(&err), Code::Unavailable, "{err:?}");
+
+        // Poll briefly while recv_loop retries past the 2 injected open failures.
+        let mut recovered = false;
+        for _ in 0..20 {
+            if let Ok(v) = value_of(&client, &get("recovered")).await {
+                assert_eq!(v, b"recovered");
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            recovered,
+            "BatchCommands stream did not recover after open errors"
+        );
+        assert_eq!(fake.streams.load(Ordering::SeqCst), 3);
+
+        drop(_reset);
+        scenario.teardown();
     }
 }

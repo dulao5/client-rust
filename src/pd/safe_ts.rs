@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
 
+use fail::fail_point;
 use futures::future::join_all;
 use futures::future::BoxFuture;
 use log::debug;
@@ -278,12 +279,58 @@ impl Inner {
             let client = store.client.clone();
             let req = req.clone();
             async move {
+                // go: client-go tikv.KVStore.updateSafeTS L2
+                let injected_err = || -> Option<Error> {
+                    fail_point!("safe-ts-store-error", |val| {
+                        let matched = match val.as_deref() {
+                            None | Some("") => true,
+                            Some(id_str) => id_str.parse::<u64>().ok() == Some(store_id),
+                        };
+                        if matched {
+                            Some(Error::InternalError {
+                                message: format!(
+                                    "failpoint: safe-ts-store-error on store {store_id}"
+                                ),
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    None
+                };
+                if let Some(err) = injected_err() {
+                    return (store_id, Err(err));
+                }
                 let res = client.dispatch(&req).await.and_then(|any| {
                     any.downcast::<kvrpcpb::StoreSafeTsResponse>()
                         .map(|r| r.safe_ts)
                         .map_err(|_| Error::InternalError {
                             message: "unexpected response type for StoreSafeTsRequest".to_owned(),
                         })
+                });
+                let res = res.map(|safe_ts| {
+                    let fp = || -> Option<u64> {
+                        fail_point!("safe-ts-override", |val| {
+                            // Supports `"max"`, `"<ts>"`, or `"<store_id>:<max|ts>"` so unit
+                            // tests can scope overrides to their own store IDs.
+                            let raw = val.as_deref().unwrap_or("");
+                            let spec = if let Some((id_str, rhs)) = raw.split_once(':') {
+                                if id_str.parse::<u64>().ok() != Some(store_id) {
+                                    return None;
+                                }
+                                rhs
+                            } else {
+                                raw
+                            };
+                            if spec.eq_ignore_ascii_case("max") {
+                                Some(u64::MAX)
+                            } else {
+                                spec.parse::<u64>().ok()
+                            }
+                        });
+                        None
+                    };
+                    fp().unwrap_or(safe_ts)
                 });
                 (store_id, res)
             }
@@ -655,5 +702,80 @@ mod tests {
         drop(cache);
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn safe_ts_failpoints_exercise_store_error_max_and_regression_guards() {
+        let scenario = fail::FailScenario::setup();
+        struct FailReset;
+        impl Drop for FailReset {
+            fn drop(&mut self) {
+                let _ = fail::cfg("safe-ts-store-error", "off");
+                let _ = fail::cfg("safe-ts-override", "off");
+            }
+        }
+        let _reset = FailReset;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ts1 = Arc::new(AtomicU64::new(500));
+        let ts2 = Arc::new(AtomicU64::new(400));
+        // Unique store IDs so scoped failpoint payloads never collide with parallel unit tests.
+        let s1 = make_store(
+            9001,
+            Some("fp-z1"),
+            ts1.clone(),
+            calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let s2 = make_store(
+            9002,
+            Some("fp-z2"),
+            ts2.clone(),
+            calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let cache = SafeTsCache::with_fetcher(Arc::new(move || {
+            let s1 = s1.clone();
+            let s2 = s2.clone();
+            async move { Ok(vec![s1, s2]) }.boxed()
+        }));
+
+        // Initial healthy refresh establishes baseline per-store and min safe_ts.
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.safe_ts_for_store(9001), Some(500));
+        assert_eq!(cache.safe_ts_for_store(9002), Some(400));
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 400);
+
+        // 1. Injected regression (< previous) is skipped without moving safe_ts backward.
+        fail::cfg("safe-ts-override", "return(9002:100)").unwrap();
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.safe_ts_for_store(9002), Some(400));
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 400);
+
+        // 2. Injected u64::MAX is rejected (matching client-go skip setting safe-ts to max uint64).
+        fail::cfg("safe-ts-override", "return(9001:max)").unwrap();
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.safe_ts_for_store(9001), Some(500));
+        assert_eq!(cache.get_min_safe_ts("fp-z1"), 500);
+        fail::cfg("safe-ts-override", "off").unwrap();
+
+        // 3. Injected store RPC error on an already-initialized store preserves cached safe_ts.
+        ts1.store(900, Ordering::SeqCst);
+        fail::cfg("safe-ts-store-error", "return(9001)").unwrap();
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.safe_ts_for_store(9001), Some(500));
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 400);
+
+        // Clearing failpoint allows store 9001 to advance cleanly.
+        fail::cfg("safe-ts-store-error", "off").unwrap();
+        ts2.store(800, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.safe_ts_for_store(9001), Some(900));
+        assert_eq!(cache.safe_ts_for_store(9002), Some(800));
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 800);
+
+        drop(_reset);
+        scenario.teardown();
     }
 }
