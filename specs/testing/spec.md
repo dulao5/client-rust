@@ -146,6 +146,13 @@ Closes `dulao5/client-rust#58`, documents `dulao5/client-rust#59`, fixes missing
 - **Suite 11 — Multi-Region DeleteRange (`delete_range_test.go`)**:
   - `txn_unsafe_destroy_range_multi_region` (`TestDeleteRange`, `delete_range_test.go:134-163`): splits 4 regions (`a`..`d`), seeds 40 keys, and validates `unsafe_destroy_range` across cross-region, single-region interior, partial cross-region, and full-range deletions.
 
+### 6.3 Cross-Client `client-go` ↔ `client-rust` Wire Interop (`tools/gointerop/`, `tests/go_interop_tests.rs`, `dulao5/client-rust#43` §5)
+
+Runs a small Go helper (`tools/gointerop/`) pinned directly to `github.com/tikv/client-go/v2 v2.0.8-0.20260803075849-c3b50791b9fb` against the live API V2 3-TiKV cluster (`DEFAULT` keyspace) using a `crashClient` RPC wrapper (`tikv.Client`) that intercepts `CmdPrewrite` / `CmdCommit` / `CmdBatchRollback` to leave real `client-go` wire locks on TiKV:
+- `txn_go_interop_2pc_and_pessimistic_leftover_locks`: verifies `client-rust` detects and resolves (1) Go crashed plain-2PC prewrite locks across 2 live-split regions (rollback on expiry -> prior values), (2) Go committed-primary / crashed-secondary locks (immediate `< 2 s` roll-forward without TTL sleep -> Go committed values), and (3) Go crashed `PessimisticLock` locks across 2 regions (rollback on expiry + Rust pessimistic `get_for_update` takeover & commit).
+- `txn_go_interop_async_commit_recovery_and_rollback`: verifies `client-rust` detects Go's multi-region async-commit primary lock (`use_async_commit = true`, 2 `secondaries`) and via `CheckSecondaryLocks` (1) recovers & commits Go's transaction when all 3 keys were prewritten (including `MaxTS` point-get on a secondary), and (2) rolls back Go's partial async-commit transaction when 1 secondary prewrite was dropped before crash.
+- `txn_go_interop_1pc_and_reverse_rust_to_go_async_commit`: verifies (1) Rust reads Go's single-region 1PC commit atomically at `commit_ts` vs `commit_ts - 1`, and (2) reverse direction: Rust leaves a crashed multi-region async-commit transaction (`after-prewrite = return`), and real Go `client-go` recovers & commits it via `txn.Get`.
+
 ---
 
 ## 7. Known Differences
@@ -197,3 +204,4 @@ Closes `dulao5/client-rust#58`, documents `dulao5/client-rust#59`, fixes missing
 | `integration_tests.TestPointGetWithAsyncCommit` / `TestSecondaryListInPrimaryLock` | `integration_tests/async_commit_fail_test.go:136-248` | `tests/client_go_parity_tests.rs` `txn_async_commit_point_get_and_secondary_list_in_primary_lock` | L2 | `MaxTS` point-get recovers live async-commit locks without pushing `max_ts`; primary lock holds exact `secondaries` while secondary locks keep `secondaries` empty |
 | `integration_tests.TestAsyncCommitPrewriteCancelled` | `integration_tests/async_commit_fail_test.go:103-134` | `tests/client_go_parity_tests.rs` `txn_async_commit_prewrite_failure_and_plain_2pc_min_commit_ts` | L2 | Multi-region async-commit write conflict returns deterministic `WriteConflict` (not `UndeterminedError`) with clean rollback |
 | `integration_tests.TestDeleteRange` | `integration_tests/delete_range_test.go:134-163` | `tests/client_go_parity_tests.rs` `txn_unsafe_destroy_range_multi_region` | L2 | Multi-region `unsafe_destroy_range` across 4 live-split regions (`b..c0`, `d0\0..d1\0`, `c5..d5`, `a..z`) |
+| `txnlock.LockResolver` (Go ↔ Rust wire interop) | `txnkv/txnlock/lock_resolver.go`, `txnkv/transaction/{2pc,prewrite,pessimistic}.go` | `tools/gointerop/`, `tests/go_interop_tests.rs` `txn_go_interop_*` | L2 | Live bidirectional wire-interop across crashed 2PC, committed-primary/crashed-secondary, crashed full & partial async-commit, crashed pessimistic locks, 1PC, and Rust→Go async-commit recovery |
