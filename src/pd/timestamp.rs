@@ -102,10 +102,12 @@ impl TimestampOracle {
         self.get_timestamp_inner(false).await
     }
 
+    // go: pd/client tso.Request.Wait L2
     async fn get_timestamp_inner(self, log_slow: bool) -> Result<Timestamp> {
         debug!("getting current timestamp");
         let start = std::time::Instant::now();
         let (request, response) = oneshot::channel();
+        // go: pd/client tso.tsoRequestFastFail.Wait L3
         self.request_tx
             .send(request)
             .await

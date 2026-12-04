@@ -84,7 +84,7 @@ impl Cluster {
         req.send(&mut client, timeout).await
     }
 
-    // go: client-go pd.client.ScanRegions L2
+    // go: pd/client pd.client.ScanRegions L2
     pub async fn scan_regions(
         &self,
         start_key: Vec<u8>,
@@ -100,7 +100,7 @@ impl Cluster {
         req.send(&mut client, timeout).await
     }
 
-    // go: client-go pd.client.BatchScanRegions L2
+    // go: pd/client pd.client.BatchScanRegions L2
     pub async fn batch_scan_regions(
         &self,
         ranges: Vec<pdpb::KeyRange>,
@@ -334,7 +334,7 @@ impl Connection {
         }
     }
 
-    // go: client-go pd.pdServiceDiscovery.getMembers L2
+    // go: pd/client servicediscovery.pdServiceDiscovery.getMembers L2
     async fn connect(
         &self,
         addr: &str,

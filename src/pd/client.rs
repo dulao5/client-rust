@@ -226,7 +226,7 @@ pub trait PdClient: Send + Sync + 'static {
     /// (empty `end_key` means `+inf`; `limit <= 0` means unlimited).
     ///
     /// In transactional API, keys and returned regions are decoded (raw format).
-    // go: client-go pd.client.ScanRegions L2
+    // go: pd/client pd.client.ScanRegions L2
     async fn scan_regions(
         &self,
         start_key: Vec<u8>,
@@ -266,7 +266,7 @@ pub trait PdClient: Send + Sync + 'static {
     /// [`PdClient::scan_regions`] when PD returns `Unimplemented`.
     ///
     /// In transactional API, keys and returned regions are decoded (raw format).
-    // go: client-go pd.client.BatchScanRegions L2
+    // go: pd/client pd.client.BatchScanRegions L2
     async fn batch_scan_regions(
         &self,
         key_ranges: Vec<pdpb::KeyRange>,
@@ -545,6 +545,7 @@ impl<C> CodecRetryClient<C> {
 
 #[async_trait]
 impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
+    // go: pd/client pd.client.GetRegion L2
     // go: client-go locate.CodecPDClient.GetRegion L2
     async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
         let query_key = if self.enable_codec {
@@ -556,6 +557,7 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
         decode_region_with_codec(region, self.enable_codec)
     }
 
+    // go: pd/client pd.client.GetPrevRegion L2
     // go: client-go locate.CodecPDClient.GetPrevRegion L2
     async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
         let query_key = if self.enable_codec {
@@ -567,12 +569,14 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
         decode_region_with_codec(region, self.enable_codec)
     }
 
+    // go: pd/client pd.client.GetRegionByID L2
     // go: client-go locate.CodecPDClient.GetRegionByID L2
     async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
         let region = self.inner.clone().get_region_by_id(region_id).await?;
         decode_region_with_codec(region, self.enable_codec)
     }
 
+    // go: pd/client pd.client.ScanRegions L2
     // go: client-go locate.CodecPDClient.ScanRegions L2
     async fn scan_regions(
         self: Arc<Self>,
@@ -592,6 +596,7 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
             .collect()
     }
 
+    // go: pd/client pd.client.BatchScanRegions L2
     // go: client-go locate.CodecPDClient.BatchScanRegions L2
     async fn batch_scan_regions(
         self: Arc<Self>,
@@ -622,10 +627,12 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
             .collect()
     }
 
+    // go: pd/client pd.client.GetStore L2
     async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
         self.inner.clone().get_store(id).await
     }
 
+    // go: pd/client pd.client.GetAllStores L2
     async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
         self.inner.clone().get_all_stores().await
     }
@@ -638,10 +645,12 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
         self.inner.clone().get_timestamp_silent().await
     }
 
+    // go: pd/client pd.client.UpdateGCSafePoint L2
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
         self.inner.clone().update_safepoint(safepoint).await
     }
 
+    // go: pd/client pd.client.LoadKeyspace L2
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         self.inner.load_keyspace(keyspace).await
     }
@@ -892,6 +901,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Some(self.get_or_init_safe_ts_cache())
     }
 
+    // go: pd/client pd.client.GetClusterID L1
     fn cluster_id(&self) -> u64 {
         self.pd.cluster_id()
     }
@@ -958,6 +968,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(stores)
     }
 
+    // go: pd/client pd.client.GetTS L2
     // go: client-go oracles.pdOracle.GetTimestamp L2
     // go: client-go tikv.KVStore.getTimestampWithRetry L2
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
@@ -967,6 +978,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(ts)
     }
 
+    // go: pd/client pd.client.GetTSAsync L2
     // go: client-go oracles.tsFuture.Wait L3
     // go: client-go oracles.pdOracle.GetTimestampAsync L3
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
@@ -1025,6 +1037,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 }
 
 impl PdRpcClient<TikvConnect, Cluster> {
+    // go: pd/client pd.NewClient L2
     pub async fn connect(
         pd_endpoints: &[String],
         config: Config,
@@ -1057,6 +1070,7 @@ impl PdRpcClient<TikvConnect, Cluster> {
 }
 
 impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
+    // go: pd/client pd.NewClientWithContext L3
     pub async fn new<PdFut, MakeKvC, MakePd>(
         config: Config,
         kv_connect: MakeKvC,
@@ -1138,6 +1152,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         true
     }
 
+    // go: pd/client pd.client.Close L3
     /// Stop any running [`StoreLiveness`] background health-check loops.
     pub fn shutdown_liveness(&self) {
         if let Some(liveness) = self.store_liveness.get() {

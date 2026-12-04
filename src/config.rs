@@ -146,6 +146,7 @@ impl Config {
         self
     }
 
+    // go: pd/client opt.WithCustomTimeoutOption L2
     /// Set the timeout for connecting to TiKV and PD, and for PD requests.
     ///
     /// TiKV requests do not use it: like client-go, each has its own RPC timeout, 30 s
@@ -167,6 +168,7 @@ impl Config {
         self
     }
 
+    // go: pd/client opt.WithGRPCDialOptions L3
     /// Set the maximum size of a gRPC message received from TiKV or PD.
     /// Default: no limit (`usize::MAX`), as in client-go.
     #[must_use]

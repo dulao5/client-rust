@@ -47,7 +47,7 @@ pub trait RetryClientTrait: Send + Sync {
 
     async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader>;
 
-    // go: client-go pd.client.ScanRegions L2
+    // go: pd/client pd.client.ScanRegions L2
     async fn scan_regions(
         self: Arc<Self>,
         _start_key: Vec<u8>,
@@ -57,7 +57,7 @@ pub trait RetryClientTrait: Send + Sync {
         Err(Error::Unimplemented)
     }
 
-    // go: client-go pd.client.BatchScanRegions L2
+    // go: pd/client pd.client.BatchScanRegions L2
     async fn batch_scan_regions(
         self: Arc<Self>,
         _ranges: Vec<pdpb::KeyRange>,
@@ -279,7 +279,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         region_from_response(resp, || Error::RegionNotFoundInResponse { region_id })
     }
 
-    // go: client-go pd.client.ScanRegions L2
+    // go: pd/client pd.client.ScanRegions L2
     async fn scan_regions(
         self: Arc<Self>,
         start_key: Vec<u8>,
@@ -299,7 +299,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         Ok(regions_from_scan_response(resp))
     }
 
-    // go: client-go pd.client.BatchScanRegions L2
+    // go: pd/client pd.client.BatchScanRegions L2
     async fn batch_scan_regions(
         self: Arc<Self>,
         ranges: Vec<pdpb::KeyRange>,
@@ -482,7 +482,7 @@ fn regions_from_pb_regions(regions: Vec<pdpb::Region>) -> Vec<RegionWithLeader> 
         .collect()
 }
 
-// go: client-go pd.handleRegionsResponse L2
+// go: pd/client pd.handleRegionsResponse L2
 fn regions_from_scan_response(resp: pdpb::ScanRegionsResponse) -> Vec<RegionWithLeader> {
     if resp.regions.is_empty() {
         let mut leaders = resp.leaders.into_iter();
@@ -495,7 +495,7 @@ fn regions_from_scan_response(resp: pdpb::ScanRegionsResponse) -> Vec<RegionWith
     }
 }
 
-// go: client-go pd.handleBatchRegionsResponse L2
+// go: pd/client pd.handleBatchRegionsResponse L2
 fn regions_from_batch_scan_response(resp: pdpb::BatchScanRegionsResponse) -> Vec<RegionWithLeader> {
     regions_from_pb_regions(resp.regions)
 }
