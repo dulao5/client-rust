@@ -146,6 +146,22 @@ Summary of the remaining 10 Group 6 packages (`305` functions outside `internal/
 
 ---
 
+## 3.4 Transaction MemBuffer & UnionStore (`internal/unionstore*`, Group 7 `dulao5/tidb-rs#598`)
+
+Line-by-line audit of all **374** functions across `internal/unionstore` (114), `internal/unionstore/arena` (32), `internal/unionstore/art` (137), and `internal/unionstore/rbt` (91) (**48 mapped** [`0 L1 / 25 L2 / 23 L3`], **126 gap** [`0 P0 / 53 P1 / 73 P2`], **200 X**; **27.6% parity**):
+
+- **`#106` (P1, correctness — pre-stage snapshot readers & checkpoint/stage-delta inspection)**: Extends `#98` with stage-pinned `SnapshotGetter` / `SnapshotIter` / `SnapshotIterReverse` (required by self-referencing SQL DML to avoid Halloween self-reads), arbitrary `Checkpoint` / `RevertToCheckpoint` (`SAVEPOINT`), `InspectStage`, and `SelectValueHistory`.
+- **`#107` (P1, availability/correctness — `SetEntrySizeLimit`, `MaxKeyLen`, `BTreeMap::range` panic, & `scan_inner` lock resolution)**:
+  - `Buffer::{put, insert, delete}` omit `MaxKeyLen` (`65535`) and `SetEntrySizeLimit` (`ErrEntryTooLarge` / `ErrTxnTooLarge`).
+  - `Buffer::scan_and_fetch` (`src/transaction/buffer.rs`) and `Buffer::mutation_iter` pass unvalidated `BoundRange` directly to `BTreeMap::range`, panicking on inverted (`start > end`) or equal-excluded bounds.
+  - `Transaction::scan_inner` uses write-style `.resolve_lock(...)` without `ReadLockHints` instead of `.resolve_lock_for_read(...)`; `Buffer::scan_and_fetch` caches pre-`limit` pairs and triggers `assert!(&value == v)` panic in `Buffer::update_cache` on `u64::MAX` reads (`#77`).
+- **Cross-referenced existing issues**: `#77`, `#78`, `#91`, `#93`, `#96`, `#98`.
+- **Additional `L2`/`L3` & `P2` notes**:
+  - `Buffer` uses an owned `BTreeMap<Key, BufferEntry>` with `&mut self` exclusivity instead of Go's GC-avoiding `arena` + dual `ART`/`RBT` backends + `sync.RWMutex` (`200` internal allocator/tree-node/DFS-cursor helpers classified `X`).
+  - `Buffer::get` collapses tombstones (`Del`/`CheckNotExist`/`Cached(None)`) and absent (`Undetermined`) into `None` (only private `get_from_mutations` separates them); `Buffer::batch_get_or_else` does not deduplicate cached keys; `Scanner` defers `KVScanner::next()` on `Equal` keys and rejects reverse ranges (`scan_reverse` materializes and sorts in memory); `PipelinedMemDB` (`pipelined_memdb.go` + `Flush`/`FlushWait`/`GetMetrics`) is tracked as `P2` gap per `tracker#176` `[SHOULD-1]`.
+
+---
+
 ## 4. Traceability Matrix
 
 | `client-go` Symbol | `client-go` Location (`c3b50791b9fb`) | `client-rust` Location | Fidelity | Notes |

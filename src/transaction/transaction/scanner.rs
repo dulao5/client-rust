@@ -1392,6 +1392,7 @@ fn normalize_batch_size(batch_size: u32) -> u32 {
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
+    // go: client-go unionstore.KVUnionStore.Iter L2
     // go: client-go transaction.KVTxn.Iter L2
     /// Create a paginated transactional scanner over a range, the equivalent
     /// of client-go's `KVTxn.Iter(start, end)`.
@@ -1446,6 +1447,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 }
 
+// go: client-go unionstore.UnionIter.Close L3
 /// A paginated transactional range scanner. Its TiKV side is the equivalent
 /// of client-go's `Scanner` (txnkv/txnsnapshot/scan.go), while its merge with
 /// buffered mutations corresponds to client-go's `UnionIter`.
@@ -1465,6 +1467,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 pub struct Scanner<'a, PdC: PdClient = PdRpcClient> {
     local: MutationCursor<'a>,
     remote: RemoteCursor<PdC>,
+    // go: client-go unionstore.UnionIter.Valid L3
     valid: bool,
 }
 
@@ -1485,6 +1488,7 @@ struct RemoteCursor<PdC: PdClient> {
 }
 
 impl<'a, PdC: PdClient> Scanner<'a, PdC> {
+    // go: client-go unionstore.NewUnionIter L2
     fn new(txn: &'a mut Transaction<PdC>, start: Key, end: Option<Key>) -> Scanner<'a, PdC> {
         let range_empty = end
             .as_ref()
@@ -1527,6 +1531,9 @@ impl<'a, PdC: PdClient> Scanner<'a, PdC> {
         Ok(())
     }
 
+    // go: client-go unionstore.UnionIter.Key L3
+    // go: client-go unionstore.UnionIter.Next L2
+    // go: client-go unionstore.UnionIter.Value L3
     /// Advance to the next pair, fetching the next batch from TiKV only when
     /// the buffered batch is exhausted. The first observation of EOF returns
     /// `Ok(None)` and invalidates the scanner. Calling `next` again after EOF,
@@ -1537,6 +1544,7 @@ impl<'a, PdC: PdClient> Scanner<'a, PdC> {
             return Err(invalid_scanner_error());
         }
 
+        // go: client-go unionstore.UnionIter.updateCur L2
         loop {
             if let Err(error) = self.remote.ensure_current().await {
                 self.valid = false;
@@ -1583,6 +1591,7 @@ impl<'a> MutationCursor<'a> {
         cursor
     }
 
+    // go: client-go unionstore.UnionIter.dirtyNext L2
     fn advance(&mut self) {
         let next = self.mutations.as_mut().and_then(Iterator::next);
         match next {
@@ -1612,6 +1621,7 @@ impl<'a> MutationCursor<'a> {
 }
 
 impl<PdC: PdClient> RemoteCursor<PdC> {
+    // go: client-go unionstore.UnionIter.snapshotNext L2
     async fn ensure_current(&mut self) -> Result<()> {
         if self.current.is_none() && self.inner.is_valid() {
             self.current = self.inner.next().await?;
