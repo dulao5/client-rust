@@ -223,6 +223,7 @@ impl<T: HasRegionError> HasRegionErrors for Vec<T> {
     }
 }
 
+// go: client-go error.ExtractKeyErr L3
 fn extract_errors(
     error_iter: impl Iterator<Item = Option<kvrpcpb::KeyError>>,
 ) -> Option<Vec<Error>> {

@@ -62,6 +62,7 @@ const SCAN_LOCK_BATCH_SIZE: u32 = 1024;
 /// The returned results of transactional requests are [`Future`](std::future::Future)s that must be
 /// awaited to execute.
 pub struct Client {
+    // go: client-go tikv.KVStore.GetPDClient L3
     pd: Arc<PdRpcClient>,
     keyspace: Keyspace,
 }
@@ -76,6 +77,7 @@ impl Clone for Client {
 }
 
 impl Client {
+    // go: client-go txnkv.NewClient L2
     /// Create a transactional [`Client`] and connect to the TiKV cluster.
     ///
     /// Because TiKV is managed by a [PD](https://github.com/pingcap/pd/) cluster, the endpoints for
@@ -95,6 +97,7 @@ impl Client {
         Self::new_with_config(pd_endpoints, Config::default()).await
     }
 
+    // go: client-go tikv.NewKVStore L3
     /// Create a transactional [`Client`] with a custom configuration, and connect to the TiKV cluster.
     ///
     /// Because TiKV is managed by a [PD](https://github.com/pingcap/pd/) cluster, the endpoints for
@@ -124,6 +127,7 @@ impl Client {
         let pd_endpoints: Vec<String> = pd_endpoints.into_iter().map(Into::into).collect();
         // go: client-go locate.NewCodecPDClientWithKeyspace L3
         let pd = Arc::new(PdRpcClient::connect(&pd_endpoints, config.clone(), true).await?);
+        // go: client-go txnkv.WithAPIVersion L3
         let keyspace = match config.keyspace {
             Some(name) => {
                 let keyspace = pd.load_keyspace(&name).await?;
@@ -168,11 +172,13 @@ impl Client {
         self
     }
 
+    // go: client-go tikv.KVStore.Close L3
     /// Stop any running background store-liveness health-check loops.
     pub fn shutdown_liveness(&self) {
         self.pd.shutdown_liveness();
     }
 
+    // go: client-go tikv.KVStore.Begin L2
     /// Creates a new optimistic [`Transaction`].
     ///
     /// Use the transaction to issue requests like [`get`](Transaction::get) or
@@ -245,6 +251,7 @@ impl Client {
         Ok(self.new_transaction(timestamp, options))
     }
 
+    // go: client-go tikv.KVStore.GetSnapshot L2
     // go: client-go txnsnapshot.NewTiKVSnapshot L2
     /// Create a new [`Snapshot`](Snapshot) at the given [`Timestamp`](Timestamp).
     pub fn snapshot(&self, timestamp: Timestamp, options: TransactionOptions) -> Snapshot {
@@ -268,6 +275,9 @@ impl Client {
             .into_scanner(range, scan_options)
     }
 
+    // go: client-go tikv.KVStore.CurrentTimestamp L2
+    // go: client-go tikv.KVStore.GetOracle L3
+    // go: client-go txnkv.Client.GetTimestamp L2
     /// Retrieve the current [`Timestamp`].
     ///
     /// # Examples
@@ -294,6 +304,7 @@ impl Client {
         self.pd.clone().get_timestamp_silent().await
     }
 
+    // go: client-go tikv.KVStore.GetClusterID L1
     // go: client-go transaction.KVTxn.GetClusterID L3
     /// Return the PD cluster ID captured during handshake (0 extra RPCs).
     pub fn cluster_id(&self) -> u64 {
@@ -317,6 +328,7 @@ impl Client {
             .and_then(LowResolutionTs::last_ts)
     }
 
+    // go: client-go tikv.WithUpdateInterval L3
     /// Set the periodic background refresh interval for the low-resolution TSO cache.
     ///
     /// Rejects zero durations (`"updateInterval must be > 0"`) and clamps positive durations to
@@ -371,6 +383,7 @@ impl Client {
         stale_ts_with_pd(self.pd.as_ref(), prev_seconds).await
     }
 
+    // go: client-go tikv.KVStore.GetMinSafeTS L2
     /// Return the cached minimum `safe_ts` across active stores matching `txn_scope`
     /// (`""` or `"global"` for cluster-wide), or `0` when uninitialized or missing stores.
     pub fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
@@ -460,6 +473,7 @@ impl Client {
         .await
     }
 
+    // go: client-go tikv.KVStore.GC L3
     /// Request garbage collection (GC) of the TiKV cluster.
     ///
     /// GC deletes MVCC records whose timestamp is lower than the given `safepoint`. We must guarantee
@@ -498,6 +512,8 @@ impl Client {
         Ok(res)
     }
 
+    // go: client-go tikv.KVStore.resolveLocks L3
+    // go: client-go tikv.ResolveLocksForRange L3
     pub async fn cleanup_locks(
         &self,
         range: impl Into<BoundRange>,
@@ -551,6 +567,7 @@ impl Client {
         resolve_locks_with_pd(self.pd.clone(), self.keyspace, locks, timestamp, backoff).await
     }
 
+    // go: client-go tikv.KVStore.UnsafeDestroyRange L3
     /// Cleans up all keys in a range and quickly reclaim disk space.
     ///
     /// The range can span over multiple regions.

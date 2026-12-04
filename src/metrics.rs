@@ -149,6 +149,7 @@ impl CmdType {
     }
 }
 
+// go: client-go metrics.initMetrics L3
 static REQUEST_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
         "tidb",
@@ -457,10 +458,12 @@ pub(crate) fn region_error(e: &errorpb::Error, store_id: u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BackoffType {
+    // go: client-go tikv.BoTiKVRPC L1
     /// `BoTiKVRPC`: gRPC errors.
     TikvRpc,
     /// `BoTxnLockFast` (label `tikvLockFast`): waiting for a live lock on the read path.
     TikvLockFast,
+    // go: client-go tikv.BoRegionMiss L1
     /// `BoRegionMiss`: region errors that need a region reload.
     RegionMiss,
     /// `BoRegionScheduling`: a region without a reachable leader or splitting/merging.
@@ -473,6 +476,7 @@ pub enum BackoffType {
     TxnNotFound,
     /// `BoMaxRegionNotInitialized`, whose metric is client-go's `BackoffHistogramEmpty` (label `""`).
     RegionNotInitialized,
+    // go: client-go tikv.BoPDRPC L1
     /// `BoPDRPC` (label `pdRPC`): PD RPC failures or incomplete/leaderless region scans.
     // go: client-go retry.BoPDRPC L1
     PdRpc,
@@ -562,6 +566,7 @@ static BACKOFF: LazyLock<HistogramVec> = LazyLock::new(|| {
         &["type"],
     )
 });
+// go: client-go metrics.initShortcuts L3
 static BACKOFF_CHILDREN: LazyLock<Vec<Histogram>> = LazyLock::new(|| {
     BACKOFF_LABELS
         .iter()
@@ -974,6 +979,7 @@ pub(crate) fn pd_request_tso(d: Duration, ok: bool) {
     }
 }
 
+// go: client-go metrics.RegisterMetrics L3
 /// Register every family and the children Go creates at start-up, so a scrape shows them
 /// before any request (and the dashboard lists them). No-op without `client-go-metrics`.
 pub fn register() {

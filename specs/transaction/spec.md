@@ -67,7 +67,7 @@ This document records the behavior of `client-go` (`txnkv/transaction/`), the co
 ## 3. Known Differences
 
 1. **Upfront single-region 1PC gating (`checkOnePC`)**: `client-go` checks `len(batches) == 1` before dispatching 1PC prewrite so multi-region transactions never treat prewrite RPC errors as `UndeterminedError` on the 1PC path. `client-rust` disables `try_one_pc` inside `PrewriteRequest::apply_shard` during sharding, so an RPC error on a sharded `try_one_pc` prewrite conservatively reports `Error::UndeterminedError` (safe direction).
-2. **Pipelined DML (`IsPipelined`) & binlog writes**: Not implemented in `client-rust` (unused by `tidb-rs` v8.5.8 baseline).
+2. **Pipelined DML (`IsPipelined`) & binlog writes**: Binlog writes are deprecated/removed in TiDB v8.5.8 (`X`); Pipelined DML (`tidb_dml_type = "bulk"`, `WithPipelinedMemDB`/`IsPipelined`) is not yet implemented in `client-rust` (tracked as `gap (P2)` in `data/clientgo_funcs.tsv`, matching `AggressiveLocking`).
 3. **`CommitTSUpperBoundCheck` & `MaxTxnTimeUse`**: `client-go` validates `IsExpired(startTS, MaxTxnTimeUse)` and an optional `commitTSUpperBoundCheck(commitTS)` hook (`2pc.go:1941-1952`). `client-rust` exposes `SchemaValidator` (which receives `check_ts` and can enforce any caller-side commit-TS bound check as well) without a separate `MaxTxnTimeUse` timer.
 4. **Configurable async-commit `SafeWindow` & key/size caps**: `client-rust` uses `ASYNC_COMMIT_SAFE_WINDOW_MS = 2_000` (matching `client-go`'s default `2s`) without runtime config overrides for `SafeWindow`, `MaxKeyLimit`, or `TotalKeySizeLimit`.
 5. **Schema validation on `CommitTsExpired` retries**: In `client-go` (`txnkv/transaction/commit.go:181-194`), `CommitTsExpired` retries fetch a newer `commitTS` and resend `Commit` without calling `checkSchemaValid` again. `client-rust` invokes `check_schema_valid(commit_version)` inside `Committer::commit_primary` on every attempt, deliberately re-validating against the newer `commit_ts` (strictly safer if a DDL committed before the retry).
@@ -76,7 +76,7 @@ This document records the behavior of `client-go` (`txnkv/transaction/`), the co
 
 ## 3.1 Snapshot Read Path (`txnkv/txnsnapshot`, Group 2 Closed-Set Audit `dulao5/tidb-rs#598`)
 
-Line-by-line audit of all **88** functions in `client-go/txnkv/txnsnapshot` (71 TiDB-called; **41 mapped** [`4 L1 / 31 L2 / 6 L3`], **26 gap** [`0 P0 / 4 P1 / 22 P2`], **21 X**; **61.2% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P1 gaps and mapped-pair differences on `Snapshot`, `Buffer`, and `KVScanner`:
+Line-by-line audit of all **88** functions in `client-go/txnkv/txnsnapshot` (71 TiDB-called; **41 mapped** [`4 L1 / 31 L2 / 6 L3`], **27 gap** [`0 P0 / 4 P1 / 23 P2`], **20 X**; **60.3% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P1 gaps and mapped-pair differences on `Snapshot`, `Buffer`, and `KVScanner`:
 
 - **`#77` (P1, correctness/performance — `BatchGetResponse.error`, `MaxTS` caching, `5120`-key chunking)**:
   - `HasKeyErrors for BatchGetResponse` (`src/store/errors.rs:141-145`) ignores response-level `self.error`, and `pair_locks!` (`src/transaction/requests.rs:58-74`) ignores `self.error.locked` when `self.pairs` is non-empty.
@@ -96,7 +96,7 @@ Line-by-line audit of all **88** functions in `client-go/txnkv/txnsnapshot` (71 
 
 ## 3.2 Transaction Write Path (`txnkv/transaction`, Group 5 Closed-Set Audit `dulao5/tidb-rs#598`)
 
-Line-by-line audit of all **387** functions in `client-go/txnkv/transaction` (256 TiDB-called; **80 mapped** [`2 L1 / 49 L2 / 29 L3`], **78 gap** [`1 P0 / 20 P1 / 57 P2`], **229 X**; **50.6% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P0/P1 gaps and mapped-pair bugs on `Transaction`, `Committer`, `Buffer`, and write requests:
+Line-by-line audit of all **387** functions in `client-go/txnkv/transaction` (256 TiDB-called; **80 mapped** [`2 L1 / 49 L2 / 29 L3`], **89 gap** [`1 P0 / 20 P1 / 68 P2`], **218 X**; **47.3% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P0/P1 gaps and mapped-pair bugs on `Transaction`, `Committer`, `Buffer`, and write requests:
 
 - **`#91` (P0, correctness — `Op::CheckNotExists` & `stripNoNeedCommitKeys`)**:
   - `Buffer::delete` converting optimistic `Insert` -> `CheckNotExist` leaves stale `primary_key` pointing at `CheckNotExist` (`src/transaction/buffer.rs:258-264`).
@@ -127,6 +127,22 @@ Line-by-line audit of all **387** functions in `client-go/txnkv/transaction` (25
   - `Prewrite` `DiskFull` uses `BackoffType::DiskFull` inside `DEFAULT_REGION_BACKOFF` instead of `20s` `BoTiKVDiskFull` followed by abort; `ResolveLock` prioritizes `KeyError.locked` over `AlreadyExist` without `HasPresumeKeyNotExists` validation.
   - `Transaction::put`/`delete`/`batch_mutate` eagerly acquire pessimistic locks inline, allow empty `vec![]` values, and `Buffer::get_write_size()` omits `Locked`/`CheckNotExist` key sizes (`calc_txn_lock_ttl` uses strict `> 16 KiB`).
   - `Transaction::scanner` rejects reverse ranges (`scan_reverse` buffers in memory), `Buffer::batch_get_or_else` invokes the fetch closure even when `undetermined_keys` is empty, and 2PC counters/histograms (`tidb_tikvclient_txn_regions_num`, `CommitDetails`) are omitted (`P2`).
+
+---
+
+## 3.3 Core Runtime & Support Packages (`tikv`, `txnkv*`, `kv`, `config`, `error`, `metrics`, `internal/{latch,resourcecontrol}`, Group 6 `dulao5/tidb-rs#598`)
+
+Summary of the remaining 10 Group 6 packages (`305` functions outside `internal/apicodec` in `specs/pd/spec.md` §5.2; `70 mapped`, `165 gap`, `70 X`):
+
+- **`tikv` (`41/99` mapped = 41.4%, `19 P1`, `39 P2`, `55 X`)**: GC lock cleanup & `UnsafeDestroyRange` bugs tracked in **`#103`** (`specs/txnlock/spec.md` §4 #6); client-side GC SafePoint visibility guard (`CheckVisibility`/`EtcdSafePointKV`) tracked in **`#104`** (`specs/pd/spec.md` §5.2). Remaining P1s map to `#71`, `#73`, `#83`, `#85`, `#88`, `#89`. Notable `L2`/`L3` diffs: `TransactionClient::begin_*` always fetches TSO (no `WithStartTS`/`WithTxnScope`) and defaults to Pessimistic; `KVStore.Close` maps to `shutdown_liveness()` + RAII `Drop` (no `IsClose` or explicit blocking `close()`).
+- **`txnkv` (`4/5` = 80.0%) & `txnkv/txnutil` (`1/1` = 100%)**: `Config::with_keyspace` implicitly enables API V2 without a standalone `WithAPIVersion` flag (keyspace-free V2 uses `new_with_config_api_v2_no_prefix`); `CommandPri` is not re-exported at crate root and only applies to reads (`#97`).
+- **`config` (`6/11` = 54.5%), `error` (`11/23` = 47.8%), `kv` (`4/39` = 10.3%), `metrics` (`3/10` = 30.0%)**:
+  - `Config::default` sets `timeout = 2 s` (Go `3 s`), `grpc_connection_count = 1` (Go `4`, `#82`), and omits `TiKVClient::Valid` / `txn_scope` / `ParsePath`; `SecurityManager` strictly rejects partial TLS credentials and omits `cluster-verify-cn` (`#82`).
+  - `ExtractError` wraps `kvrpcpb::KeyError` into `Error::MultipleKeyErrors([Error::KeyError])` formatted via Debug rather than Go's priority-ordered typed `ErrDeadlock`/`ErrKeyExist`/`ErrWriteConflict`/`ErrRetryable`/`ErrAssertionFailed` with key redaction (`#76`); `optimistic_prewrite_write_conflict` (`error.NewErrWriteConflictWithArgs`) is downgraded from `L1` to `L3`.
+  - `kv` P1 gaps (`KeyFlags`/`ApplyFlagsOps`, `NewLockCtx`, `WithReturnCommitTS`, `NewVariables`) are tracked in `#69`, `#73`, `#78`, `#94`, `#96`, `#98`; `Key::next_key` is `pub(crate)` and `TXN_COMMIT_BATCH_SIZE` is compile-time `const`.
+  - `metrics` (`client-go-metrics` feature, off by default) hardcodes `tidb`/`tikvclient`, exports `17/81` families (`4` TiKV shortcut groups vs `136`), and omits `TxnCommitCounter`, `ObserveReadSLI`, and stale-store label GC (`P2`).
+- **`internal/resourcecontrol` (`0/11`, `4 P1`, `7 P2`)**: `MakeRequestInfo`/`Bypass`/`MakeResponseInfo`/`getKVCPU` tracked in **`#83`**.
+- **`internal/latch` (`0/21`, `21 P2`, `3 X`) & `txnkv/rangetask` (`0/15`, `15 P2`, `1 X`)**: Optional client-side optimistic commit latches (disabled by default in TiDB v8.5.8) and concurrent `RangeTaskRunner`/`DeleteRangeTask` are tracked as `P2` gaps.
 
 ---
 

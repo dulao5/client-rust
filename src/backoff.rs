@@ -429,6 +429,8 @@ impl Backoff {
         b
     }
 
+    // go: client-go tikv.NewBackoffer L2
+    // go: client-go tikv.NewBackofferWithVars L2
     // go: client-go retry.NewBackoffer L2
     // go: client-go retry.NewBackofferWithVars L2
     /// client-go's `Backoffer` (config/retry/backoff.go), the budget of TiDB's reads:

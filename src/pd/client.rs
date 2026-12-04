@@ -534,6 +534,7 @@ struct CodecRetryClient<C> {
 }
 
 impl<C> CodecRetryClient<C> {
+    // go: client-go apicodec.NewCodecV1 L2
     // go: client-go locate.NewCodecPDClient L2
     fn new(inner: Arc<C>, enable_codec: bool) -> Self {
         Self {
@@ -666,6 +667,7 @@ pub const TSO_MAX_BACKOFF_MS: u64 = 15_000;
 /// (`config/retry/backoff.go:87, 108-109`, `tikv/kv.go:404, 474`).
 pub const TSO_DEFAULT_BACKOFF_MS: u64 = TSO_MAX_BACKOFF_MS * 2;
 
+// go: client-go tikv.KVStore.GetTimestampWithRetry L2
 // go: client-go tikv.KVStore.getTimestampWithRetry L2
 async fn get_timestamp_with_retry<F, Fut>(mut fetch: F) -> Result<Timestamp>
 where
@@ -889,6 +891,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         self.batch_locate_key_ranges(ranges).await.map(|_| ())
     }
 
+    // go: client-go tikv.KVStore.GetLockResolver L3
     fn lock_resolver_state(&self) -> Option<&LockResolverState> {
         Some(&self.lock_resolver)
     }
@@ -953,6 +956,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         }))
     }
 
+    // go: client-go tikv.KVStore.listStoresForUnsafeDestroy L2
     async fn all_stores(&self) -> Result<Vec<Store>> {
         let stores = self.all_stores_with_meta().await?;
         Ok(stores.into_iter().map(|(_, store)| store).collect())
@@ -1281,6 +1285,9 @@ async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
     }
 }
 
+// go: client-go apicodec.codecV1.DecodeResponse L3
+// go: client-go apicodec.codecV1.decodeRegionError L3
+// go: client-go apicodec.codecV2.decodeRegionError L3
 // go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
 async fn on_region_epoch_not_match_with_codec<C: RetryClientTrait>(
     region_cache: &RegionCache<C>,
@@ -1315,7 +1322,8 @@ fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
     key_range
 }
 
-// go: client-go apicodec.EncodeRegionKey L1
+// go: client-go apicodec.codecV2.EncodeRegionKey L2
+// go: client-go apicodec.codecV1.EncodeRegionKey L2
 fn encode_region_key(key: &[u8], enable_codec: bool) -> Vec<u8> {
     if enable_codec {
         let mut encoded = Vec::with_capacity(codec::max_encoded_bytes_size(key.len()));
@@ -1324,11 +1332,13 @@ fn encode_region_key(key: &[u8], enable_codec: bool) -> Vec<u8> {
             .expect("Vec<u8> write cannot fail");
         encoded
     } else {
+        // go: client-go apicodec.defaultMemCodec.encodeKey L1
         key.to_vec()
     }
 }
 
-// go: client-go apicodec.EncodeRegionRange L1
+// go: client-go apicodec.codecV2.EncodeRegionRange L2
+// go: client-go apicodec.codecV1.EncodeRegionRange L2
 fn encode_region_range(start: &[u8], end: &[u8], enable_codec: bool) -> (Vec<u8>, Vec<u8>) {
     let enc_start = encode_region_key(start, enable_codec);
     let enc_end = if end.is_empty() {
@@ -1339,12 +1349,16 @@ fn encode_region_range(start: &[u8], end: &[u8], enable_codec: bool) -> (Vec<u8>
     (enc_start, enc_end)
 }
 
+// go: client-go apicodec.codecV1.DecodeRegionKey L2
+// go: client-go apicodec.codecV1.DecodeRegionRange L2
+// go: client-go apicodec.codecV2.DecodeRegionRange L3
 // go: client-go locate.CodecPDClient.processRegionResult L2
 // go: client-go locate.CodecPDClient.decodeRegionKeyInPlace L2
 fn decode_region_with_codec(
     mut region: RegionWithLeader,
     enable_codec: bool,
 ) -> Result<RegionWithLeader> {
+    // go: client-go apicodec.defaultMemCodec.decodeKey L1
     if enable_codec {
         let meta = Arc::make_mut(&mut region.region);
         codec::decode_bytes_in_place(&mut meta.start_key, false)?;

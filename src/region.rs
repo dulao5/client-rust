@@ -12,6 +12,7 @@ pub type RegionId = u64;
 /// The ID of a store
 pub type StoreId = u64;
 
+// go: client-go tikv.NewRegionVerID L1
 // go: client-go locate.NewRegionVerID L1
 // go: client-go locate.RegionVerID.Equals L1
 // go: client-go locate.RegionVerID.String L2
