@@ -426,7 +426,45 @@ impl KvRequest for kvrpcpb::BatchRollbackRequest {
     type Response = kvrpcpb::BatchRollbackResponse;
 }
 
-shardable_keys!(kvrpcpb::BatchRollbackRequest);
+impl Shardable for kvrpcpb::BatchRollbackRequest {
+    type Shard = Vec<Vec<u8>>;
+
+    fn shards(
+        &self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        let mut keys = self.keys.clone();
+        keys.sort();
+
+        region_stream_for_keys(keys.into_iter(), pd_client.clone())
+            .flat_map(|result| match result {
+                Ok((keys, region)) => stream::iter(kvrpcpb::BatchRollbackRequest::batches(
+                    keys,
+                    TXN_COMMIT_BATCH_SIZE,
+                ))
+                .map(move |batch| Ok((batch, region.clone())))
+                .boxed(),
+                Err(e) => stream::iter(Err(e)).boxed(),
+            })
+            .boxed()
+    }
+
+    fn apply_shard(&mut self, shard: Self::Shard) {
+        self.keys = shard;
+    }
+
+    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
+        self.set_leader(&store.region_with_leader)
+    }
+}
+
+impl Batchable for kvrpcpb::BatchRollbackRequest {
+    type Item = Vec<u8>;
+
+    fn item_size(item: &Self::Item) -> u64 {
+        item.len() as u64
+    }
+}
 
 pub fn new_pessimistic_rollback_request(
     keys: Vec<Vec<u8>>,
@@ -445,7 +483,45 @@ impl KvRequest for kvrpcpb::PessimisticRollbackRequest {
     type Response = kvrpcpb::PessimisticRollbackResponse;
 }
 
-shardable_keys!(kvrpcpb::PessimisticRollbackRequest);
+impl Shardable for kvrpcpb::PessimisticRollbackRequest {
+    type Shard = Vec<Vec<u8>>;
+
+    fn shards(
+        &self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        let mut keys = self.keys.clone();
+        keys.sort();
+
+        region_stream_for_keys(keys.into_iter(), pd_client.clone())
+            .flat_map(|result| match result {
+                Ok((keys, region)) => stream::iter(kvrpcpb::PessimisticRollbackRequest::batches(
+                    keys,
+                    TXN_COMMIT_BATCH_SIZE,
+                ))
+                .map(move |batch| Ok((batch, region.clone())))
+                .boxed(),
+                Err(e) => stream::iter(Err(e)).boxed(),
+            })
+            .boxed()
+    }
+
+    fn apply_shard(&mut self, shard: Self::Shard) {
+        self.keys = shard;
+    }
+
+    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
+        self.set_leader(&store.region_with_leader)
+    }
+}
+
+impl Batchable for kvrpcpb::PessimisticRollbackRequest {
+    type Item = Vec<u8>;
+
+    fn item_size(item: &Self::Item) -> u64 {
+        item.len() as u64
+    }
+}
 
 pub fn new_pessimistic_lock_request(
     mutations: Vec<kvrpcpb::Mutation>,
@@ -485,6 +561,16 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         let mut mutations = self.mutations.clone();
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
         region_stream_for_keys(mutations.into_iter(), pd_client.clone())
+            .flat_map(|result| match result {
+                Ok((mutations, region)) => stream::iter(kvrpcpb::PessimisticLockRequest::batches(
+                    mutations,
+                    TXN_COMMIT_BATCH_SIZE,
+                ))
+                .map(move |batch| Ok((batch, region.clone())))
+                .boxed(),
+                Err(e) => stream::iter(Err(e)).boxed(),
+            })
+            .boxed()
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -493,6 +579,14 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.set_leader(&store.region_with_leader)
+    }
+}
+
+impl Batchable for kvrpcpb::PessimisticLockRequest {
+    type Item = kvrpcpb::Mutation;
+
+    fn item_size(item: &Self::Item) -> u64 {
+        (item.key.len() + item.value.len()) as u64
     }
 }
 
@@ -1867,5 +1961,70 @@ mod tests {
         let shards: Vec<Vec<Vec<u8>>> = req.shards(&pd).map(|res| res.unwrap().0).collect().await;
         let sizes: Vec<usize> = shards.iter().map(Vec::len).collect();
         assert_eq!(sizes, vec![BATCH_GET_SIZE, BATCH_GET_SIZE, 1760]);
+    }
+
+    #[tokio::test]
+    async fn rollback_and_pessimistic_lock_requests_chunk_at_16kib() {
+        use std::sync::Arc;
+
+        use futures::StreamExt;
+
+        use super::{
+            new_batch_rollback_request, new_pessimistic_lock_request,
+            new_pessimistic_rollback_request, TXN_COMMIT_BATCH_SIZE,
+        };
+        use crate::mock::MockPdClient;
+        use crate::request::Shardable;
+
+        let pd = Arc::new(MockPdClient::default());
+        // Five 6 KiB keys in one region total 30 KiB (> 16 KiB), so each request must split
+        // into 3 batches: [k0, k1] (12 KiB), [k2, k3] (12 KiB), [k4] (6 KiB).
+        let keys: Vec<Vec<u8>> = (0u8..5)
+            .map(|i| {
+                let mut k = vec![b'a' + i; 6 * 1024];
+                k[0] = b'a' + i;
+                k
+            })
+            .collect();
+
+        let br = new_batch_rollback_request(keys.clone(), 10);
+        let br_shards: Vec<Vec<Vec<u8>>> = br.shards(&pd).map(|res| res.unwrap().0).collect().await;
+        assert_eq!(br_shards.len(), 3);
+        for shard in &br_shards {
+            let bytes: u64 = shard.iter().map(|k| k.len() as u64).sum();
+            assert!(bytes <= TXN_COMMIT_BATCH_SIZE);
+        }
+        assert_eq!(br_shards.into_iter().flatten().collect::<Vec<_>>(), keys);
+
+        let pr = new_pessimistic_rollback_request(keys.clone(), 10, 20);
+        let pr_shards: Vec<Vec<Vec<u8>>> = pr.shards(&pd).map(|res| res.unwrap().0).collect().await;
+        assert_eq!(pr_shards.len(), 3);
+        for shard in &pr_shards {
+            let bytes: u64 = shard.iter().map(|k| k.len() as u64).sum();
+            assert!(bytes <= TXN_COMMIT_BATCH_SIZE);
+        }
+        assert_eq!(pr_shards.into_iter().flatten().collect::<Vec<_>>(), keys);
+
+        let mutations: Vec<kvrpcpb::Mutation> = keys
+            .iter()
+            .map(|k| kvrpcpb::Mutation {
+                op: kvrpcpb::Op::PessimisticLock as i32,
+                key: k.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let pl = new_pessimistic_lock_request(mutations, keys[0].clone(), 10, 20_000, 20, false);
+        let pl_shards: Vec<Vec<kvrpcpb::Mutation>> =
+            pl.shards(&pd).map(|res| res.unwrap().0).collect().await;
+        assert_eq!(pl_shards.len(), 3);
+        for shard in &pl_shards {
+            let bytes: u64 = shard
+                .iter()
+                .map(|m| (m.key.len() + m.value.len()) as u64)
+                .sum();
+            assert!(bytes <= TXN_COMMIT_BATCH_SIZE);
+        }
+        let pl_keys: Vec<Vec<u8>> = pl_shards.into_iter().flatten().map(|m| m.key).collect();
+        assert_eq!(pl_keys, keys);
     }
 }

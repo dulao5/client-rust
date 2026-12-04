@@ -250,7 +250,44 @@ impl Buffer {
                 } else {
                     self.entry_map.remove(key);
                 }
+                self.recompute_primary_key();
             }
+        }
+    }
+
+    /// Whether `key` already holds a lock (or mutation that acquired a pessimistic lock) in this
+    /// buffer (`client-go` `MemBuffer.GetFlags(k).HasLocked()`).
+    pub(crate) fn is_locked(&self, key: &Key) -> bool {
+        self.entry_map
+            .get(key)
+            .is_some_and(Self::is_primary_eligible)
+    }
+
+    /// Keys in this buffer that may hold a lock on TiKV (excluding read-cache and `CheckNotExist`
+    /// entries).
+    pub(crate) fn locked_keys(&self) -> Vec<Key> {
+        self.entry_map
+            .iter()
+            .filter(|(_, v)| Self::is_primary_eligible(v))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn is_primary_eligible(entry: &BufferEntry) -> bool {
+        !matches!(entry, BufferEntry::Cached(_) | BufferEntry::CheckNotExist)
+    }
+
+    fn recompute_primary_key(&mut self) {
+        let primary_still_valid = self
+            .primary_key
+            .as_ref()
+            .and_then(|pk| self.entry_map.get(pk))
+            .is_some_and(Self::is_primary_eligible);
+        if !primary_still_valid {
+            self.primary_key = self
+                .entry_map
+                .iter()
+                .find_map(|(k, v)| Self::is_primary_eligible(v).then(|| k.clone()));
         }
     }
 
@@ -267,6 +304,7 @@ impl Buffer {
                     || matches!(o.get(), BufferEntry::CheckNotExist) =>
             {
                 o.insert(BufferEntry::Insert(value));
+                self.primary_key.get_or_insert_with(|| key.clone());
             }
             _ => self.insert_entry(key, BufferEntry::Put(value)),
         }
@@ -297,6 +335,9 @@ impl Buffer {
                         || matches!(o.get(), BufferEntry::CheckNotExist)) =>
             {
                 o.insert(BufferEntry::CheckNotExist);
+                // Re-select primary_key if it pointed at this now-CheckNotExist key
+                // (`client-go` `2pc.go:615-621, 770-778`).
+                self.recompute_primary_key();
             }
             _ => self.insert_entry(key, BufferEntry::Del),
         }
@@ -772,5 +813,53 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(s2, vec![KvPair(b"k1".to_vec().into(), b"v6".to_vec())]);
+    }
+
+    #[test]
+    fn primary_key_recomputed_on_check_not_exist_and_unlock() {
+        let k1: Key = b"k1".to_vec().into();
+        let k2: Key = b"k2".to_vec().into();
+        let k_cached: Key = b"k0".to_vec().into();
+
+        // Optimistic: insert(k1) -> delete(k1) clears primary_key (`CheckNotExist` is ineligible).
+        let mut buf = Buffer::new(false);
+        buf.insert(k1.clone(), b"v1".to_vec());
+        assert_eq!(buf.get_primary_key(), Some(k1.clone()));
+        buf.delete(k1.clone());
+        assert_eq!(buf.get_primary_key(), None);
+        assert!(buf.locked_keys().is_empty());
+        assert!(!buf.is_locked(&k1));
+
+        // CheckNotExist -> put(k1) restores primary_key.
+        buf.put(k1.clone(), b"v1_new".to_vec());
+        assert_eq!(buf.get_primary_key(), Some(k1.clone()));
+        assert!(buf.is_locked(&k1));
+        assert_eq!(buf.locked_keys(), vec![k1.clone()]);
+
+        // insert(k1) + put(k2) + delete(k1) re-selects k2 as primary_key and excludes k1 from locked_keys.
+        let mut buf2 = Buffer::new(false);
+        let _ = block_on(buf2.get_or_else(k_cached.clone(), |_| ready(Ok(Some(b"vc".to_vec())))));
+        buf2.insert(k1.clone(), b"v1".to_vec());
+        buf2.put(k2.clone(), b"v2".to_vec());
+        assert_eq!(buf2.get_primary_key(), Some(k1.clone()));
+        buf2.delete(k1.clone());
+        assert_eq!(buf2.get_primary_key(), Some(k2.clone()));
+        assert_eq!(buf2.locked_keys(), vec![k2.clone()]);
+
+        // Pessimistic: unlock sole key clears primary_key; unlock primary with remaining locked key re-selects.
+        let mut pbuf = Buffer::new(true);
+        pbuf.lock(k1.clone());
+        assert_eq!(pbuf.get_primary_key(), Some(k1.clone()));
+        assert!(pbuf.is_locked(&k1));
+        pbuf.unlock(&k1);
+        assert_eq!(pbuf.get_primary_key(), None);
+        assert!(!pbuf.is_locked(&k1));
+
+        pbuf.lock(k1.clone());
+        pbuf.lock(k2.clone());
+        assert_eq!(pbuf.get_primary_key(), Some(k1.clone()));
+        pbuf.unlock(&k1);
+        assert_eq!(pbuf.get_primary_key(), Some(k2.clone()));
+        assert_eq!(pbuf.locked_keys(), vec![k2]);
     }
 }
