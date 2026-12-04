@@ -180,8 +180,9 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         builder
     }
 
-    /// [`resolve_lock`](PlanBuilder::resolve_lock) for a pessimistic `Prewrite` (client-go
-    /// `actionPrewrite.handleSingleBatch`, `txnkv/transaction/prewrite.go:443-467`): expands
+    /// [`resolve_lock`](PlanBuilder::resolve_lock) for a pessimistic `Prewrite` or `PessimisticLock`
+    /// (client-go `actionPrewrite.handleSingleBatch`, `prewrite.go:443-467`;
+    /// `actionPessimisticLock.handleKeyErrorForResolve`, `pessimistic.go:311-322`): expands
     /// `shared_lock_infos` into member locks before resolution without the optimistic
     /// early-`WriteConflict` exit.
     pub fn resolve_lock_for_pessimistic_prewrite(
@@ -196,6 +197,21 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
         builder.plan.prewrite_mode = PrewriteLockMode::Pessimistic;
         builder
+    }
+
+    /// [`resolve_lock`](PlanBuilder::resolve_lock) for `PessimisticLock` (client-go
+    /// `actionPessimisticLock.handleKeyErrorForResolve`, `pessimistic.go:311-322`): expands
+    /// `shared_lock_infos` into member locks before resolution.
+    pub fn resolve_lock_for_pessimistic_lock(
+        self,
+        timestamp: Timestamp,
+        backoff: Backoff,
+        keyspace: Keyspace,
+    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+    where
+        P::Result: HasLocks,
+    {
+        self.resolve_lock_for_pessimistic_prewrite(timestamp, backoff, keyspace)
     }
 
     /// [`resolve_lock`](PlanBuilder::resolve_lock) for a read (client-go `ForRead`): the

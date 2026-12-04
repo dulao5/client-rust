@@ -1489,8 +1489,8 @@ async fn txn_batch_mutate_pessimistic() -> Result<()> {
     // txn2 is blocked by txn1, then timeout.
     let txn2_handle = tokio::spawn(do_mutate(true));
     assert!(matches!(
-        txn2_handle.await?.unwrap_err(),
-        Error::PessimisticLockError { .. }
+        txn2_handle.await?.unwrap_err().root(),
+        Error::ResolveLockError(_)
     ));
 
     let txn3_handle = tokio::spawn(do_mutate(true));
