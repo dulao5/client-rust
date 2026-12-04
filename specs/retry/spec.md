@@ -81,6 +81,12 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
 2. **`BackOffWeight` multiplier**: `client-go` multiplies `maxSleep` by `vars.BackOffWeight` (default `2` in TiDB sessions, `backoff.go:108-110`); `client-rust`'s `Backoff::time_budget(max_sleep_ms)` takes the effective `max_sleep_ms` directly (callers apply any weight before constructing the budget).
 3. **`DataIsNotReady` and future stale-read support**: `client-rust` currently clears `Context.stale_read` on every request (`src/store/request.rs`), so TiKV cannot return `DataIsNotReady` in production today, and bounded 0 ms in-round retry (`ReplicaSelector::on_data_is_not_ready`) is safe. When stale reads are added to `client-rust`, `on_data_is_not_ready` must also match `client-go`'s stale-read fallback (retry on the leader as a normal snapshot read with `stale_read = false`) rather than retrying the same stale follower.
 4. **`DiskFull` backoff exhaustion return shape**: `client-go`'s `onRegionError` returns `false, nil` when `BoTiKVDiskFull` exhausts (`region_request.go:1842`), leaving the raw `DiskFull` region error for `prewrite.go:323` to handle; `client-rust` returns `Error::BackoffExhausted { kind: BackoffType::DiskFull, last: Error::RegionError(DiskFull) }` (whose underlying `last` remains `RegionError(DiskFull)`).
+5. **Group 1 closed-set audit (`dulao5/tidb-rs#598`, `config/retry`: 16/25 mapped = 64.0%, 9 gaps [0 P0 / 1 P1 / 8 P2], 9 X)**:
+   - **`Backoffer.CheckKilled` absent (`#69`, P1)**: `client-rust` does not inspect session kill-signal state (`vars.Killed`) inside backoff loops.
+   - **Missing backoff configs (`#73`, P1)**: `BoTxnLock` (100 ms base, `"txnLock"`, `NoJitter`), `BoTiFlashRPC`, `BoTiFlashServerBusy`, and `BoCommitTSLag` are not present in `BackoffType`.
+   - **`TikvLockFast` hardcoded base (`#73`)**: `go_curve(BackoffType::TikvLockFast)` hardcodes `base = 10 ms` instead of reading `vars.BackoffLockFast`.
+   - **`Backoff::clone` vs `Backoff::fork`**: `#[derive(Clone)]` on `Backoff` shares `Arc<Mutex<BudgetState>>` with the parent; callers needing `client-go` `Backoffer.Clone` / `Backoffer.Fork` snapshot isolation must call `Backoff::fork()`.
+   - **Tie-break & jitter details**: `longest_sleep()` breaks ties deterministically (last-wins in `BackoffType::ALL` order vs Go map iteration); `TimeBudget::next_step` uses integer `checked_shl` (vs Go `math.Pow`) and supports `NoJitter` / `EqualJitter` only (no `FullJitter` / `DecorrJitter`); `Backoff` omits `MismatchClusterID` fatal handling, `ExecDetails` tracking, opentracing spans, and local-timezone timestamps.
 
 ---
 
@@ -88,7 +94,9 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
 
 | Reference | Location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
-| `retry.newBackoffFn` / `expo` | `config/retry/config.go:169-218` | `src/backoff.rs` `go_curve`, `TimeBudget::next_step` | L2 | All 13 `BackoffType` curves verified by 159 `no_jitter_schedule` + `equal_jitter_bounds` govec vectors |
-| `retry.Backoffer.BackoffWithCfgAndMaxSleep` | `config/retry/backoff.go:134-237` | `src/backoff.rs` `TimeBudget::next_step`, `Backoff::backoff` | L2 | Pre-sleep budget check, `ServerBusy` 600 s exclusion, `longest_sleep` attribution |
+| `retry.newBackoffFn` / `expo` | `config/retry/config.go:169-218` | `src/backoff.rs` `go_curve`, `TimeBudget::next_step` | L2 | All 13 `BackoffType` curves verified by 159 `no_jitter_schedule` + `equal_jitter_bounds` govec vectors; `BoTxnLock` absent (`#73`) |
+| `retry.Backoffer.BackoffWithCfgAndMaxSleep` | `config/retry/backoff.go:134-237` | `src/backoff.rs` `TimeBudget::next_step`, `Backoff::backoff` | L2 | Pre-sleep budget check, `ServerBusy` 600 s exclusion, `longest_sleep` attribution; `CheckKilled` absent (`#69`) |
 | `retry.Backoffer.Fork` | `config/retry/backoff.go:278-292` | `src/backoff.rs` `Backoff::fork` | L1 | Verified by `fork_region_miss_1000ms_after_8` govec vector |
-| `locate.RegionRequestSender.onRegionError` | `internal/locate/region_request.go:1789-2107` | `src/request/plan.rs`, `src/transaction/transaction/scanner.rs`, `src/transaction/copr_sender.rs`, `src/metrics.rs` | L2 | Dedicated `DiskFull`, `MaxTimestampNotSynced`, `RegionRecoveryInProgress`, `IsWitness` backoffs; bounded `DataIsNotReady` retry; verified across all 22 govec vectors on both `RetryableMultiRegion` and `CopSender` |
+| `locate.RegionRequestSender.onRegionError` | `internal/locate/region_request.go:1789-2107` | `src/request/plan.rs`, `src/transaction/transaction/scanner.rs`, `src/transaction/copr_sender.rs`, `src/metrics.rs` | L2 | Dedicated `DiskFull`, `MaxTimestampNotSynced`, `RegionRecoveryInProgress`, `IsWitness` backoffs; bounded `DataIsNotReady` retry; verified across all 22 govec vectors on both `RetryableMultiRegion` and `CopSender` (see `#73` for remaining `BucketVersionNotMatch` / Leader `NotLeader` / unknown-error discrepancies) |
+
+> Full function-level closed-set inventory for `config/retry` (34 functions: 16 mapped, 9 gap, 9 X) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`.

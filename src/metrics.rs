@@ -377,6 +377,7 @@ static REGION_ERR: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+// go: client-go locate.regionErrorToLabel L1
 /// client-go `regionErrorToLabel`.
 pub(crate) fn region_error_label(e: &errorpb::Error) -> &'static str {
     if e.not_leader.is_some() {
@@ -419,6 +420,7 @@ pub(crate) fn region_error_label(e: &errorpb::Error) -> &'static str {
         "flashback_not_prepared"
     } else if e.is_witness.is_some() {
         "peer_is_witness"
+    // go: client-go locate.isDeadlineExceeded L2
     } else if e.message.contains("Deadline is exceeded") {
         "deadline_exceeded"
     } else if e.mismatch_peer_id.is_some() {
@@ -443,6 +445,7 @@ pub(crate) fn region_error(e: &errorpb::Error, store_id: u64) {
 // ---------------------------------------------------------------------------------------------
 // Backoff.
 
+// go: client-go retry.NewConfig L3
 /// client-go backoff configs, by their metric label (`metrics/shortcuts.go`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -483,6 +486,7 @@ pub enum BackoffType {
 pub(crate) const BACKOFF_COUNT: usize = BackoffType::IsWitness as usize + 1;
 
 impl BackoffType {
+    // go: client-go retry.Config.String L2
     /// client-go's config name (`config/retry/config.go:122-140`), which TiDB maps to an error:
     /// `tikvRPC` → `ErrTiKVServerTimeout`, `pdRPC` → `ErrPDServerTimeout`,
     /// `regionMiss` / `regionScheduling` → `ErrRegionUnavailable`,

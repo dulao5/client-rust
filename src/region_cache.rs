@@ -57,8 +57,10 @@ const NEED_EXPIRE_AFTER_TTL: u32 = 1 << 0;
 /// Options controlling batch region loading (`BatchLoadRegionsWithKeyRanges` / `batchScanRegions`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BatchLoadOptions {
+    // go: client-go locate.WithNeedRegionHasLeaderPeer L2
     /// Whether regions without an active leader must be filtered out (`WithNeedRegionHasLeaderPeer`).
     pub(crate) need_leader: bool,
+    // go: client-go locate.WithNeedBuckets L3
     /// Whether to ask PD to attach region bucket metadata (`WithNeedBuckets`).
     pub(crate) need_buckets: bool,
     /// Whether PD must reject responses that cannot cover every requested range (`ContainAllKeyRange`).
@@ -149,6 +151,7 @@ pub(crate) fn is_tikv_behind(ver_id: &RegionVerId, current_regions: &[metapb::Re
     })
 }
 
+// go: client-go locate.Region.getPeerOnStore L2
 // go: client-go locate.Region.switchWorkLeaderToPeer L2
 fn select_initial_leader_peer(
     peers: &[metapb::Peer],
@@ -171,10 +174,13 @@ fn select_initial_leader_peer(
 #[derive(Default)]
 struct StoreTrack {
     epoch: AtomicU32,
+    // go: client-go locate.Store.getResolveState L3
     tombstone: AtomicBool,
 }
 
 impl StoreTrack {
+    // go: client-go locate.Store.changeResolveStateTo L3
+    // go: client-go locate.Store.setResolveState L3
     fn set_tombstone(&self) -> bool {
         let was_tombstone = self.tombstone.swap(true, Ordering::AcqRel);
         if !was_tombstone {
@@ -196,6 +202,7 @@ impl StoreTrack {
 
 type StoreTracksMap = Mutex<HashMap<StoreId, Arc<StoreTrack>>>;
 
+// go: client-go locate.storeCacheImpl.getOrInsertDefault L3
 fn get_or_insert_store_track(store_tracks: &StoreTracksMap, store_id: StoreId) -> Arc<StoreTrack> {
     let mut guard = store_tracks.lock().unwrap_or_else(|e| e.into_inner());
     guard.entry(store_id).or_default().clone()
@@ -308,6 +315,8 @@ struct RegionCacheMap {
 }
 
 impl RegionCacheMap {
+    // go: client-go locate.NewSortedRegions L2
+    // go: client-go locate.newRegionIndexMu L2
     fn new() -> RegionCacheMap {
         RegionCacheMap {
             ver_id_to_region: HashMap::new(),
@@ -331,6 +340,7 @@ impl RegionCacheMap {
         Some(entry)
     }
 
+    // go: client-go locate.Region.invalidate L2
     // go: client-go locate.RegionCache.InvalidateCachedRegion L2
     fn invalidate_region(&mut self, ver_id: &RegionVerId) {
         if self.remove_region_entry(ver_id).is_some() {
@@ -401,6 +411,7 @@ impl RegionCacheMap {
             region.leader = preserved_leader;
         }
 
+        // go: client-go locate.SortedRegions.removeIntersecting L2
         let end_key = region.end_key_bytes();
         let mut to_be_removed: HashSet<RegionVerId> = HashSet::new();
 
@@ -454,6 +465,7 @@ impl RegionCacheMap {
         for ver_id in to_be_removed {
             self.remove_region_entry(&ver_id);
         }
+        // go: client-go locate.SortedRegions.ReplaceOrInsert L2
         self.key_to_ver_id
             .insert(region.start_key(), new_ver.clone());
         self.id_to_ver_id.insert(region.id(), new_ver.clone());
@@ -471,7 +483,9 @@ struct BgControl {
 type StaleAddrInvalidator = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 trait StoreFetcher: Send + Sync {
+    // go: client-go locate.storeCacheImpl.fetchAllStores L2
     fn fetch_all_stores(&self) -> BoxFuture<'static, Option<Result<Vec<Store>>>>;
+    // go: client-go locate.storeCacheImpl.fetchStore L2
     fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Store>>>;
 }
 
@@ -514,6 +528,7 @@ fn is_store_not_found_error(err: &Error) -> bool {
         || msg.contains("not found in response")
 }
 
+// go: client-go locate.Store.IsSameLabels L2
 fn store_metadata_significantly_changed(prev: &Store, next: &Store) -> bool {
     prev.address != next.address
         || prev.state != next.state
@@ -530,6 +545,7 @@ struct StoreApplyOutcome {
 
 struct RegionCacheCore {
     region_cache: RwLock<RegionCacheMap>,
+    // go: client-go locate.newStoreCache L2
     store_cache: RwLock<HashMap<StoreId, Arc<Store>>>,
     store_tracks: StoreTracksMap,
     store_liveness: Mutex<Option<LivenessChecker>>,
@@ -586,6 +602,7 @@ impl RegionCacheCore {
         false
     }
 
+    // go: client-go locate.Region.isValid L2
     // go: client-go locate.Region.checkRegionCacheTTL L1
     fn check_entry_ttl(&self, entry: &CachedRegion) -> bool {
         let now_ms = self.now_ms();
@@ -665,6 +682,8 @@ impl RegionCacheCore {
         evicted
     }
 
+    // go: client-go locate.Store.initByStoreMeta L2
+    // go: client-go locate.Store.updateMetadataFrom L2
     fn apply_store_entry_locked(
         &self,
         cache: &mut HashMap<StoreId, Arc<Store>>,
@@ -806,6 +825,7 @@ impl RegionCacheCore {
         }
     }
 
+    // go: client-go locate.Store.initResolveLite L2
     fn apply_store_and_record(
         &self,
         cache: &mut HashMap<StoreId, Arc<Store>>,
@@ -871,6 +891,7 @@ impl RegionCacheCore {
         }
     }
 
+    // go: client-go locate.Store.reResolve L2
     // go: client-go locate.storeCacheUpdater.tick L2
     // go: client-go locate.RegionCache.checkAndResolve L2
     async fn store_refresh_round(&self) {
@@ -892,6 +913,7 @@ impl RegionCacheCore {
             let mut cache = self.store_cache.write().await;
             let mut changed = HashSet::new();
             let mut stale_addrs = Vec::new();
+            // go: client-go locate.storeCacheUpdater.insertMissingStores L2
             for store in pd_stores {
                 self.apply_store_and_record(
                     &mut cache,
@@ -982,6 +1004,7 @@ impl<C: RetryClientTrait + 'static> RegionCache<C> {
         Self::with_config(inner_client, RegionCacheConfig::default())
     }
 
+    // go: client-go locate.newBackgroundRunner L2
     // go: client-go locate.NewRegionCache L2
     pub(crate) fn with_config(inner_client: Arc<C>, config: RegionCacheConfig) -> RegionCache<C> {
         let base_ttl_ms = i64::try_from(config.ttl.as_millis()).unwrap_or(i64::MAX);
@@ -1038,6 +1061,7 @@ impl<Client> RegionCache<Client> {
             .unwrap_or_else(|e| e.into_inner()) = Some(invalidator);
     }
 
+    // go: client-go locate.bgRunner.shutdown L2
     /// Stop background expired-region GC and store refresh loops promptly.
     // go: client-go locate.RegionCache.Close L2
     pub(crate) fn shutdown(&self) {
@@ -1066,6 +1090,8 @@ impl<Client> RegionCache<Client> {
         self.spawn_background_on_handle(&handle);
     }
 
+    // go: client-go locate.bgRunner.schedule L2
+    // go: client-go locate.bgRunner.scheduleWithTrigger L3
     fn spawn_background_on_handle(&self, handle: &tokio::runtime::Handle) {
         let gc_enabled = !self.core.gc_interval.is_zero() && self.core.gc_limit > 0;
         let store_refresh_enabled = !self.core.store_refresh_interval.is_zero();
@@ -1129,6 +1155,7 @@ impl<Client> RegionCache<Client> {
     }
 }
 
+// go: client-go locate.bgRunner.closed L2
 async fn wait_next_bg_tick(
     control_rx: &mut watch::Receiver<BgControl>,
     generation: u64,
@@ -1200,6 +1227,8 @@ async fn run_store_refresh_loop(
 impl<C: RetryClientTrait> RegionCache<C> {
     // Retrieve cache entry by key. If there's no entry or its idle TTL expired, query PD and
     // update cache.
+    // go: client-go locate.RegionCache.LocateKey L2
+    // go: client-go locate.SortedRegions.SearchByKey L2
     // go: client-go locate.RegionCache.searchCachedRegionByKey L2
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
         let hit = {
@@ -1277,6 +1306,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
     // Retrieve cache entry by RegionId. If there's no entry or its idle TTL expired, query PD and
     // update cache.
+    // go: client-go locate.RegionCache.searchCachedRegionByID L2
     // go: client-go locate.RegionCache.LocateRegionByID L2
     pub async fn get_region_by_id(&self, id: RegionId) -> Result<RegionWithLeader> {
         for _ in 0..=MAX_RETRY_WAITING_CONCURRENT_REQUEST {
@@ -1308,6 +1338,8 @@ impl<C: RetryClientTrait> RegionCache<C> {
         )))
     }
 
+    // go: client-go locate.RegionCache.getStoreAddr L2
+    // go: client-go locate.storeCacheImpl.get L2
     pub async fn get_store_by_id(&self, id: StoreId) -> Result<Arc<Store>> {
         let store = self.core.store_cache.read().await.get(&id).cloned();
         match store {
@@ -1316,6 +1348,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         }
     }
 
+    // go: client-go locate.Store.GetLabels L2
     /// Return cached labels for `id`, loading store metadata from PD on cache miss.
     pub async fn get_store_labels(&self, id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
         if let Some(labels) = self
@@ -1533,6 +1566,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         Ok(())
     }
 
+    // go: client-go locate.RegionCache.InvalidateCachedRegionWithReason L3
     // go: client-go locate.RegionCache.InvalidateCachedRegion L2
     pub async fn invalidate_region_cache(&self, ver_id: crate::region::RegionVerId) {
         let mut cache = self.core.region_cache.write().await;
@@ -1553,6 +1587,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         leader_hint_store_id: Option<StoreId>,
         current_regions: Vec<metapb::Region>,
     ) -> EpochNotMatchOutcome {
+        // go: client-go locate.IsFakeRegionError L2
         if current_regions.is_empty() {
             self.invalidate_region_cache(ver_id).await;
             return EpochNotMatchOutcome::Invalidated;
@@ -1606,6 +1641,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         EpochNotMatchOutcome::Updated
     }
 
+    // go: client-go locate.storeCacheImpl.markStoreNeedCheck L3
     pub async fn invalidate_store_cache(&self, store_id: StoreId) -> Option<Arc<Store>> {
         let mut cache = self.core.store_cache.write().await;
         let removed = cache.remove(&store_id);
@@ -1615,6 +1651,8 @@ impl<C: RetryClientTrait> RegionCache<C> {
         removed
     }
 
+    // go: client-go locate.RegionCache.GetAllStores L3
+    // go: client-go locate.RegionCache.GetStoresByType L3
     pub async fn read_through_all_stores(&self) -> Result<Vec<Store>> {
         let all_stores = self
             .retry_pd_rpc(|| self.inner_client.clone().get_all_stores())

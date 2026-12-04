@@ -54,6 +54,7 @@ pub struct Targetted;
 impl PlanBuilderPhase for Targetted {}
 
 impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+    // go: client-go locate.NewRegionRequestSender L3
     pub fn new(pd_client: Arc<PdC>, keyspace: Keyspace, mut request: Req) -> Self {
         request.set_api_version(keyspace.api_version());
         if !request.is_read_req() {

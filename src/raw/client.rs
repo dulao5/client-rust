@@ -112,6 +112,7 @@ impl Client<PdRpcClient> {
             Arc::new(PdRpcClient::connect(&pd_endpoints, config.clone(), enable_codec).await?);
         let keyspace = match config.keyspace {
             Some(name) => {
+                // go: client-go locate.GetKeyspaceID L3
                 let keyspace = rpc.load_keyspace(&name).await?;
                 Keyspace::Enable {
                     keyspace_id: keyspace.id,

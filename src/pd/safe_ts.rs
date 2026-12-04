@@ -402,6 +402,7 @@ impl Inner {
     }
 }
 
+// go: client-go locate.Store.GetLabelValue L2
 fn store_zone_label(store: &metapb::Store) -> Option<&str> {
     store
         .labels

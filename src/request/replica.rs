@@ -85,6 +85,7 @@ impl ReplicaRead {
         }
     }
 
+    // go: client-go locate.WithPerferLeader L2
     /// Prefer the region leader when healthy (`replica_read = false`), falling back to
     /// followers (`replica_read = true`) when the leader is unavailable or busy.
     pub fn prefer_leader() -> Self {
@@ -94,6 +95,7 @@ impl ReplicaRead {
         }
     }
 
+    // go: client-go locate.WithMatchLabels L2
     /// Require preferred stores to match every `(key, value)` entry in `labels`.
     #[must_use]
     pub fn with_match_labels(
@@ -123,6 +125,7 @@ pub(crate) const MAX_REPLICA_ATTEMPT: u32 = 10;
 // go: client-go locate.maxReplicaAttemptTime L1
 pub(crate) const MAX_REPLICA_ATTEMPT_TIME: Duration = Duration::from_secs(50);
 
+// go: client-go locate.regionStore.filterStoreCandidate L2
 /// Returns `true` when `store_labels` contains every `(key, value)` pair in `target_labels`
 /// (including trivially when `target_labels` is empty), matching client-go `Store.IsLabelsMatch`
 /// (`internal/locate/store_cache.go:360-386`).
@@ -132,12 +135,15 @@ pub(crate) fn is_labels_match(
     target_labels: &[metapb::StoreLabel],
 ) -> bool {
     target_labels.iter().all(|target| {
+        // go: client-go locate.isStoreContainLabel L2
         store_labels
             .iter()
             .any(|label| label.key == target.key && label.value == target.value)
     })
 }
 
+// go: client-go locate.replica.addFlag L2
+// go: client-go locate.replica.hasFlag L2
 /// Per-replica outcome flags accumulated over one region request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReplicaFlags {
@@ -183,6 +189,7 @@ pub(crate) struct SelectedReplica {
     pub(crate) replica_read: bool,
 }
 
+// go: client-go locate.buildTiKVReplicas L2
 fn for_each_selectable_peer(region: &RegionWithLeader, mut visit: impl FnMut(&metapb::Peer, bool)) {
     let leader_store_id = region.leader.as_ref().map(|leader| leader.store_id);
     let mut leader_visited = false;
@@ -284,6 +291,7 @@ impl ReplicaSelector {
         Self::new_with_mode(region, is_read_req, ReplicaRead::leader())
     }
 
+    // go: client-go locate.newReplicaSelector L2
     /// Build a selector for `region` with `replica_read` policy.
     ///
     /// Defense-in-depth: non-read requests (`!is_read_req`) always force [`ReplicaRead::leader()`].
@@ -404,6 +412,7 @@ impl ReplicaSelector {
                 .is_some_and(|idx| self.replicas[idx].flags.deadline)
     }
 
+    // go: client-go locate.hasDeadlineExceededError L1
     /// Whether any replica in this selector recorded a configurable short read timeout
     /// (`client-go` `hasDeadlineExceededError`, `replica_selector.go:310-318`).
     pub(crate) fn has_deadline_error(&self) -> bool {
@@ -424,6 +433,7 @@ impl ReplicaSelector {
             self.followers_only_round = false;
             return;
         }
+        // go: client-go locate.replica.deleteFlag L2
         for replica in &mut self.replicas {
             replica.flags.deadline = false;
             replica.flags.server_is_busy = false;
@@ -470,6 +480,7 @@ impl ReplicaSelector {
         }
     }
 
+    // go: client-go locate.baseReplicaSelector.updateLeader L2
     /// Returns `true` if `hint` belongs to this region, is reachable, and has not already failed
     /// with `deadline` or `not_leader` in this selector (`client-go` `onNotLeader`,
     /// `replica_selector.go:486-491`).
@@ -491,6 +502,7 @@ impl ReplicaSelector {
             })
     }
 
+    // go: client-go locate.replicaSelector.onRegionNotFound L2
     /// Returns `true` when a follower `RegionNotFound` in non-Leader mode may retry the cached
     /// leader once on the current route (`client-go` `onRegionNotFound`, `replica_selector.go:513-532`;
     /// the caller hard-invalidates the region cache immediately so concurrent and subsequent reads
@@ -513,6 +525,7 @@ impl ReplicaSelector {
             && liveness(leader.peer.store_id) != Liveness::Unreachable
     }
 
+    // go: client-go locate.replicaSelector.onFlashbackInProgress L2
     /// Returns `true` when a `replica_read = true` fallback attempt hit `FlashbackInProgress`
     /// and the cached leader is eligible to be retried in [`ReplicaReadType::Leader`] mode
     /// (`client-go` `onFlashbackInProgress`, `replica_selector.go:495-505`).
@@ -576,6 +589,7 @@ impl ReplicaSelector {
         }
         let peer = self.replicas[idx].peer.clone();
         self.region.switch_peer(Some(peer));
+        // go: client-go locate.replica.onUpdateLeader L2
         self.replicas[idx].attempted_in_round = false;
         self.replicas[idx].flags.server_is_busy = false;
         if leader_changed {
@@ -661,6 +675,10 @@ impl ReplicaSelector {
         self.followers_only_round
     }
 
+    // go: client-go locate.Region.AnyStorePeer L2
+    // go: client-go locate.RegionRequestSender.getRPCContext L2
+    // go: client-go locate.regionStore.kvPeer L2
+    // go: client-go locate.replicaSelector.next L2
     /// Select the next untried replica in the current round, given a store liveness lookup.
     ///
     /// Queries `liveness` live on each candidate selection rather than taking a single snapshot
@@ -671,8 +689,10 @@ impl ReplicaSelector {
         &mut self,
         mut liveness: impl FnMut(StoreId) -> Liveness,
     ) -> Option<SelectedReplica> {
+        // go: client-go locate.replicaSelector.nextForReplicaReadLeader L2
         if !self.replicas_initialized {
             if !self.followers_only_round && !self.fast_leader_attempted_in_round {
+                // go: client-go locate.ReplicaSelectLeaderStrategy.next L2
                 if let Some(leader) = &self.region.leader {
                     if liveness(leader.store_id) == Liveness::Reachable {
                         self.fast_leader_attempted_in_round = true;
@@ -688,6 +708,7 @@ impl ReplicaSelector {
             }
             self.ensure_replicas();
         }
+        // go: client-go locate.replicaSelector.nextForReplicaReadMixed L2
         let idx = if self.is_non_leader_mode() {
             self.select_next_idx_mixed(&mut liveness)?
         } else {
@@ -701,6 +722,7 @@ impl ReplicaSelector {
         debug_assert!(!replica_read || self.is_read_req);
         let replica = &mut self.replicas[idx];
         replica.attempted_in_round = true;
+        // go: client-go locate.baseReplicaSelector.buildRPCContext L2
         replica.attempts = replica.attempts.saturating_add(1);
         self.current_idx = Some(idx);
         Some(SelectedReplica {
@@ -710,6 +732,7 @@ impl ReplicaSelector {
         })
     }
 
+    // go: client-go locate.regionStore.switchNextTiKVPeer L2
     fn select_next_idx_leader(
         &self,
         liveness: &mut impl FnMut(StoreId) -> Liveness,
@@ -773,6 +796,7 @@ impl ReplicaSelector {
         None
     }
 
+    // go: client-go locate.ReplicaSelectMixedStrategy.isCandidate L2
     fn is_mixed_candidate(&self, replica: &Replica, liveness: Liveness) -> bool {
         !replica.attempted_in_round
             && !replica.flags.deadline
@@ -812,6 +836,9 @@ impl ReplicaSelector {
         score
     }
 
+    // go: client-go locate.Region.FollowerStorePeer L2
+    // go: client-go locate.ReplicaSelectMixedStrategy.next L2
+    // go: client-go locate.regionStore.follower L2
     fn select_next_idx_mixed(
         &self,
         liveness: &mut impl FnMut(StoreId) -> Liveness,
@@ -838,6 +865,7 @@ impl ReplicaSelector {
         }
     }
 
+    // go: client-go locate.replicaSelector.onNotLeader L2
     /// Mark the currently selected replica with `not_leader`.
     pub(crate) fn on_not_leader(&mut self) {
         self.ensure_replicas();
@@ -846,6 +874,7 @@ impl ReplicaSelector {
         }
     }
 
+    // go: client-go locate.replicaSelector.onReadReqConfigurableTimeout L1
     /// Mark the currently selected replica with `deadline` (configurable short read timeout).
     ///
     /// Ignored when `!self.is_read_req` (client-go `onReadReqConfigurableTimeout` / `isReadReq`).
@@ -859,6 +888,7 @@ impl ReplicaSelector {
         }
     }
 
+    // go: client-go locate.replicaSelector.onServerIsBusy L2
     /// Record a `ServerIsBusy` response for the currently selected replica.
     ///
     /// When the cached leader answers with `estimated_wait_ms == 0` in Leader mode, advances the
@@ -894,7 +924,7 @@ impl ReplicaSelector {
     /// Accumulate the elapsed wall-clock duration of the just-completed RPC attempt onto the
     /// currently selected replica (`client-go` `replica.onAttemptCompleted`,
     /// `internal/locate/region_request.go:620-628`).
-    // go: client-go locate.replica.onAttemptCompleted L2
+    // go: client-go locate.recordAttemptedTime L2
     pub(crate) fn record_attempt_duration(&mut self, elapsed: Duration) {
         if !self.replicas_initialized {
             if self.fast_leader_selected {
@@ -918,7 +948,7 @@ impl ReplicaSelector {
     /// (50 s) before stepping through the remaining voters once each; in non-`Leader` modes
     /// (`Follower`, `Mixed`, `PreferLeader`), leaves `attempted_in_round` set so the selector
     /// immediately moves to the next untried candidate.
-    // go: client-go locate.isLeaderCandidate L1
+    // go: client-go locate.isLeaderCandidate L2
     pub(crate) fn on_stale_command(&mut self) {
         self.ensure_replicas();
         let Some(idx) = self.current_idx else {
@@ -928,6 +958,7 @@ impl ReplicaSelector {
         {
             let replica = &mut self.replicas[idx];
             if replica.is_leader
+                // go: client-go locate.replica.isExhausted L2
                 && replica.attempts < MAX_REPLICA_ATTEMPT
                 && replica.attempted_time < MAX_REPLICA_ATTEMPT_TIME
             {
@@ -964,6 +995,7 @@ impl ReplicaSelector {
     }
 }
 
+// go: client-go locate.baseReplicaSelector.String L2
 fn fmt_replica_entry(
     f: &mut fmt::Formatter<'_>,
     peer: &metapb::Peer,
@@ -987,6 +1019,7 @@ fn fmt_replica_entry(
 }
 
 impl fmt::Display for ReplicaSelector {
+    // go: client-go locate.replicaSelector.String L2
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
