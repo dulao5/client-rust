@@ -1838,8 +1838,8 @@ mod tests {
             Ok(Timestamp::default())
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> crate::Result<bool> {
-            Ok(true)
+        async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> crate::Result<u64> {
+            Ok(safepoint)
         }
 
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
@@ -2520,13 +2520,13 @@ mod tests {
         async fn get_store(
             self: Arc<Self>,
             id: crate::region::StoreId,
-        ) -> crate::Result<metapb::Store> {
+        ) -> crate::Result<Option<metapb::Store>> {
             self.get_store_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(metapb::Store {
+            Ok(Some(metapb::Store {
                 id,
                 address: format!("127.0.0.1:{}", 20160 + id),
                 ..Default::default()
-            })
+            }))
         }
 
         async fn get_all_stores(self: Arc<Self>) -> crate::Result<Vec<metapb::Store>> {
@@ -2541,8 +2541,8 @@ mod tests {
             Ok(Timestamp::default())
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> crate::Result<bool> {
-            Ok(true)
+        async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> crate::Result<u64> {
+            Ok(safepoint)
         }
 
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
@@ -2590,8 +2590,8 @@ mod tests {
             Ok(Timestamp::default())
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> crate::Result<bool> {
-            Ok(true)
+        async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> crate::Result<u64> {
+            Ok(safepoint)
         }
 
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {

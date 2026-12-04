@@ -1623,3 +1623,25 @@ async fn txn_unsafe_destroy_range() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[serial]
+async fn txn_update_gc_safepoint_returns_active_safepoint() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    let initial = client.update_gc_safepoint(0).await?;
+    let target = initial.saturating_add(100);
+    let updated = client.update_gc_safepoint(target).await?;
+    assert!(
+        updated >= target,
+        "expected active safe point >= {target}, got {updated}"
+    );
+    // Passing an older safe point (or 0) returns the active safe point held by PD.
+    assert_eq!(client.update_gc_safepoint(initial).await?, updated);
+    assert_eq!(client.update_gc_safepoint(0).await?, updated);
+
+    Ok(())
+}

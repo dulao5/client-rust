@@ -169,6 +169,7 @@ impl Cluster {
 /// An object for connecting and reconnecting to a PD cluster.
 pub struct Connection {
     security_mgr: Arc<SecurityManager>,
+    max_decoding_message_size: usize,
 }
 
 // go: pd/client servicediscovery.pdServiceDiscovery.initRetry L2
@@ -206,7 +207,15 @@ where
 
 impl Connection {
     pub fn new(security_mgr: Arc<SecurityManager>) -> Connection {
-        Connection { security_mgr }
+        Connection {
+            security_mgr,
+            max_decoding_message_size: crate::Config::default().grpc_max_decoding_message_size,
+        }
+    }
+
+    pub fn with_max_decoding_message_size(mut self, max_decoding_message_size: usize) -> Self {
+        self.max_decoding_message_size = max_decoding_message_size;
+        self
     }
 
     // go: pd/client servicediscovery.pdServiceDiscovery.Init L2
@@ -348,8 +357,10 @@ impl Connection {
             .security_mgr
             .connect_with_timeout(addr, timeout, |ch| ch)
             .await?;
-        let mut client = pdpb::pd_client::PdClient::new(ch.clone());
-        let keyspace_client = keyspacepb::keyspace_client::KeyspaceClient::new(ch);
+        let mut client = pdpb::pd_client::PdClient::new(ch.clone())
+            .max_decoding_message_size(self.max_decoding_message_size);
+        let keyspace_client = keyspacepb::keyspace_client::KeyspaceClient::new(ch)
+            .max_decoding_message_size(self.max_decoding_message_size);
         let mut req = tonic::Request::new(pdpb::GetMembersRequest::default());
         req.set_timeout(timeout);
         let resp: pdpb::GetMembersResponse = client.get_members(req).await?.into_inner();
@@ -507,8 +518,13 @@ trait PdMessage: Sized {
         let response = Self::rpc(req, client).await?;
 
         if let Some(err) = response.header().and_then(|h| h.error.as_ref()) {
-            // go: client-go error.PDError.Error L3
-            Err(internal_err!(err.message))
+            // go: client-go error.PDError.Error L2
+            let message = if err.message.is_empty() {
+                format!("PD error: {:?}", err.r#type())
+            } else {
+                err.message.clone()
+            };
+            Err(Error::PdClientError(message))
         } else {
             Ok(response)
         }

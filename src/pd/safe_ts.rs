@@ -271,6 +271,7 @@ impl Inner {
             .filter(|(meta, _)| {
                 metapb::StoreState::try_from(meta.state)
                     .is_ok_and(|s| s != metapb::StoreState::Tombstone)
+                    && meta.node_state != metapb::NodeState::Removed as i32
             })
             .collect();
 

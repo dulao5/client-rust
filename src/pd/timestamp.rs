@@ -80,7 +80,7 @@ pub(crate) struct TimestampOracle {
 impl TimestampOracle {
     pub(crate) fn new(cluster_id: u64, pd_client: &PdClient<Channel>) -> Result<TimestampOracle> {
         let pd_client = pd_client.clone();
-        let (request_tx, request_rx) = mpsc::channel(MAX_BATCH_SIZE);
+        let (request_tx, request_rx) = mpsc::channel(MAX_PENDING_COUNT);
 
         // Start a background thread to handle TSO requests and responses
         tokio::spawn(run_tso(cluster_id, pd_client, request_rx));
@@ -112,11 +112,15 @@ impl TimestampOracle {
             .send(request)
             .await
             .map_err(|_| crate::Error::PdClientError("TSO request channel is closed".to_owned()))?;
+        let wait_start = std::time::Instant::now();
+        let async_wait = wait_start.saturating_duration_since(start);
         match tokio::time::timeout(TSO_WAIT_LIMIT, response).await {
             Ok(ts) => {
                 let ts = ts.map_err(|_| {
                     crate::Error::PdClientError("TSO stream closed before response".to_owned())
                 })?;
+                let wait = std::time::Instant::now().saturating_duration_since(wait_start);
+                crate::metrics::tso_wait(async_wait, wait);
                 if log_slow {
                     log_slow_tso(start.elapsed());
                 }
@@ -928,5 +932,84 @@ mod tests {
         )
         .await
         .expect("expired pending batch must trigger deadline immediately");
+    }
+
+    #[tokio::test]
+    async fn tso_channel_capacity_exceeds_max_batch_size_and_records_wait_metrics() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pd = MockPd {
+            streams: Arc::new(AtomicUsize::new(0)),
+            next_logical: Arc::new(AtomicU64::new(0)),
+            answers: None,
+            failing_streams: 0,
+            silent_streams: 0,
+        };
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(pd)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let pd_client = PdClient::new(ch);
+        let oracle = TimestampOracle::new(1, &pd_client).unwrap();
+
+        // Channel capacity is MAX_PENDING_COUNT (65536), not MAX_BATCH_SIZE (64).
+        assert!(
+            oracle.request_tx.max_capacity() >= MAX_PENDING_COUNT,
+            "expected TSO request channel capacity >= {MAX_PENDING_COUNT}, got {}",
+            oracle.request_tx.max_capacity()
+        );
+
+        #[cfg(feature = "client-go-metrics")]
+        let count_label = |label: &str| {
+            prometheus::gather()
+                .into_iter()
+                .find(|mf| mf.get_name() == "pd_client_cmd_handle_cmds_duration_seconds")
+                .and_then(|mf| {
+                    mf.get_metric()
+                        .iter()
+                        .find(|m| {
+                            m.get_label()
+                                .iter()
+                                .any(|l| l.get_name() == "type" && l.get_value() == label)
+                        })
+                        .map(|m| m.get_histogram().get_sample_count())
+                })
+                .unwrap_or(0)
+        };
+
+        #[cfg(feature = "client-go-metrics")]
+        let (before_wait, before_async_wait) = (count_label("wait"), count_label("tso_async_wait"));
+
+        // Dispatch > MAX_BATCH_SIZE (200 > 64) concurrent TSO requests and verify unique monotonic timestamps.
+        let count = MAX_BATCH_SIZE * 3 + 8;
+        let futs: Vec<_> = (0..count).map(|_| oracle.clone().get_timestamp()).collect();
+        let results = futures::future::try_join_all(futs).await.unwrap();
+        let unique: HashSet<i64> = results.iter().map(|ts| ts.logical).collect();
+        assert_eq!(unique.len(), count);
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let after_wait = count_label("wait");
+            let after_async_wait = count_label("tso_async_wait");
+            assert!(
+                after_wait >= before_wait + count as u64,
+                "expected pd_client_cmd_handle_cmds_duration_seconds{{type=\"wait\"}} to advance by at least {count} ({before_wait} -> {after_wait})"
+            );
+            assert!(
+                after_async_wait >= before_async_wait + count as u64,
+                "expected pd_client_cmd_handle_cmds_duration_seconds{{type=\"tso_async_wait\"}} to advance by at least {count} ({before_async_wait} -> {after_async_wait})"
+            );
+        }
+
+        server.abort();
     }
 }

@@ -92,7 +92,10 @@ impl RetryClientTrait for RetryClient<MockCluster> {
         Err(Error::Unimplemented)
     }
 
-    async fn get_store(self: Arc<Self>, _id: crate::region::StoreId) -> Result<metapb::Store> {
+    async fn get_store(
+        self: Arc<Self>,
+        _id: crate::region::StoreId,
+    ) -> Result<Option<metapb::Store>> {
         Err(Error::Unimplemented)
     }
 
@@ -108,7 +111,7 @@ impl RetryClientTrait for RetryClient<MockCluster> {
         Err(Error::Unimplemented)
     }
 
-    async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+    async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
         Err(Error::Unimplemented)
     }
 
@@ -552,7 +555,7 @@ impl PdClient for MockPdClient {
         Ok(ts)
     }
 
-    async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+    async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
         unimplemented!()
     }
 

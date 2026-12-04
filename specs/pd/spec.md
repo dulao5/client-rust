@@ -39,7 +39,7 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 ### 2.2 `client-rust` implementation
 
 - `src/pd/timestamp.rs` (`TimestampOracle`):
-  - Drains concurrent TSO waiters in batches up to `MAX_BATCH_SIZE = 64` onto a bidirectional `PdClient::tso` gRPC stream, distributing monotonic logical timestamps to each caller's `oneshot::Sender<Timestamp>` (note: the mpsc channel is currently allocated with capacity `MAX_BATCH_SIZE = 64` rather than the documented `MAX_PENDING_COUNT = 65536`; tracked in `#87`).
+  - Drains concurrent TSO waiters in batches up to `MAX_BATCH_SIZE = 64` onto a bidirectional `PdClient::tso` gRPC stream, using an mpsc queue of capacity `MAX_PENDING_COUNT = 65536`, distributing monotonic logical timestamps to each caller's `oneshot::Sender<Timestamp>` and recording `metrics::tso_wait` (`tso_async_wait` / `wait`).
   - Enforces `TSO_BATCH_DEADLINE = 3s` per in-flight batch (`dispatcher.go:324` parity) and reconnects the TSO stream up to `MAX_STREAM_FAILURES = 3` times with exponential backoff (`10ms..1s`) before failing the oracle so `RetryClient` reconnects to a new PD leader.
   - Enforces a `TSO_WAIT_LIMIT = 15s` upper backstop on `get_timestamp` so callers never hang indefinitely even without an external statement deadline.
   - Logs TSO requests exceeding `SLOW_TSO_THRESHOLD = 30ms` and records `pd_client_cmd_handle_cmds_duration_seconds{type="tso"}`.
@@ -82,12 +82,12 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 
 Line-by-line audit of all **106** TiDB-called functions across all 10 `pd/client` packages (`21 mapped` [`1 L1 / 14 L2 / 6 L3`], `77 gap` [`0 P0 / 24 P1 / 53 P2`], `8 X`; **21.4% overall**, **51.7%** on core gRPC `pd-client/.`) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv` (**0 P0 gaps**).
 
-- **Filed P1 issues**:
-  - **`#87` (P1, availability/performance — PD gRPC client bugs & diffs)**:
-    - `Connection::connect` (`src/pd/cluster.rs:351-352`) creates `PdClient::new` / `KeyspaceClient::new` without `.max_decoding_message_size(...)`, leaving PD RPCs at tonic's 4 MiB default instead of `Config::grpc_max_decoding_message_size`.
-    - `TimestampOracle::new` (`src/pd/timestamp.rs:83`) allocates `mpsc::channel(MAX_BATCH_SIZE)` (64) instead of `MAX_PENDING_COUNT = 65536`.
-    - `PdMessage::send` (`src/pd/cluster.rs:509`) turns PD `header.error` into `Error::InternalError`, which `Error::is_pd_rpc_error()` ignores, bypassing `RegionCache::retry_pd_rpc` `BoPDRPC` retries.
-    - `metrics::tso_wait` (`PdCmd::Wait` / `TsoAsyncWait`) is defined (`src/metrics.rs:960`) but never called; `UpdateGCSafePoint` returns `Result<bool>` instead of `u64` new safe point; `GetStore` returns `Ok(store)` for `NodeState::Removed` instead of `Ok(None)`.
+- **Resolved & open P1 issues**:
+  - **`#87` (P1, resolved — PD gRPC client bugs & diffs)**:
+    - `Connection::connect` (`src/pd/cluster.rs`) applies `Config::grpc_max_decoding_message_size` (default `usize::MAX`) to both `PdClient` and `KeyspaceClient`.
+    - `TimestampOracle::new` (`src/pd/timestamp.rs`) allocates `mpsc::channel(MAX_PENDING_COUNT)` (`65536`) and records `metrics::tso_wait` (`PdCmd::TsoAsyncWait` / `PdCmd::Wait`) per completed TSO wait.
+    - `PdMessage::send` (`src/pd/cluster.rs`) classifies PD `header.error` as `Error::PdClientError` (retried by `Error::is_pd_rpc_error()` / `BoPDRPC`, while store-not-found fast-fails without retrying).
+    - `RetryClient::get_store` maps `NodeState::Removed` to `Ok(None)` (`handle_store_response`) and `RegionCache` / `SafeTsCache` treat `NodeState::Removed` as tombstone; `RetryClient::update_safepoint` / `PdClient::update_safepoint` / `TransactionClient::update_gc_safepoint` return `Result<u64>` (`new_safe_point`, preserving `TransactionClient::gc -> Result<bool>`).
   - **`#88` (P1, availability — PD Region-Meta Circuit Breaker)**: `circuitbreaker.{NewCircuitBreaker, CircuitBreaker.ChangeSettings, FromContext, WithCircuitBreaker}` are absent (blocks PD overload fast-fail and `tidb-rs` `ChangePDMetadataCircuitBreakerErrorRateThresholdRatio` hook).
   - **`#89` (P1, availability/correctness — `pd/client/http` client, 13 P1 funcs)**: `client-rust` currently implements `0 / 48` `pd/client/http` functions (`reqwest` in `Cargo.toml` is dev-only):
     - Bootstrap, TLS & lifecycle (4 P1, 4 P2): `NewClientWithServiceDiscovery`, `NewClient`, `WithTLSConfig`, `Close`.
