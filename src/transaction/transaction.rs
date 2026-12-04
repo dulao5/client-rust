@@ -1057,6 +1057,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         );
 
         let has_existing_primary = self.buffer.get_primary_key().is_some();
+        // `client-go` `txn.go:1532`: `isFirstLock` is strictly single-key so multi-key requests
+        // (which may split across 16 KiB chunks or regions) never bypass TiKV deadlock detection.
+        let is_first_lock = !has_existing_primary && to_send.len() == 1;
         let first_key = to_send[0].0.clone();
         // we do not set the primary key here, because pessimistic lock request
         // can fail, in which case the keys may not be part of the transaction.
@@ -1068,21 +1071,58 @@ impl<PdC: PdClient> Transaction<PdC> {
         let for_update_ts = self.rpc.clone().get_timestamp().await?;
         let lock_ttl = self.start_instant.elapsed().as_millis() as u64 + MAX_TTL;
 
-        // Primary-first locking (`client-go` `2pc.go:1029`): when this transaction has not yet
-        // locked its primary key and `to_send` spans multiple regions, lock the primary region's
-        // batch synchronously before secondary regions.
+        // Primary-first locking (`client-go` `2pc.go:1029, 2177-2228`): when this transaction has
+        // not yet locked its primary key and `to_send` has multiple keys, execute ONLY the single
+        // `<= TXN_COMMIT_BATCH_SIZE` (`16 KiB`) chunk containing `primary_lock` synchronously
+        // first, and send any overflow keys in `primary_region` or other regions in the second
+        // wave so non-primary chunks cannot race ahead of `primary_lock`.
         let (primary_batch, secondary_batch) = if !has_existing_primary && to_send.len() > 1 {
-            match self.rpc.region_for_key(&primary_lock).await {
+            let encoded_primary = primary_lock
+                .clone()
+                .encode_keyspace(self.keyspace, KeyMode::Txn);
+            match self.rpc.region_for_key(&encoded_primary).await {
                 Ok(primary_region) => {
-                    let (in_primary, in_secondary): (Vec<_>, Vec<_>) = to_send
-                        .into_iter()
-                        .partition(|(k, _)| primary_region.contains(k));
+                    let (in_primary, mut in_secondary): (Vec<_>, Vec<_>) =
+                        to_send.into_iter().partition(|(k, _)| {
+                            let encoded = k.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
+                            primary_region.contains(&encoded)
+                        });
                     if in_primary.is_empty() {
                         let mut rest = in_secondary;
                         let first = rest.remove(0);
                         (vec![first], rest)
                     } else {
-                        (in_primary, in_secondary)
+                        let mut primary_chunk = Vec::new();
+                        let mut chunk_size: u64 = 0;
+                        let mut rest_in_primary = Vec::new();
+                        for entry in in_primary {
+                            if entry.0 == primary_lock {
+                                chunk_size += entry
+                                    .0
+                                    .clone()
+                                    .encode_keyspace(self.keyspace, KeyMode::Txn)
+                                    .len() as u64;
+                                primary_chunk.push(entry);
+                            } else {
+                                rest_in_primary.push(entry);
+                            }
+                        }
+                        for entry in rest_in_primary {
+                            let item_size = entry
+                                .0
+                                .clone()
+                                .encode_keyspace(self.keyspace, KeyMode::Txn)
+                                .len() as u64;
+                            if chunk_size + item_size < TXN_COMMIT_BATCH_SIZE
+                                || primary_chunk.is_empty()
+                            {
+                                chunk_size += item_size;
+                                primary_chunk.push(entry);
+                            } else {
+                                in_secondary.push(entry);
+                            }
+                        }
+                        (primary_chunk, in_secondary)
                     }
                 }
                 Err(_) => {
@@ -1103,7 +1143,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 lock_ttl,
                 for_update_ts.clone(),
                 need_value,
-                !has_existing_primary,
+                is_first_lock,
             )
             .await;
 
@@ -2088,10 +2128,25 @@ impl<PdC: PdClient> Committer<PdC> {
             .saturating_add(1);
         // go: client-go transaction.twoPhaseCommitter.isAsyncCommit L2
         // go: client-go transaction.twoPhaseCommitter.isOnePC L2
+        // Upfront single-shard 1PC check (`client-go` `2pc.go:1607-1616`): if `try_one_pc` is
+        // requested but mutations span multiple regions or exceed one `16 KiB` prewrite batch,
+        // disable 1PC before prewrite so both the prewrite RPC and failure cleanup treat it as
+        // 2PC/async-commit.
+        if self.options.try_one_pc && !self.fits_single_one_pc_shard().await {
+            self.options.try_one_pc = false;
+        }
         let (min_commit_ts, max_commit_ts) = if self.options.async_commit || self.options.try_one_pc
         {
             // go: client-go transaction.KVTxn.GetTimestampForCommit L2
-            let latest_ts = self.rpc.clone().get_timestamp().await?;
+            let latest_ts = match self.rpc.clone().get_timestamp().await {
+                Ok(ts) => ts,
+                Err(e) => {
+                    if matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
+                        self.spawn_cleanup(false);
+                    }
+                    return Err(e);
+                }
+            };
             // go: client-go transaction.twoPhaseCommitter.calculateMaxCommitTS L2
             let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
             let min_commit_ts = latest_ts.version().saturating_add(1).max(min_floor);
@@ -2101,7 +2156,12 @@ impl<PdC: PdClient> Committer<PdC> {
                 .saturating_add(elapsed_ms.saturating_mul(1 << TS_LOGICAL_BITS));
             // Validate schema before async-commit / 1PC prewrite (`2pc.go:2112-2120`):
             // TiKV chooses `commit_ts` during prewrite, so stale schemas must abort here.
-            self.check_schema_valid(current_ts)?;
+            if let Err(e) = self.check_schema_valid(current_ts) {
+                if matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
+                    self.spawn_cleanup(false);
+                }
+                return Err(e);
+            }
             let max_commit_ts =
                 current_ts.saturating_add(ASYNC_COMMIT_SAFE_WINDOW_MS << TS_LOGICAL_BITS);
             (min_commit_ts, max_commit_ts)
@@ -2119,28 +2179,36 @@ impl<PdC: PdClient> Committer<PdC> {
                 // the caller to replay it. client-go marks undetermined the same way
                 // (prewrite.go, prewrite1BatchReqHandler.drop: any RPC error on an
                 // async-commit/1PC prewrite sets the committer's undetermined error).
-                //
-                // PRECISION NOTE: if 1PC was configured but sharding disabled it on
-                // the actual requests (multi-region transactions), this is
-                // conservative — it can report UNDETERMINED for a prewrite that could
-                // not have committed. That is the safe direction: the caller verifies
-                // instead of replaying. The per-request 1PC state is not observable
-                // on the error path; precise gating belongs to the upfront
-                // single-region 1PC decision (client-go's checkOnePC shape) that full
-                // 1PC support will introduce.
                 return if (self.options.async_commit || self.options.try_one_pc)
                     && is_commit_outcome_unknown(&e)
                 {
                     Err(Error::UndeterminedError(Box::new(e)))
                 } else {
-                    // Determinate prewrite failure: spawn background cleanup so partial
-                    // prewrite locks do not linger until TTL (`client-go` `2pc.go:1622-1722`).
-                    self.spawn_cleanup(true);
+                    // Re-check single-shard 1PC if a multi-key region split occurred mid-prewrite
+                    // on `EpochNotMatch` (in which case `PrewriteRequest::apply_shard` fell back
+                    // to 2PC and may have placed 2PC prewrite locks).
+                    if self.options.try_one_pc
+                        && self.mutations.len() > 1
+                        && !self.fits_single_one_pc_shard().await
+                    {
+                        self.options.try_one_pc = false;
+                    }
+                    // Determinate prewrite failure cleanup (`client-go` `2pc.go:1668-1672`):
+                    // - Non-1PC (2PC / async-commit / multi-region 1PC fallback): `BatchRollback`
+                    // - Pessimistic single-region 1PC: `PessimisticRollback` (no 2PC locks placed)
+                    // - Optimistic single-region 1PC: no rollback RPCs (avoids durable tombstones)
+                    if !self.options.try_one_pc {
+                        self.spawn_cleanup(true);
+                    } else if matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
+                        self.spawn_cleanup(false);
+                    }
                     Err(e)
                 };
             }
         };
 
+        // `after-prewrite` failpoint simulates a client crash right after prewrite (intentionally
+        // skipping `spawn_cleanup` so crash-recovery / lock-resolution tests observe live locks).
         fail_point!("after-prewrite", |_| {
             Err(Error::StringError(
                 "failpoint: after-prewrite return error".to_owned(),
@@ -2193,6 +2261,32 @@ impl<PdC: PdClient> Committer<PdC> {
     fn strip_no_need_commit_keys(&mut self) {
         self.mutations
             .retain(|m| m.op != kvrpcpb::Op::CheckNotExists as i32);
+    }
+
+    // go: client-go transaction.twoPhaseCommitter.checkOnePCFallBack L3
+    async fn fits_single_one_pc_shard(&self) -> bool {
+        if self.mutations.is_empty() {
+            return false;
+        }
+        if self.mutations.len() == 1 {
+            return true;
+        }
+        let mut total_size: u64 = 0;
+        let mut encoded_keys = Vec::with_capacity(self.mutations.len());
+        for m in &self.mutations {
+            let encoded = Key::from(m.key.clone()).encode_keyspace(self.keyspace, KeyMode::Txn);
+            total_size = total_size
+                .saturating_add(encoded.len() as u64)
+                .saturating_add(m.value.len() as u64);
+            if total_size >= TXN_COMMIT_BATCH_SIZE {
+                return false;
+            }
+            encoded_keys.push(encoded);
+        }
+        match self.rpc.region_for_key(&encoded_keys[0]).await {
+            Ok(region) => encoded_keys.iter().all(|k| region.contains(k)),
+            Err(_) => false,
+        }
     }
 
     // go: client-go transaction.twoPhaseCommitter.cleanup L2
@@ -5730,7 +5824,6 @@ mod tests {
 
     #[tokio::test]
     async fn commit_spawns_background_cleanup_on_determinate_failure_only() {
-        use crate::RetryOptions;
         use tokio::sync::Notify;
 
         // Case A: Determinate prewrite failure (WriteConflict on region 2) spawns background
@@ -5808,7 +5901,7 @@ mod tests {
             pd_undet,
             TransactionOptions::new_optimistic()
                 .use_async_commit()
-                .retry_options(RetryOptions::none())
+                .retry_options(crate::RetryOptions::none())
                 .heartbeat_option(HeartbeatOption::NoHeartbeat)
                 .drop_check(super::CheckLevel::None),
             Keyspace::Disable,
@@ -5825,10 +5918,9 @@ mod tests {
         use std::time::Instant;
 
         use super::{TransactionKind, MAX_TTL};
-        use crate::RetryOptions;
 
         // Case A: Dynamic TTL (`elapsed + MAX_TTL`), input key deduplication, primary-first across
-        // regions (`is_first_lock = true` then `false`), and already-locked Buffer filtering.
+        // regions (`is_first_lock = false` for multi-key requests), and already-locked Buffer filtering.
         let lock_log = Arc::new(Mutex::new(Vec::<(Vec<Vec<u8>>, u64, bool)>::new()));
         let log_hook = lock_log.clone();
         let pd_a = Arc::new(
@@ -5864,7 +5956,10 @@ mod tests {
             assert_eq!(recorded.len(), 2);
             assert_eq!(recorded[0].0, vec![vec![1u8]]);
             assert!(recorded[0].1 >= MAX_TTL + 450);
-            assert!(recorded[0].2, "primary batch must set is_first_lock=true");
+            assert!(
+                !recorded[0].2,
+                "multi-key first lock must set is_first_lock=false to preserve deadlock detection"
+            );
             assert_eq!(recorded[1].0, vec![vec![20u8]]);
             assert!(recorded[1].1 >= MAX_TTL + 450);
             assert!(
@@ -5875,6 +5970,82 @@ mod tests {
         // Re-locking already-locked keys with need_value=false sends zero RPCs.
         txn_a.lock_keys(vec![vec![1u8], vec![20u8]]).await.unwrap();
         assert_eq!(lock_log.lock().unwrap().len(), 2);
+
+        // Case A2: Single-key first lock sets `is_first_lock = true`, and a `> 16 KiB`
+        // single-region first lock sends ONLY the `<= 16 KiB` primary chunk synchronously first
+        // with `is_first_lock = false` before sending overflow keys in wave 2.
+        let single_log = Arc::new(Mutex::new(Vec::<(Vec<Vec<u8>>, bool)>::new()));
+        let single_hook = single_log.clone();
+        let pd_a2 = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if let Some(req) = req.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+                    single_hook.lock().unwrap().push((
+                        req.mutations.iter().map(|m| m.key.clone()).collect(),
+                        req.is_first_lock,
+                    ));
+                    return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in pessimistic lock Case A2");
+            }))
+            .with_timestamp_hook(|| Timestamp::from_version(30)),
+        );
+        let mut txn_single = Transaction::new(
+            Timestamp::from_version(10),
+            pd_a2.clone(),
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn_single.lock_keys(vec![vec![1u8]]).await.unwrap();
+        {
+            let recorded = single_log.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, vec![vec![1u8]]);
+            assert!(
+                recorded[0].1,
+                "single-key first lock must set is_first_lock=true"
+            );
+        }
+        single_log.lock().unwrap().clear();
+
+        let mut txn_chunked = Transaction::new(
+            Timestamp::from_version(10),
+            pd_a2,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        // Three ~9 KiB keys in region 1 ([0..10)): primary + 1 key exceeds 16 KiB, so only the
+        // primary key fits in wave 1 and the remaining 2 keys run in wave 2 (each <= 16 KiB).
+        let mut big_k1 = vec![1u8];
+        big_k1.resize(9 * 1024, b'a');
+        let mut big_k2 = vec![2u8];
+        big_k2.resize(9 * 1024, b'b');
+        let mut big_k3 = vec![3u8];
+        big_k3.resize(9 * 1024, b'c');
+        txn_chunked
+            .lock_keys(vec![big_k1.clone(), big_k2.clone(), big_k3.clone()])
+            .await
+            .unwrap();
+        {
+            let recorded = single_log.lock().unwrap();
+            assert!(
+                recorded.len() >= 2,
+                "expected primary chunk before overflow chunks, got {} RPCs",
+                recorded.len()
+            );
+            assert_eq!(
+                recorded[0].0,
+                vec![big_k1],
+                "wave 1 must lock ONLY the <= 16 KiB chunk containing primary_lock"
+            );
+            assert!(
+                recorded.iter().all(|(_, is_first)| !*is_first),
+                "multi-key chunked first lock must keep is_first_lock=false"
+            );
+        }
 
         // Case B: Partial multi-region failure on `[already_locked [1], new [20]]` with
         // `need_value = true` (`batch_get_for_update`) never rolls back `[1]`, does not advance
@@ -5917,7 +6088,7 @@ mod tests {
             Timestamp::from_version(10),
             pd_b,
             TransactionOptions::new_pessimistic()
-                .retry_options(RetryOptions::none())
+                .retry_options(crate::RetryOptions::none())
                 .heartbeat_option(HeartbeatOption::NoHeartbeat)
                 .drop_check(super::CheckLevel::None),
             Keyspace::Disable,
@@ -5989,7 +6160,7 @@ mod tests {
                 Timestamp::from_version(10),
                 pd_c,
                 TransactionOptions::new_pessimistic()
-                    .retry_options(RetryOptions::none())
+                    .retry_options(crate::RetryOptions::none())
                     .heartbeat_option(HeartbeatOption::NoHeartbeat)
                     .drop_check(super::CheckLevel::None),
                 Keyspace::Disable,
@@ -6069,5 +6240,123 @@ mod tests {
         assert_eq!(lock_attempts.load(Ordering::SeqCst), 2);
         assert_eq!(check_status_calls.load(Ordering::SeqCst), 1);
         assert_eq!(resolve_lock_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn committer_cleanup_pessimistic_pre_prewrite_and_one_pc_branches() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Pessimistic async-commit / 1PC pre-prewrite schema-validation failure spawns
+        //    `PessimisticRollback` (not `BatchRollback`), cleaning held pessimistic locks.
+        let pess_rb = Arc::new(AtomicUsize::new(0));
+        let batch_rb = Arc::new(AtomicUsize::new(0));
+        let (pr_c, br_c) = (pess_rb.clone(), batch_rb.clone());
+        let pd1 = Arc::new(
+            MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if req.is::<kvrpcpb::PessimisticLockRequest>() {
+                    return Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                    pr_c.fetch_add(1, Ordering::SeqCst);
+                    return Ok(
+                        Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>
+                    );
+                }
+                if req.is::<kvrpcpb::BatchRollbackRequest>() {
+                    br_c.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in pessimistic pre-prewrite schema failure test");
+            }))
+            .with_timestamp_hook(|| Timestamp::from_version(50)),
+        );
+        let mut txn1 = Transaction::new(
+            Timestamp::from_version(10),
+            pd1,
+            TransactionOptions::new_pessimistic()
+                .use_async_commit()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn1.set_schema_validator(|_| Err(crate::Error::StringError("stale schema".to_owned())));
+        txn1.put(vec![1u8], b"v1".to_vec()).await.unwrap();
+        assert!(txn1.commit().await.is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pess_rb.load(Ordering::SeqCst), 1);
+        assert_eq!(batch_rb.load(Ordering::SeqCst), 0);
+
+        // 2. Determinate single-region 1PC prewrite `WriteConflict`:
+        //    - Optimistic 1PC: ZERO rollback RPCs
+        //    - Pessimistic 1PC: `PessimisticRollback` (not `BatchRollback`)
+        //    - Multi-region `try_one_pc` (falls back to non-1PC): `BatchRollback`
+        for (is_pess, keys, expect_pess_rb, expect_batch_rb) in [
+            (false, vec![vec![1u8]], 0usize, 0usize),
+            (true, vec![vec![1u8]], 1usize, 0usize),
+            (false, vec![vec![1u8], vec![20u8]], 0usize, 2usize),
+        ] {
+            let pess_rb = Arc::new(AtomicUsize::new(0));
+            let batch_rb = Arc::new(AtomicUsize::new(0));
+            let (pr_c, br_c) = (pess_rb.clone(), batch_rb.clone());
+            let pd = Arc::new(
+                MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                    if req.is::<kvrpcpb::PessimisticLockRequest>() {
+                        return Ok(
+                            Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>
+                        );
+                    }
+                    if req.is::<kvrpcpb::PrewriteRequest>() {
+                        return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                            errors: vec![kvrpcpb::KeyError {
+                                conflict: Some(kvrpcpb::WriteConflict {
+                                    key: vec![1u8],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                        pr_c.fetch_add(1, Ordering::SeqCst);
+                        return Ok(
+                            Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>
+                        );
+                    }
+                    if req.is::<kvrpcpb::BatchRollbackRequest>() {
+                        br_c.fetch_add(1, Ordering::SeqCst);
+                        return Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>);
+                    }
+                    panic!("unexpected RPC in 1PC determinate failure cleanup test");
+                }))
+                .with_timestamp_hook(|| Timestamp::from_version(50)),
+            );
+            let opts = if is_pess {
+                TransactionOptions::new_pessimistic()
+            } else {
+                TransactionOptions::new_optimistic()
+            }
+            .try_one_pc()
+            .retry_options(crate::RetryOptions::none())
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(super::CheckLevel::None);
+            let mut txn =
+                Transaction::new(Timestamp::from_version(10), pd, opts, Keyspace::Disable);
+            for k in keys {
+                txn.put(k, b"v".to_vec()).await.unwrap();
+            }
+            assert!(txn.commit().await.is_err());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                pess_rb.load(Ordering::SeqCst),
+                expect_pess_rb,
+                "is_pess={is_pess} expected {expect_pess_rb} PessimisticRollback RPCs"
+            );
+            assert_eq!(
+                batch_rb.load(Ordering::SeqCst),
+                expect_batch_rb,
+                "is_pess={is_pess} expected {expect_batch_rb} BatchRollback RPCs"
+            );
+        }
     }
 }
