@@ -1539,6 +1539,7 @@ mod tests {
                 },
             ),
         ] {
+            const MAX_CALLS: usize = 64;
             for (backoff, expected_calls) in [
                 (Backoff::no_backoff(), 1usize),
                 (Backoff::no_jitter_backoff(1, 5, 3), 4usize),
@@ -1548,7 +1549,14 @@ mod tests {
                 let region_error = region_error.clone();
                 let pd = Arc::new(
                     MockPdClient::new(MockKvClient::with_dispatch_hook(move |_: &dyn Any| {
-                        calls_hook.fetch_add(1, Ordering::SeqCst);
+                        // The mock dispatch never yields, so a runtime timeout cannot fire if
+                        // the retry loop regresses into an unbounded 0 ms spin. Cap the call
+                        // count instead and fail with a clear message.
+                        let n = calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert!(
+                            n <= MAX_CALLS,
+                            "{name}: retryable_scan spun without exhausting backoff ({n} calls)"
+                        );
                         Ok(Box::new(kvrpcpb::RawScanResponse {
                             region_error: Some(region_error.clone()),
                             ..Default::default()
@@ -1564,14 +1572,7 @@ mod tests {
                     atomic: false,
                     keyspace: Keyspace::Disable,
                 };
-                let res = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    client.scan(vec![1]..vec![5], 1),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("{name}: retryable_scan spun without exhausting backoff")
-                });
+                let res = client.scan(vec![1]..vec![5], 1).await;
                 assert!(
                     res.is_err(),
                     "{name}: expected error after backoff exhaustion"
