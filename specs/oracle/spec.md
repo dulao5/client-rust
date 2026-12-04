@@ -73,6 +73,14 @@ Mirrors `client-go/util/codec/bytes.go` and `client-go/internal/apicodec/codec_v
    - **Async TSO future & metrics (`GetTimestampAsync`, `tsFuture.Wait`)**: `current_timestamp_async` / `get_timestamp_silent` are lazy Rust `async fn`s (not eagerly queued before `.await`), omit `tidb_tikvclient_ts_future_wait_seconds`, and still run `RetryClient`'s 10-attempt reconnect retry; conversely `PdRpcClient::get_timestamp` folds `30_000 ms` `PdRpc` backoff directly into PD TSO fetching.
    - **`SetLowResolutionTimestampUpdateInterval`**: clamps positive intervals to `[10 ms, 60_000 ms]`, updates the gauge and wakes `run_refresh_loop` immediately via `watch`, and omits the Go info log (logged in `tidb-rs`).
    - **`ValidateReadTS` invocation & non-Tokio fallback**: requires explicit caller invocation (not auto-called on KV RPC dispatch, `#68`); when no Tokio runtime handle is available, dropping the first waiter cancels the non-detached `singleflight_fetch` future without clearing `validation_flight`.
+6. **Group 8 closed-set audit (`dulao5/tidb-rs#598`, `util/*`, `internal/logutil`, `internal/mockstore/*`, `internal/client/mockserver`, `testutils`)**:
+   - **`util/codec/bytes.go` (`4` mapped, `3 X`; `number.go` `18 X` in `tidb-rs/crates/codec`)**: `decode_bytes_in_place` (`src/kv/codec.rs:76`, `L2`) returns `Ok(())` on `data.is_empty()` (Go returns insufficient-bytes error) and truncates in place without returning leftover trailing bytes.
+   - **`util/redact` (`#112`, P1 ops)**: `NeedRedact`, `redact::key`, and `RedactKeyErrIfNecessary` are absent; keys in `Key::Debug`, `KvPair::Debug`, `GoLockDisplay` (`#76`), `RegionCache`, and `Error::KeyError` are emitted unredacted.
+   - **`util` (`5` mapped, `57` gap [`10 P1` under `#83`/`#84`, `47 P2`], `12 X`), `util/async` (`13 X`), `internal/logutil` (`3 P1` under `#84`, `3 P2`, `3 X`)**:
+     - `RUDetails` (`8 P1`) tracked in `#83`; `ContextWithTraceExecDetails`/`TraceExecDetailsEnabled` (`2 P1`) and `logutil.{Event,Eventf,SetTag}` (`3 P1`) tracked in `#84`.
+     - `util.RateLimit` maps (`L3`) to fixed `Arc<Semaphore>` (`MULTI_REGION_CONCURRENCY = 16`, `MULTI_STORES_CONCURRENCY = 16` in `src/request/plan.rs`) with RAII `SemaphorePermit::drop`; `util.TSSet` maps (`L2`) to `ReadLockHints` (`src/transaction/lock.rs`, bundled under one `RwLock`, deterministic sorted `Vec<u64>`).
+     - `ExecDetails`/`CommitDetails`/`LockKeysDetails`/`ScanDetail`/`WriteDetail`/`TimeDetail`, `InterceptedPDClient` (`WaitPDRespDuration`), `RequestSource` structured builder, `GetCustomDNSDialer`, and `CompatibleParseGCTime` are tracked as `P2` gaps.
+   - **`internal/mockstore/{mocktikv,deadlock}` (`276 X`), `internal/client/mockserver` (`11 X`), `testutils` (`1 X`)**: Verified `0` non-mockstore/non-test production callers in TiDB v8.5.8 (`mockstore = X` in `tidb-rs-tracker`); `client-rust` uses `src/mock.rs` for unit tests and live TiKV for cluster tests.
 
 ---
 

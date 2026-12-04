@@ -93,6 +93,7 @@ impl KvRequest for kvrpcpb::RawBatchGetRequest {
     type Response = kvrpcpb::RawBatchGetResponse;
 }
 
+// go: client-go rawkv.Client.sendBatchReq L3
 shardable_keys!(kvrpcpb::RawBatchGetRequest);
 
 impl Merge<kvrpcpb::RawBatchGetResponse> for Collect {
@@ -172,6 +173,7 @@ impl SingleKey for kvrpcpb::RawPutRequest {
     }
 }
 
+// go: client-go rawkv.Client.doBatchPut L3
 pub fn new_raw_batch_put_request(
     pairs: Vec<kvrpcpb::KvPair>,
     ttls: Vec<u64>,
@@ -202,6 +204,7 @@ impl Batchable for kvrpcpb::RawBatchPutRequest {
 impl Shardable for kvrpcpb::RawBatchPutRequest {
     type Shard = Vec<(kvrpcpb::KvPair, u64)>;
 
+    // go: client-go rawkv.Client.sendBatchPut L3
     fn shards(
         &self,
         pd_client: &Arc<impl PdClient>,
@@ -275,6 +278,7 @@ impl SingleKey for kvrpcpb::RawDeleteRequest {
     }
 }
 
+// go: client-go rawkv.Client.doBatchReq L3
 pub fn new_raw_batch_delete_request(
     keys: Vec<Vec<u8>>,
     cf: Option<ColumnFamily>,
@@ -359,6 +363,7 @@ impl KvRequest for kvrpcpb::RawDeleteRangeRequest {
 }
 
 range_request!(kvrpcpb::RawDeleteRangeRequest);
+// go: client-go rawkv.Client.sendDeleteRangeReq L3
 shardable_range!(kvrpcpb::RawDeleteRangeRequest);
 
 pub fn new_raw_scan_request(

@@ -17,6 +17,7 @@ pub fn max_encoded_bytes_size(n: usize) -> usize {
 }
 
 pub trait BytesEncoder: Write {
+    // go: client-go codec.EncodeBytes L2
     // go: client-go apicodec.memComparableCodec.encodeKey L1
     /// Refer: <https://github.com/facebook/mysql-5.6/wiki/MyRocks-record-format#memcomparable-format>
     ///
@@ -56,6 +57,7 @@ pub trait BytesEncoder: Write {
 
 impl<T: Write> BytesEncoder for T {}
 
+// go: client-go codec.reverseBytes L3
 fn adjust_bytes_order<'a>(bs: &'a [u8], desc: bool, buf: &'a mut [u8]) -> &'a [u8] {
     if desc {
         let mut buf_idx = 0;
@@ -69,6 +71,8 @@ fn adjust_bytes_order<'a>(bs: &'a [u8], desc: bool, buf: &'a mut [u8]) -> &'a [u
     }
 }
 
+// go: client-go codec.DecodeBytes L2
+// go: client-go codec.decodeBytes L2
 // go: client-go apicodec.memComparableCodec.decodeKey L2
 /// Decodes bytes which are encoded by `encode_bytes` before just in place without malloc.
 ///

@@ -102,6 +102,7 @@ impl Default for Config {
 }
 
 impl Config {
+    // go: client-go rawkv.WithSecurity L2
     // go: client-go tikv.WithSecurity L2
     // go: client-go client.WithSecurity L2
     /// Set the certificate authority, certificate, and key locations for clients.
@@ -236,6 +237,7 @@ impl Config {
         self.with_keyspace("DEFAULT")
     }
 
+    // go: client-go rawkv.WithKeyspace L2
     // go: client-go txnkv.WithKeyspace L2
     /// Set the use keyspace for the client.
     ///
