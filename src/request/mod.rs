@@ -516,7 +516,7 @@ mod test {
                 Ok(Timestamp::default())
             }
 
-            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
                 unimplemented!()
             }
 
@@ -804,7 +804,7 @@ mod test {
                 Ok(Timestamp::default())
             }
 
-            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
                 unimplemented!()
             }
 

@@ -111,7 +111,7 @@ pub trait PdClient: Send + Sync + 'static {
         self.get_timestamp().await
     }
 
-    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool>;
+    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64>;
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 
@@ -629,7 +629,7 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
     }
 
     // go: pd/client pd.client.GetStore L2
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
+    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
         self.inner.clone().get_store(id).await
     }
 
@@ -647,7 +647,7 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
     }
 
     // go: pd/client pd.client.UpdateGCSafePoint L2
-    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
+    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
         self.inner.clone().update_safepoint(safepoint).await
     }
 
@@ -715,7 +715,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
         let store_id = region.get_store_id()?;
         let store = self.region_cache.get_store_by_id(store_id).await?;
-        if store.state == metapb::StoreState::Tombstone as i32 || store.address.is_empty() {
+        if store.state == metapb::StoreState::Tombstone as i32
+            || store.node_state == metapb::NodeState::Removed as i32
+            || store.address.is_empty()
+        {
             let ver_id = if region.region.region_epoch.is_some() {
                 let ver_id = region.ver_id();
                 self.region_cache
@@ -937,10 +940,19 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
                             return ProbeOutcome::Liveness(Liveness::Unknown);
                         }
                     };
-                    if store.state == metapb::StoreState::Tombstone as i32 {
+                    if store.state == metapb::StoreState::Tombstone as i32
+                        || store.node_state == metapb::NodeState::Removed as i32
+                    {
+                        let state = if store.node_state == metapb::NodeState::Removed as i32
+                            && store.address.is_empty()
+                        {
+                            "removed"
+                        } else {
+                            "tombstone"
+                        };
                         return ProbeOutcome::Invalid {
                             addr: store.address.clone(),
-                            state: "tombstone",
+                            state,
                         };
                     }
                     ProbeOutcome::Liveness(kv_connect.check_liveness(&store.address).await)
@@ -995,7 +1007,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(ts)
     }
 
-    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
+    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
         self.pd.clone().update_safepoint(safepoint).await
     }
 
@@ -1059,12 +1071,13 @@ impl PdRpcClient<TikvConnect, Cluster> {
                 .with_batch_config(config.batch.clone())
             },
             |security_mgr| {
-                RetryClient::connect_with_retry(
+                RetryClient::connect_with_retry_and_max_decoding_message_size(
                     pd_endpoints,
                     security_mgr,
                     config.timeout,
                     config.pd_init_max_retries,
                     config.pd_init_retry_interval,
+                    config.grpc_max_decoding_message_size,
                 )
             },
             enable_codec,
@@ -1770,7 +1783,7 @@ pub mod test {
                 unreachable!("unexpected PD get_region_by_id call")
             }
 
-            async fn get_store(self: Arc<Self>, _id: StoreId) -> Result<metapb::Store> {
+            async fn get_store(self: Arc<Self>, _id: StoreId) -> Result<Option<metapb::Store>> {
                 unreachable!("unexpected PD get_store call")
             }
 
@@ -1786,7 +1799,7 @@ pub mod test {
                 unreachable!("unexpected PD get_timestamp_silent call")
             }
 
-            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
                 unreachable!("unexpected PD update_safepoint call")
             }
 

@@ -498,18 +498,28 @@ impl Client {
         self.cleanup_locks(.., &safepoint, options).await?;
 
         // update safepoint to PD
-        let res: bool = self
+        let new_safe_point = self
             .pd
             .clone()
             .update_safepoint(safepoint.version())
             .await?;
+        let res = new_safe_point == safepoint.version();
         if !res {
             info!(
-                requested_safepoint = safepoint.version();
+                requested_safepoint = safepoint.version(),
+                new_safe_point = new_safe_point;
                 "GC safepoint not updated: PD already holds a newer safepoint"
             );
         }
         Ok(res)
+    }
+
+    // go: pd/client pd.client.UpdateGCSafePoint L2
+    /// Update PD's GC safe point and return the resulting active safe point reported by PD.
+    ///
+    /// Passing `0` queries PD's current GC safe point without advancing it.
+    pub async fn update_gc_safepoint(&self, safepoint: u64) -> Result<u64> {
+        self.pd.clone().update_safepoint(safepoint).await
     }
 
     // go: client-go tikv.KVStore.resolveLocks L3

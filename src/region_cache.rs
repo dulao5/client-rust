@@ -29,6 +29,7 @@ use crate::internal_err;
 use crate::metrics;
 use crate::metrics::BackoffType;
 use crate::metrics::RegionCacheOp;
+use crate::pd::is_store_not_found_error;
 use crate::pd::is_unimplemented_error;
 use crate::pd::Cluster;
 use crate::pd::RetryClient;
@@ -487,7 +488,7 @@ trait StoreFetcher: Send + Sync {
     // go: client-go locate.storeCacheImpl.fetchAllStores L2
     fn fetch_all_stores(&self) -> BoxFuture<'static, Option<Result<Vec<Store>>>>;
     // go: client-go locate.storeCacheImpl.fetchStore L2
-    fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Store>>>;
+    fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Option<Store>>>>;
 }
 
 struct WeakStoreFetcher<C>(Weak<C>);
@@ -502,7 +503,7 @@ impl<C: RetryClientTrait + 'static> StoreFetcher for WeakStoreFetcher<C> {
         .boxed()
     }
 
-    fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Store>>> {
+    fn fetch_store(&self, id: StoreId) -> BoxFuture<'static, Option<Result<Option<Store>>>> {
         let client = self.0.upgrade();
         async move {
             let client = client?;
@@ -514,19 +515,16 @@ impl<C: RetryClientTrait + 'static> StoreFetcher for WeakStoreFetcher<C> {
 
 fn store_is_tombstone(store: &Store) -> bool {
     store.state == metapb::StoreState::Tombstone as i32
+        || store.node_state == metapb::NodeState::Removed as i32
 }
 
-// go: client-go locate.isStoreNotFoundError L1
-fn is_store_not_found_error(err: &Error) -> bool {
-    if matches!(
-        err,
-        Error::GrpcAPI(status) if status.code() == tonic::Code::NotFound
-    ) {
-        return true;
+fn removed_store_stub(id: StoreId) -> Store {
+    Store {
+        id,
+        state: metapb::StoreState::Tombstone as i32,
+        node_state: metapb::NodeState::Removed as i32,
+        ..Default::default()
     }
-    let msg = err.to_string();
-    ((msg.contains("invalid store ID") || msg.contains("store ")) && msg.contains("not found"))
-        || msg.contains("not found in response")
 }
 
 // go: client-go locate.Store.IsSameLabels L2
@@ -942,7 +940,7 @@ impl RegionCacheCore {
                 metrics::load_region(RegionCacheOp::GetStore, start.elapsed());
             }
             match store_res {
-                Ok(store) => {
+                Ok(Some(store)) => {
                     let mut cache = self.store_cache.write().await;
                     self.apply_store_and_record(
                         &mut cache,
@@ -951,6 +949,27 @@ impl RegionCacheCore {
                         &mut all_changed,
                         &mut all_stale_addrs,
                     );
+                }
+                Ok(None) => {
+                    let mut cache = self.store_cache.write().await;
+                    if let Some(prev) = cache.get_mut(&missing_id) {
+                        if !store_is_tombstone(prev) {
+                            if !prev.address.is_empty() {
+                                all_stale_addrs.push(prev.address.clone());
+                            }
+                            let store_mut = Arc::make_mut(prev);
+                            store_mut.state = metapb::StoreState::Tombstone as i32;
+                            store_mut.node_state = metapb::NodeState::Removed as i32;
+                            get_or_insert_store_track(&self.store_tracks, missing_id)
+                                .set_tombstone();
+                            all_changed.insert(missing_id);
+                            info!(
+                                store = missing_id,
+                                addr = prev.address.as_str();
+                                "store reported removed in PD during refresh; marked tombstone"
+                            );
+                        }
+                    }
                 }
                 Err(ref err) if is_store_not_found_error(err) => {
                     let mut cache = self.store_cache.write().await;
@@ -1528,15 +1547,22 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
     // go: client-go locate.Store.initResolve L2
     async fn read_through_store_by_id(&self, id: StoreId) -> Result<Arc<Store>> {
-        let store = Arc::new(
-            self.retry_pd_rpc(|| {
-                timed_load(
-                    RegionCacheOp::GetStore,
-                    self.inner_client.clone().get_store(id),
-                )
-            })
-            .await?,
-        );
+        let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+        let store = loop {
+            match timed_load(
+                RegionCacheOp::GetStore,
+                self.inner_client.clone().get_store(id),
+            )
+            .await
+            {
+                Ok(Some(store)) => break Arc::new(store),
+                Ok(None) => break Arc::new(removed_store_stub(id)),
+                Err(err) if err.is_pd_rpc_error() && !is_store_not_found_error(&err) => {
+                    bo.backoff(BackoffType::PdRpc, err).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         self.core
             .apply_store_updates(vec![store.clone()], true)
             .await;
@@ -2536,7 +2562,7 @@ mod test {
             + Sync,
     >;
     type AllStoresHook = Box<dyn Fn(usize) -> Result<Vec<metapb::Store>> + Send + Sync>;
-    type GetStoreHook = Box<dyn Fn(usize, StoreId) -> Result<metapb::Store> + Send + Sync>;
+    type GetStoreHook = Box<dyn Fn(usize, StoreId) -> Result<Option<metapb::Store>> + Send + Sync>;
 
     #[derive(Default)]
     struct MockRetryClient {
@@ -2708,7 +2734,7 @@ mod test {
         async fn get_store(
             self: Arc<Self>,
             id: crate::region::StoreId,
-        ) -> Result<crate::proto::metapb::Store> {
+        ) -> Result<Option<crate::proto::metapb::Store>> {
             let call_idx = self.get_store_count.fetch_add(1, SeqCst) as usize;
             if let Some(hook) = self.get_store_hook.lock().await.as_ref() {
                 return hook(call_idx, id);
@@ -2718,6 +2744,7 @@ mod test {
                 .await
                 .get(&id)
                 .cloned()
+                .map(Some)
                 .ok_or_else(|| Error::StringError("MockRetryClient: store not found".to_owned()))
         }
 
@@ -2737,7 +2764,7 @@ mod test {
             todo!()
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
             todo!()
         }
 
@@ -3038,7 +3065,7 @@ mod test {
             async fn get_store(
                 self: Arc<Self>,
                 _id: crate::region::StoreId,
-            ) -> Result<metapb::Store> {
+            ) -> Result<Option<metapb::Store>> {
                 unreachable!()
             }
 
@@ -3056,7 +3083,7 @@ mod test {
                 unreachable!()
             }
 
-            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
                 unreachable!()
             }
 
@@ -5518,11 +5545,11 @@ mod test {
                 Ok(self.region.clone())
             }
 
-            async fn get_store(self: Arc<Self>, _id: StoreId) -> Result<metapb::Store> {
+            async fn get_store(self: Arc<Self>, _id: StoreId) -> Result<Option<metapb::Store>> {
                 if self.store_calls.fetch_add(1, SeqCst) < self.fail_until {
                     return Err(Error::GrpcAPI(tonic::Status::unavailable("no PD leader")));
                 }
-                Ok(self.store.clone())
+                Ok(Some(self.store.clone()))
             }
 
             async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
@@ -5540,7 +5567,7 @@ mod test {
                 unreachable!()
             }
 
-            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+            async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
                 unreachable!()
             }
 
@@ -5813,5 +5840,82 @@ mod test {
         assert!(cache.get_cached_region_by_ver_id(&ver_id).await.is_some());
         tokio::time::advance(Duration::from_secs(250)).await;
         assert!(cache.get_cached_region_by_ver_id(&ver_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_store_node_state_removed_and_store_not_found_fast_fail() {
+        use futures::FutureExt;
+
+        use crate::pd::is_store_not_found_error;
+        use crate::region_cache::store_is_tombstone;
+
+        let client = Arc::new(MockRetryClient::default());
+        {
+            let mut stores = client.stores.lock().await;
+            stores.insert(
+                41,
+                test_store(41, "10.0.0.41:20160", metapb::StoreState::Up, vec![]),
+            );
+        }
+        let cache = RegionCache::new(client.clone());
+
+        // Seed store 41 in cache.
+        assert_eq!(
+            cache.get_store_by_id(41).await.unwrap().address,
+            "10.0.0.41:20160"
+        );
+
+        // 1. read_through_store_by_id on store 42 returning Ok(None) (NodeState::Removed)
+        //    caches a tombstone/removed store record.
+        *client.get_store_hook.lock().await = Some(Box::new(|_call_idx, id| match id {
+            42 => Ok(None),
+            43 => Err(Error::PdClientError(
+                "invalid store ID 43, not found".to_owned(),
+            )),
+            44 => Ok(None),
+            _ => Err(Error::StringError("unexpected store".to_owned())),
+        }));
+
+        let s42 = cache.get_store_by_id(42).await.unwrap();
+        assert!(store_is_tombstone(&s42));
+        assert_eq!(s42.node_state, metapb::NodeState::Removed as i32);
+
+        // 2. read_through_store_by_id on store-not-found PD header error fails fast in 1 call
+        //    instead of retrying under BoPDRPC for 20s.
+        let calls_before = client.get_store_count.load(SeqCst);
+        let err = cache.get_store_by_id(43).await.unwrap_err();
+        assert!(is_store_not_found_error(&err));
+        assert_eq!(
+            client.get_store_count.load(SeqCst),
+            calls_before + 1,
+            "store-not-found must not retry under BoPDRPC"
+        );
+
+        // 3. Background store_refresh_round marks a missing store tombstone when get_store
+        //    returns Ok(None) (NodeState::Removed) and notifies its stale address.
+        let invalidated = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let invalidated_cb = invalidated.clone();
+        cache.set_stale_addr_invalidator(Arc::new(move |addrs| {
+            let invalidated_cb = invalidated_cb.clone();
+            async move {
+                invalidated_cb.lock().unwrap().extend(addrs);
+            }
+            .boxed()
+        }));
+
+        *client.all_stores_hook.lock().await = Some(Box::new(|_| Ok(Vec::new())));
+        *client.get_store_hook.lock().await = Some(Box::new(|_call_idx, id| {
+            assert_eq!(id, 41);
+            Ok(None)
+        }));
+        cache.core.store_refresh_round().await;
+
+        let s41 = cache.get_store_by_id(41).await.unwrap();
+        assert!(store_is_tombstone(&s41));
+        assert_eq!(s41.node_state, metapb::NodeState::Removed as i32);
+        assert_eq!(
+            *invalidated.lock().unwrap(),
+            vec!["10.0.0.41:20160".to_owned()]
+        );
     }
 }

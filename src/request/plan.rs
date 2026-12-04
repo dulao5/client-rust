@@ -3691,7 +3691,7 @@ mod test {
                 .ok_or(Error::RegionNotFoundInResponse { region_id })
         }
 
-        async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
+        async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
             self.get_store_calls.fetch_add(1, Ordering::SeqCst);
             let labels = self
                 .store_labels
@@ -3700,12 +3700,12 @@ mod test {
                 .get(&id)
                 .cloned()
                 .unwrap_or_default();
-            Ok(metapb::Store {
+            Ok(Some(metapb::Store {
                 id,
                 address: format!("store-{id}"),
                 labels,
                 ..Default::default()
-            })
+            }))
         }
 
         async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
@@ -3720,8 +3720,8 @@ mod test {
             Ok(Timestamp::default())
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
-            Ok(true)
+        async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
+            Ok(safepoint)
         }
 
         async fn load_keyspace(
@@ -3806,8 +3806,8 @@ mod test {
             Ok(Timestamp::default())
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
-            Ok(true)
+        async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
+            Ok(safepoint)
         }
 
         async fn load_keyspace(

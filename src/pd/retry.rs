@@ -68,7 +68,7 @@ pub trait RetryClientTrait: Send + Sync {
         Err(Error::Unimplemented)
     }
 
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store>;
+    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>>;
 
     async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>>;
 
@@ -76,7 +76,7 @@ pub trait RetryClientTrait: Send + Sync {
 
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp>;
 
-    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool>;
+    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64>;
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 }
@@ -214,7 +214,27 @@ impl RetryClient<Cluster> {
         max_retries: usize,
         retry_interval: Duration,
     ) -> Result<RetryClient> {
-        let connection = Connection::new(security_mgr);
+        Self::connect_with_retry_and_max_decoding_message_size(
+            endpoints,
+            security_mgr,
+            timeout,
+            max_retries,
+            retry_interval,
+            crate::Config::default().grpc_max_decoding_message_size,
+        )
+        .await
+    }
+
+    pub async fn connect_with_retry_and_max_decoding_message_size(
+        endpoints: &[String],
+        security_mgr: Arc<SecurityManager>,
+        timeout: Duration,
+        max_retries: usize,
+        retry_interval: Duration,
+        max_decoding_message_size: usize,
+    ) -> Result<RetryClient> {
+        let connection =
+            Connection::new(security_mgr).with_max_decoding_message_size(max_decoding_message_size);
         let connected = connection
             .connect_cluster_with_retry(endpoints, timeout, max_retries, retry_interval)
             .await?;
@@ -353,13 +373,44 @@ impl RetryClientTrait for RetryClient<Cluster> {
         result.map(regions_from_batch_scan_response)
     }
 
-    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<metapb::Store> {
-        retry!(self, "get_store", PdCmd::GetStore, |cluster| async {
-            cluster.get_store(id, self.timeout).await.and_then(|resp| {
-                resp.store
-                    .ok_or_else(|| internal_err!("store {} not found in response", id))
-            })
-        })
+    async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+        let stats = pd_stats("get_store");
+        let start = Instant::now();
+        let result = async {
+            let mut last_err = Ok(());
+            for attempt in 0..LEADER_CHANGE_RETRY {
+                let cluster = Arc::clone(&*self.cluster.read().await);
+                let res = cluster
+                    .get_store(id, self.timeout)
+                    .await
+                    .and_then(|resp| handle_store_response(id, resp));
+
+                match stats.done(res) {
+                    Ok(r) => return Ok(r),
+                    // Store-not-found is a permanent PD response (not a transient leader/transport
+                    // error); return immediately without reconnecting or sleeping.
+                    Err(e) if is_store_not_found_error(&e) => return Err(e),
+                    Err(e) => last_err = Err(e),
+                }
+
+                let mut reconnect_count = MAX_REQUEST_COUNT;
+                while let Err(e) = self.reconnect(RECONNECT_INTERVAL_SEC).await {
+                    reconnect_count -= 1;
+                    if reconnect_count == 0 {
+                        return Err(e);
+                    }
+                    sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
+                }
+                if attempt + 1 < LEADER_CHANGE_RETRY {
+                    sleep(retry_backoff(attempt)).await;
+                }
+            }
+            last_err?;
+            unreachable!();
+        }
+        .await;
+        metrics::pd_cmd(PdCmd::GetStore, start.elapsed(), result.is_ok());
+        result
     }
 
     async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
@@ -386,7 +437,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             .get_timestamp_silent())
     }
 
-    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {
+    async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
         retry!(
             self,
             "update_gc_safepoint",
@@ -395,7 +446,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
                 cluster
                     .update_safepoint(safepoint, self.timeout)
                     .await
-                    .map(|resp| resp.new_safe_point == safepoint)
+                    .map(|resp| resp.new_safe_point)
             }
         )
     }
@@ -422,6 +473,33 @@ impl fmt::Debug for RetryClient {
 pub(crate) fn is_unimplemented_error(err: &Error) -> bool {
     matches!(err, Error::Unimplemented)
         || matches!(err, Error::GrpcAPI(status) if status.code() == tonic::Code::Unimplemented)
+}
+
+// go: pd/client pd.handleStoreResponse L1
+fn handle_store_response(
+    id: StoreId,
+    resp: pdpb::GetStoreResponse,
+) -> Result<Option<metapb::Store>> {
+    let store = resp
+        .store
+        .ok_or_else(|| internal_err!("store {} not found in response", id))?;
+    if store.node_state == metapb::NodeState::Removed as i32 {
+        return Ok(None);
+    }
+    Ok(Some(store))
+}
+
+// go: client-go locate.isStoreNotFoundError L1
+pub(crate) fn is_store_not_found_error(err: &Error) -> bool {
+    if matches!(
+        err,
+        Error::GrpcAPI(status) if status.code() == tonic::Code::NotFound
+    ) {
+        return true;
+    }
+    let msg = err.to_string();
+    ((msg.contains("invalid store ID") || msg.contains("store ")) && msg.contains("not found"))
+        || msg.contains("not found in response")
 }
 
 fn normalize_leader(leader: Option<metapb::Peer>) -> Option<metapb::Peer> {
@@ -1743,5 +1821,375 @@ mod test {
             only_non_voters_left.region.peers,
             vec![p1, p2, learner, witness]
         );
+    }
+
+    #[test]
+    fn handle_store_response_treats_node_state_removed_as_none() {
+        let serving = pdpb::GetStoreResponse {
+            store: Some(metapb::Store {
+                id: 1,
+                address: "10.0.0.1:20160".to_owned(),
+                state: metapb::StoreState::Up as i32,
+                node_state: metapb::NodeState::Serving as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(handle_store_response(1, serving).unwrap().unwrap().id, 1);
+
+        let removed = pdpb::GetStoreResponse {
+            store: Some(metapb::Store {
+                id: 2,
+                address: "10.0.0.2:20160".to_owned(),
+                state: metapb::StoreState::Up as i32,
+                node_state: metapb::NodeState::Removed as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(handle_store_response(2, removed).unwrap().is_none());
+
+        let missing = pdpb::GetStoreResponse {
+            store: None,
+            ..Default::default()
+        };
+        let err = handle_store_response(3, missing).unwrap_err();
+        assert!(is_store_not_found_error(&err));
+    }
+
+    #[tokio::test]
+    async fn test_pd_client_max_decoding_size_header_error_removed_store_and_update_safepoint() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct TestPd {
+            addr: String,
+            get_store_calls: Arc<AtomicUsize>,
+            safepoint: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl NamedService for TestPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct GetMembersSvc(String);
+        impl UnaryService<pdpb::GetMembersRequest> for GetMembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let member = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.0.clone()],
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 77,
+                        ..Default::default()
+                    }),
+                    members: vec![member.clone()],
+                    leader: Some(member),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct LargeScanRegionsSvc;
+        impl UnaryService<pdpb::ScanRegionsRequest> for LargeScanRegionsSvc {
+            type Response = pdpb::ScanRegionsResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::ScanRegionsRequest>) -> Self::Future {
+                // > 4 MiB payload so default tonic 4 MiB receive limit would reject it.
+                let big_key = vec![b'k'; 4 * 1024 * 1024 + 65536];
+                let region = pdpb::Region {
+                    region: Some(metapb::Region {
+                        id: 10,
+                        start_key: big_key,
+                        end_key: Vec::new(),
+                        ..Default::default()
+                    }),
+                    leader: Some(metapb::Peer {
+                        id: 11,
+                        store_id: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::ScanRegionsResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 77,
+                        ..Default::default()
+                    }),
+                    regions: vec![region],
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct HeaderErrRegionSvc;
+        impl UnaryService<pdpb::GetRegionRequest> for HeaderErrRegionSvc {
+            type Response = pdpb::GetRegionResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetRegionRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 77,
+                        error: Some(pdpb::Error {
+                            r#type: pdpb::ErrorType::Unknown as i32,
+                            message: "not leader".to_owned(),
+                        }),
+                    }),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct GetStoreSvc(Arc<AtomicUsize>);
+        impl UnaryService<pdpb::GetStoreRequest> for GetStoreSvc {
+            type Response = pdpb::GetStoreResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, req: tonic::Request<pdpb::GetStoreRequest>) -> Self::Future {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let store_id = req.into_inner().store_id;
+                let resp = match store_id {
+                    1 => pdpb::GetStoreResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 77,
+                            ..Default::default()
+                        }),
+                        store: Some(metapb::Store {
+                            id: 1,
+                            address: "10.0.0.1:20160".to_owned(),
+                            state: metapb::StoreState::Up as i32,
+                            node_state: metapb::NodeState::Serving as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    2 => pdpb::GetStoreResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 77,
+                            ..Default::default()
+                        }),
+                        store: Some(metapb::Store {
+                            id: 2,
+                            address: "10.0.0.2:20160".to_owned(),
+                            state: metapb::StoreState::Up as i32,
+                            node_state: metapb::NodeState::Removed as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    other => pdpb::GetStoreResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 77,
+                            error: Some(pdpb::Error {
+                                r#type: pdpb::ErrorType::Unknown as i32,
+                                message: format!("invalid store ID {other}, not found"),
+                            }),
+                        }),
+                        ..Default::default()
+                    },
+                };
+                futures::future::ready(Ok(tonic::Response::new(resp)))
+            }
+        }
+
+        struct UpdateSafePointSvc(Arc<std::sync::atomic::AtomicU64>);
+        impl UnaryService<pdpb::UpdateGcSafePointRequest> for UpdateSafePointSvc {
+            type Response = pdpb::UpdateGcSafePointResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(
+                &mut self,
+                req: tonic::Request<pdpb::UpdateGcSafePointRequest>,
+            ) -> Self::Future {
+                let requested = req.into_inner().safe_point;
+                let new_safe_point = self.0.fetch_max(requested, Ordering::SeqCst).max(requested);
+                futures::future::ready(Ok(tonic::Response::new(pdpb::UpdateGcSafePointResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 77,
+                        ..Default::default()
+                    }),
+                    new_safe_point,
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for TestPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let addr = self.addr.clone();
+                let get_store_calls = self.get_store_calls.clone();
+                let safepoint = self.safepoint.clone();
+                match req.uri().path() {
+                    "/pdpb.PD/GetMembers" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(GetMembersSvc(addr), req).await)
+                    }),
+                    "/pdpb.PD/ScanRegions" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(LargeScanRegionsSvc, req).await)
+                    }),
+                    "/pdpb.PD/GetRegion" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(HeaderErrRegionSvc, req).await)
+                    }),
+                    "/pdpb.PD/GetStore" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(GetStoreSvc(get_store_calls), req).await)
+                    }),
+                    "/pdpb.PD/UpdateGCSafePoint" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(UpdateSafePointSvc(safepoint), req).await)
+                    }),
+                    _ => Box::pin(async {
+                        Ok(tonic::Status::unimplemented("unhandled").into_http())
+                    }),
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let get_store_calls = Arc::new(AtomicUsize::new(0));
+        let safepoint = Arc::new(std::sync::atomic::AtomicU64::new(1000));
+        let svc = TestPd {
+            addr: endpoint.clone(),
+            get_store_calls: get_store_calls.clone(),
+            safepoint,
+        };
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let security_mgr = Arc::new(SecurityManager::default());
+        let client = Arc::new(
+            RetryClient::connect_with_retry_and_max_decoding_message_size(
+                std::slice::from_ref(&endpoint),
+                security_mgr.clone(),
+                Duration::from_secs(2),
+                1,
+                Duration::from_millis(10),
+                crate::Config::default().grpc_max_decoding_message_size,
+            )
+            .await
+            .unwrap(),
+        );
+
+        // 1. >4 MiB PD response decodes cleanly with default max_decoding_message_size.
+        let regions = client
+            .clone()
+            .scan_regions(Vec::new(), Vec::new(), 10)
+            .await
+            .unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].region.start_key.len(), 4 * 1024 * 1024 + 65536);
+
+        // Smaller explicit limit rejects the same >4 MiB response with ResourceExhausted.
+        let small_limit_cluster = Connection::new(security_mgr)
+            .with_max_decoding_message_size(1024 * 1024)
+            .connect_cluster_with_retry(
+                std::slice::from_ref(&endpoint),
+                Duration::from_secs(2),
+                1,
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+        let limit_err = small_limit_cluster
+            .scan_regions(Vec::new(), Vec::new(), 10, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                limit_err,
+                Error::GrpcAPI(ref s)
+                    if (s.code() == tonic::Code::OutOfRange
+                        || s.code() == tonic::Code::ResourceExhausted)
+                        && s.message().contains("decoded message length too large")
+            ),
+            "expected decoded-message-length limit error, got {limit_err:?}"
+        );
+
+        // 2. PD header.error maps to Error::PdClientError and is_pd_rpc_error() == true.
+        let header_err = small_limit_cluster
+            .get_region(b"k".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(header_err, Error::PdClientError(ref msg) if msg == "not leader"),
+            "expected PdClientError(\"not leader\"), got {header_err:?}"
+        );
+        assert!(header_err.is_pd_rpc_error());
+
+        // 3. GetStore: Serving -> Ok(Some), NodeState::Removed -> Ok(None), not-found -> fast Err in 1 call.
+        assert_eq!(client.clone().get_store(1).await.unwrap().unwrap().id, 1);
+        assert!(client.clone().get_store(2).await.unwrap().is_none());
+        let calls_before_missing = get_store_calls.load(Ordering::SeqCst);
+        let missing_err = client.clone().get_store(3).await.unwrap_err();
+        assert!(is_store_not_found_error(&missing_err));
+        assert_eq!(
+            get_store_calls.load(Ordering::SeqCst),
+            calls_before_missing + 1,
+            "store-not-found must fail fast in 1 RPC without retrying/reconnecting"
+        );
+
+        // 4. UpdateGCSafePoint returns u64 new_safe_point (0 queries current safepoint).
+        assert_eq!(client.clone().update_safepoint(0).await.unwrap(), 1000);
+        assert_eq!(client.clone().update_safepoint(500).await.unwrap(), 1000);
+        assert_eq!(client.clone().update_safepoint(2500).await.unwrap(), 2500);
+        assert_eq!(client.clone().update_safepoint(0).await.unwrap(), 2500);
+
+        server.abort();
     }
 }

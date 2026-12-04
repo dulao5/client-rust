@@ -1466,7 +1466,10 @@ mod tests {
             Ok(out)
         }
 
-        async fn get_store(self: Arc<Self>, id: crate::region::StoreId) -> Result<metapb::Store> {
+        async fn get_store(
+            self: Arc<Self>,
+            id: crate::region::StoreId,
+        ) -> Result<Option<metapb::Store>> {
             self.get_store_calls.fetch_add(1, Ordering::SeqCst);
             let labels = self
                 .store_labels
@@ -1475,12 +1478,12 @@ mod tests {
                 .get(&id)
                 .cloned()
                 .unwrap_or_default();
-            Ok(metapb::Store {
+            Ok(Some(metapb::Store {
                 id,
                 address: format!("10.0.0.{id}:20160"),
                 labels,
                 ..Default::default()
-            })
+            }))
         }
 
         async fn get_all_stores(self: Arc<Self>) -> Result<Vec<metapb::Store>> {
@@ -1495,7 +1498,7 @@ mod tests {
             unimplemented!()
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
             unimplemented!()
         }
 
@@ -1675,7 +1678,7 @@ mod tests {
             Ok(Timestamp::default())
         }
 
-        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<bool> {
+        async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
             unimplemented!()
         }
 
