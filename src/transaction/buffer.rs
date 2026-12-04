@@ -31,6 +31,7 @@ impl Buffer {
         }
     }
 
+    // go: client-go transaction.twoPhaseCommitter.primary L3
     /// Get the primary key of the buffer.
     pub fn get_primary_key(&self) -> Option<Key> {
         self.primary_key.clone()
@@ -67,6 +68,7 @@ impl Buffer {
         }
     }
 
+    // go: client-go transaction.BufferBatchGetter.BatchGet L2
     /// Get multiple values from the buffer. If any are not present, run `f` to
     /// get the missing values.
     ///
@@ -273,6 +275,8 @@ impl Buffer {
         };
     }
 
+    // go: client-go transaction.KVTxn.collectLockedKeys L3
+    // go: client-go transaction.twoPhaseCommitter.initKeysAndMutations L3
     /// Converts the buffered mutations to the proto buffer version
     pub fn to_proto_mutations(&self) -> Vec<kvrpcpb::Mutation> {
         self.entry_map
@@ -281,6 +285,7 @@ impl Buffer {
             .collect()
     }
 
+    // go: client-go transaction.KVTxn.Size L2
     pub fn get_write_size(&self) -> usize {
         self.entry_map
             .iter()

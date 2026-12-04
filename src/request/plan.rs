@@ -670,6 +670,7 @@ where
     P::Result: HasKeyErrors + HasRegionError,
 {
     // A plan may involve multiple shards
+    // go: client-go transaction.twoPhaseCommitter.doActionOnBatches L2
     // go: client-go txnsnapshot.KVSnapshot.batchGetKeysByRegions L2
     // go: client-go locate.RegionRequestSender.SendReq L2
     #[async_recursion]
@@ -680,6 +681,7 @@ where
         mut backoff: Backoff,
         first_attempt: bool,
     ) -> Result<<Self as Plan>::Result> {
+        // go: client-go transaction.batchMutations.relocate L3
         // go: client-go txnsnapshot.batchKeys.relocate L2
         let shards = loop {
             let shards = current_plan
@@ -750,6 +752,7 @@ where
             }
             let is_read_req = clone.is_read_req();
             let replica_read = clone.replica_read();
+            // go: client-go transaction.batchExecutor.startWorker L3
             join_set.spawn(async move {
                 (
                     idx,
@@ -764,6 +767,7 @@ where
             });
         }
 
+        // go: client-go transaction.batchExecutor.process L3
         let results = collect_join_set_results(join_set, shards_len, "single_plan_handler").await?;
         Self::merge_shard_results(&context, results)
     }
@@ -1522,6 +1526,7 @@ where
         Self::handle_candidate_response(context, plan, backoff, selector, response).await
     }
 
+    // go: client-go transaction.actionPessimisticLock.handleRegionError L2
     // go: client-go txnsnapshot.KVSnapshot.handleBatchGetRegionError L2
     async fn handle_candidate_response(
         context: RetryContext<PdC>,
@@ -2358,7 +2363,7 @@ where
                 return Ok(result);
             }
             if self.prewrite_mode != PrewriteLockMode::None {
-                // go: client-go transaction.actionPrewrite.handleSingleBatch L1
+                // go: client-go transaction.actionPrewrite.handleSingleBatch L2
                 //
                 // Both optimistic and pessimistic prewrites expand non-empty `shared_lock_infos`
                 // into member locks before resolution (`txnkv/transaction/prewrite.go:443-467`).
@@ -7248,7 +7253,7 @@ mod test {
         assert_eq!(recover_calls.load(Ordering::SeqCst), 3);
     }
 
-    // go: client-go transaction.actionPrewrite.handleSingleBatch L1
+    // go: client-go transaction.actionPrewrite.handleSingleBatch L2
     //
     // Verifies optimistic prewrite returns `WriteConflict` immediately (with zero
     // `CheckTxnStatus` RPCs) when encountering either a plain lock or a shared-lock member

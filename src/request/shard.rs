@@ -65,6 +65,7 @@ pub trait Shardable {
 pub trait Batchable {
     type Item;
 
+    // go: client-go transaction.batched.appendBatchMutationsBySize L2
     fn batches(items: Vec<Self::Item>, batch_size: u64) -> Vec<Vec<Self::Item>> {
         let mut batches: Vec<Vec<Self::Item>> = Vec::new();
         let mut batch: Vec<Self::Item> = Vec::new();
