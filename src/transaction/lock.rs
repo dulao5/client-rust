@@ -658,17 +658,14 @@ pub(crate) async fn resolve_locks_impl(
             LockAction::Resolve {
                 commit_version,
                 keys,
+                read,
             } => {
                 metrics::lock_resolver(LockMetric::Expired);
                 if for_read {
-                    // lock_resolver.go:624-634: rolled back, or committed after the read →
-                    // ignore; committed at or before it → read through.
-                    let verdict = if commit_version == 0 || commit_version > caller_start_ts {
-                        ReadVerdict::Ignore
-                    } else {
-                        ReadVerdict::Access
-                    };
-                    out.classify(lock.lock_version, verdict);
+                    if read == ReadVerdict::Neither {
+                        metrics::lock_resolver(LockMetric::NotExpired);
+                    }
+                    out.classify(lock.lock_version, read);
                 }
                 (commit_version, keys)
             }
@@ -692,6 +689,9 @@ pub(crate) async fn resolve_locks_impl(
             LockAction::Done { read } => {
                 metrics::lock_resolver(LockMetric::Expired);
                 if for_read {
+                    if read == ReadVerdict::Neither {
+                        metrics::lock_resolver(LockMetric::NotExpired);
+                    }
                     out.classify(lock.lock_version, read);
                 }
                 continue;
@@ -780,10 +780,13 @@ impl ReadVerdict {
 /// What `resolve_locks` has to do about one encountered lock.
 enum LockAction {
     /// The transaction's fate is known: resolve its locks with `commit_version` (zero rolls
-    /// back) in the regions of `keys` and of the encountered lock itself.
+    /// back) in the regions of `keys` and of the encountered lock itself. `read` records how
+    /// a read at `caller_start_ts` classifies the underlying [`TransactionStatus`]
+    /// (`lock_resolver.go:624-639`).
     Resolve {
         commit_version: u64,
         keys: Vec<Vec<u8>>,
+        read: ReadVerdict,
     },
     /// The transaction is still alive; its primary lock is reported back to the caller.
     /// `min_commit_ts_pushed`: `CheckTxnStatus` answered `MinCommitTsPushed`.
@@ -801,15 +804,18 @@ enum LockAction {
 
 impl LockAction {
     /// The action for a transaction whose `CheckTxnStatus` answer is taken as is.
-    fn from_status(status: &TransactionStatus) -> Self {
+    fn from_status(status: &TransactionStatus, caller_start_ts: u64) -> Self {
+        let read = ReadVerdict::of(status, caller_start_ts);
         match &status.kind {
             TransactionStatusKind::Committed(ts) => LockAction::Resolve {
                 commit_version: ts.version(),
                 keys: Vec::new(),
+                read,
             },
             TransactionStatusKind::RolledBack => LockAction::Resolve {
                 commit_version: 0,
                 keys: Vec::new(),
+                read,
             },
             TransactionStatusKind::Locked(ttl, primary_lock) => LockAction::Live {
                 primary_lock: primary_lock.clone(),
@@ -1391,7 +1397,9 @@ impl LockResolver {
             {
                 primary_lock
             }
-            TransactionStatusKind::Locked(..) => return Ok(LockAction::from_status(&status)),
+            TransactionStatusKind::Locked(..) => {
+                return Ok(LockAction::from_status(&status, caller_start_ts))
+            }
             _ if is_pessimistic(lock) => {
                 // The primary named by this pessimistic lock is gone, but that does not settle
                 // the transaction's fate: when resolving a pessimistic lock TiKV deliberately
@@ -1408,7 +1416,7 @@ impl LockResolver {
                     read: ReadVerdict::of(&status, caller_start_ts),
                 });
             }
-            _ => return Ok(LockAction::from_status(&status)),
+            _ => return Ok(LockAction::from_status(&status, caller_start_ts)),
         };
 
         // TiKV will not roll back an expired async-commit primary: the transaction's decision
@@ -1436,7 +1444,7 @@ impl LockResolver {
                     keyspace,
                 )
                 .await?;
-            return Ok(LockAction::from_status(&status));
+            return Ok(LockAction::from_status(&status, caller_start_ts));
         }
 
         let commit_version =
@@ -1444,6 +1452,7 @@ impl LockResolver {
         // The recovered status is final: cache it so further locks of this transaction skip
         // the recovery, as client-go's `resolveAsyncCommitLock` does with `saveResolved`.
         let recovered = Arc::new(TransactionStatus::from_commit_version(commit_version));
+        let read = ReadVerdict::of(&recovered, caller_start_ts);
         self.ctx
             .save_resolved(lock.lock_version, recovered.clone())
             .await;
@@ -1456,6 +1465,7 @@ impl LockResolver {
         Ok(LockAction::Resolve {
             commit_version,
             keys,
+            read,
         })
     }
 
@@ -4409,5 +4419,56 @@ mod tests {
             *seen_deadlines.lock().unwrap(),
             vec![MAX_WRITE_EXECUTION_TIME_MS, MAX_WRITE_EXECUTION_TIME_MS]
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_locks_for_read_does_not_ignore_undetermined_unknown_action_or_do_nothing() {
+        for raw_action in [999i32, kvrpcpb::Action::LockNotExistDoNothing as i32] {
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |req: &dyn Any| {
+                    if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            lock_ttl: 0,
+                            commit_version: 0,
+                            action: raw_action,
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::ResolveLockRequest>() {
+                        return Ok(
+                            Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>
+                        );
+                    }
+                    panic!("unexpected RPC in undetermined action read-verdict test");
+                },
+            )));
+
+            let lock = kvrpcpb::LockInfo {
+                key: vec![1u8],
+                primary_lock: vec![1u8],
+                lock_version: EXPIRED_TXN_VERSION,
+                lock_ttl: 1,
+                lock_type: kvrpcpb::Op::Put as i32,
+                ..Default::default()
+            };
+            let outcome = resolve_locks_for_read(
+                vec![lock],
+                Timestamp::from_version(1000),
+                pd,
+                Keyspace::Disable,
+                true,
+                Backoff::no_backoff(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                outcome.ignorable.is_empty(),
+                "undetermined action={raw_action} must not classify lock as ReadVerdict::Ignore"
+            );
+            assert!(
+                outcome.accessible.is_empty(),
+                "undetermined action={raw_action} must not classify lock as ReadVerdict::Access"
+            );
+        }
     }
 }

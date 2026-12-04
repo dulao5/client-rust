@@ -59,18 +59,23 @@ macro_rules! pair_locks {
         // go: client-go txnsnapshot.collectBatchGetResponseData L2
         impl HasLocks for $response_type {
             fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-                let mut locks: Vec<kvrpcpb::LockInfo> = self
-                    .error
-                    .as_mut()
-                    .and_then(|error| error.locked.take())
-                    .into_iter()
-                    .collect();
-                locks.extend(
-                    self.pairs.iter_mut().filter_map(|pair| {
-                        pair.error.as_mut().and_then(|error| error.locked.take())
-                    }),
-                );
-                locks
+                // When a response-level error is present, inspect only `self.error` and skip
+                // `self.pairs` (`client-go` `snapshot.go:416-423`): a non-lock top-level KeyError
+                // must surface immediately instead of being overwritten by a lock-resolution retry.
+                if let Some(error) = self.error.as_mut() {
+                    return error.locked.take().into_iter().collect();
+                }
+                if self
+                    .pairs
+                    .iter()
+                    .any(|pair| pair.error.as_ref().is_some_and(|e| e.locked.is_none()))
+                {
+                    return Vec::new();
+                }
+                self.pairs
+                    .iter_mut()
+                    .filter_map(|pair| pair.error.as_mut().and_then(|error| error.locked.take()))
+                    .collect()
             }
         }
     };
@@ -1022,27 +1027,39 @@ impl SecondaryLocksStatus {
 // go: client-go txnsnapshot.collectBatchGetResponseData L2
 impl HasLocks for kvrpcpb::BatchGetResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-        let mut locks: Vec<kvrpcpb::LockInfo> = self
-            .error
-            .as_mut()
-            .and_then(|error| error.locked.take())
-            .into_iter()
-            .collect();
-        locks.extend(
-            self.pairs
-                .iter_mut()
-                .filter_map(|pair| pair.error.as_mut().and_then(|error| error.locked.take())),
-        );
-        locks
+        if let Some(error) = self.error.as_mut() {
+            return error.locked.take().into_iter().collect();
+        }
+        if self
+            .pairs
+            .iter()
+            .any(|pair| pair.error.as_ref().is_some_and(|e| e.locked.is_none()))
+        {
+            return Vec::new();
+        }
+        self.pairs
+            .iter_mut()
+            .filter_map(|pair| pair.error.as_mut().and_then(|error| error.locked.take()))
+            .collect()
     }
 
     fn take_locks_with_batch_get_partial(
         &mut self,
     ) -> (Vec<kvrpcpb::LockInfo>, Option<PartialBatchGet>) {
-        // When a response-level error is present, do not collect partial pairs or narrow pending
-        // keys because locked keys may be incomplete (`client-go` `snapshot.go:416-423, 687-691`).
-        if self.error.is_some() {
-            return (self.take_locks(), None);
+        // When a response-level error is present, inspect only `self.error` and skip `self.pairs`
+        // (`client-go` `snapshot.go:416-423, 687-691`). A non-lock top-level `KeyError` returns
+        // empty locks so `ResolveLock` exits immediately and surfaces it.
+        if let Some(error) = self.error.as_mut() {
+            return (error.locked.take().into_iter().collect(), None);
+        }
+        // If any pair carries a non-lock `KeyError`, exit immediately without extracting locks or
+        // mutating `self.pairs` (`client-go` `snapshot.go:431-434`).
+        if self
+            .pairs
+            .iter()
+            .any(|pair| pair.error.as_ref().is_some_and(|e| e.locked.is_none()))
+        {
+            return (Vec::new(), None);
         }
         let pairs = std::mem::take(&mut self.pairs);
         let mut locks = Vec::new();
@@ -1733,6 +1750,96 @@ mod tests {
             partial.is_none(),
             "response-level error must not narrow pending keys or collect partial pairs"
         );
+    }
+
+    #[test]
+    fn batch_get_and_scan_non_lock_key_error_not_swallowed_by_sibling_lock() {
+        use crate::store::HasKeyErrors;
+        use crate::transaction::HasLocks;
+
+        // 1. BatchGetResponse with top-level non-lock KeyError + locked pair: must return empty
+        //    locks and preserve top-level error for HasKeyErrors (`snapshot.go:416-423`).
+        let mut resp = kvrpcpb::BatchGetResponse {
+            error: Some(kvrpcpb::KeyError {
+                abort: "quota exceeded".to_owned(),
+                ..Default::default()
+            }),
+            pairs: vec![kvrpcpb::KvPair {
+                key: b"k1".to_vec(),
+                error: Some(kvrpcpb::KeyError {
+                    locked: Some(kvrpcpb::LockInfo {
+                        key: b"k1".to_vec(),
+                        lock_version: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (locks, partial) = resp.take_locks_with_batch_get_partial();
+        assert!(locks.is_empty());
+        assert!(partial.is_none());
+        assert!(resp.take_locks().is_empty());
+        assert!(resp.key_errors().is_some());
+
+        // 2. BatchGetResponse with error=None, pairs[0] non-lock KeyError, pairs[1] locked:
+        //    must return empty locks without mutating self.pairs (`snapshot.go:431-434`).
+        let mut resp2 = kvrpcpb::BatchGetResponse {
+            error: None,
+            pairs: vec![
+                kvrpcpb::KvPair {
+                    key: b"k0".to_vec(),
+                    error: Some(kvrpcpb::KeyError {
+                        retryable: "storage error".to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                kvrpcpb::KvPair {
+                    key: b"k1".to_vec(),
+                    error: Some(kvrpcpb::KeyError {
+                        locked: Some(kvrpcpb::LockInfo {
+                            key: b"k1".to_vec(),
+                            lock_version: 10,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (locks2, partial2) = resp2.take_locks_with_batch_get_partial();
+        assert!(locks2.is_empty());
+        assert!(partial2.is_none());
+        assert_eq!(resp2.pairs.len(), 2);
+        assert!(resp2.key_errors().is_some());
+
+        // 3. ScanResponse with top-level non-lock KeyError + locked pair: must return empty locks.
+        let mut scan = kvrpcpb::ScanResponse {
+            error: Some(kvrpcpb::KeyError {
+                abort: "scan aborted".to_owned(),
+                ..Default::default()
+            }),
+            pairs: vec![kvrpcpb::KvPair {
+                key: b"k1".to_vec(),
+                error: Some(kvrpcpb::KeyError {
+                    locked: Some(kvrpcpb::LockInfo {
+                        key: b"k1".to_vec(),
+                        lock_version: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(scan.take_locks().is_empty());
+        assert!(scan.key_errors().is_some());
     }
 
     #[tokio::test]
