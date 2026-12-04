@@ -86,6 +86,7 @@ impl fmt::Display for ColumnFamily {
 trait RawRpcRequest: Default {
     fn set_cf(&mut self, cf: String);
 
+    // go: client-go rawkv.Client.getColumnFamily L2
     fn maybe_set_cf(&mut self, cf: Option<ColumnFamily>) {
         if let Some(cf) = cf {
             self.set_cf(cf.to_string());

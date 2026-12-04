@@ -861,8 +861,10 @@ where
 
         // Fallback attempts are sequential inside one shard, so at most one
         // concurrency permit is held at a time.
+        // go: client-go util.RateLimit.GetToken L3
         let permit = permits.acquire().await.unwrap();
         let result = plan.execute().await;
+        // go: client-go util.RateLimit.PutToken L3
         drop(permit);
         let sent_with_read_timeout = plan.sent_with_read_timeout();
         plan.clear_last_read_timeout();
@@ -2000,6 +2002,7 @@ where
         // Limit the maximum concurrency of multi-region request. If there are
         // too many concurrent requests, TiKV is more likely to return a "TiKV
         // is busy" error
+        // go: client-go util.NewRateLimit L3
         let concurrency_permits = Arc::new(Semaphore::new(MULTI_REGION_CONCURRENCY));
         let context = RetryContext {
             pd_client: self.pd_client.clone(),

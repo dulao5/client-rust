@@ -62,6 +62,7 @@ impl Clone for Client {
 }
 
 impl Client<PdRpcClient> {
+    // go: client-go rawkv.NewClient L3
     /// Create a raw [`Client`] and connect to the TiKV cluster.
     ///
     /// Because TiKV is managed by a [PD](https://github.com/pingcap/pd/) cluster, the endpoints for
@@ -81,6 +82,7 @@ impl Client<PdRpcClient> {
         Self::new_with_config(pd_endpoints, Config::default()).await
     }
 
+    // go: client-go rawkv.NewClientWithOpts L3
     /// Create a raw [`Client`] with a custom configuration, and connect to the TiKV cluster.
     ///
     /// Because TiKV is managed by a [PD](https://github.com/pingcap/pd/) cluster, the endpoints for
@@ -129,6 +131,8 @@ impl Client<PdRpcClient> {
         })
     }
 
+    // go: client-go rawkv.Client.SetColumnFamily L3
+    // go: client-go rawkv.SetColumnFamily L3
     /// Create a new client which is a clone of `self`, but which uses an explicit column family for
     /// all requests.
     ///
@@ -193,6 +197,7 @@ impl Client<PdRpcClient> {
         }
     }
 
+    // go: client-go rawkv.Client.SetAtomicForCAS L3
     /// Set to use the atomic mode.
     ///
     /// The only reason of using atomic mode is the
@@ -213,6 +218,7 @@ impl Client<PdRpcClient> {
 }
 
 impl<PdC: PdClient> Client<PdC> {
+    // go: client-go rawkv.Client.Get L2
     /// Create a new 'get' request.
     ///
     /// Once resolved this request will result in the fetching of the value associated with the
@@ -243,6 +249,7 @@ impl<PdC: PdClient> Client<PdC> {
         plan.execute().await
     }
 
+    // go: client-go rawkv.Client.BatchGet L3
     /// Create a new 'batch get' request.
     ///
     /// Once resolved this request will result in the fetching of the values associated with the
@@ -281,6 +288,7 @@ impl<PdC: PdClient> Client<PdC> {
         })
     }
 
+    // go: client-go rawkv.Client.GetKeyTTL L2
     /// Create a new 'get key ttl' request.
     ///
     /// Once resolved this request will result in the fetching of the alive time left for the
@@ -309,6 +317,7 @@ impl<PdC: PdClient> Client<PdC> {
         plan.execute().await
     }
 
+    // go: client-go rawkv.Client.Put L2
     /// Create a new 'put' request.
     ///
     /// Once resolved this request will result in the setting of the value associated with the given key.
@@ -329,6 +338,7 @@ impl<PdC: PdClient> Client<PdC> {
         self.put_with_ttl(key, value, 0).await
     }
 
+    // go: client-go rawkv.Client.PutWithTTL L3
     pub async fn put_with_ttl(
         &self,
         key: impl Into<Key>,
@@ -348,6 +358,7 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(())
     }
 
+    // go: client-go rawkv.Client.BatchPut L2
     /// Create a new 'batch put' request.
     ///
     /// Once resolved this request will result in the setting of the values associated with the given keys.
@@ -372,6 +383,7 @@ impl<PdC: PdClient> Client<PdC> {
         self.batch_put_with_ttl(pairs, std::iter::repeat(0)).await
     }
 
+    // go: client-go rawkv.Client.BatchPutWithTTL L3
     pub async fn batch_put_with_ttl(
         &self,
         pairs: impl IntoIterator<Item = impl Into<KvPair>>,
@@ -391,6 +403,7 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(())
     }
 
+    // go: client-go rawkv.Client.Delete L2
     /// Create a new 'delete' request.
     ///
     /// Once resolved this request will result in the deletion of the given key.
@@ -421,6 +434,7 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(())
     }
 
+    // go: client-go rawkv.Client.BatchDelete L3
     /// Create a new 'batch delete' request.
     ///
     /// Once resolved this request will result in the deletion of the given keys.
@@ -453,6 +467,7 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(())
     }
 
+    // go: client-go rawkv.Client.DeleteRange L3
     /// Create a new 'delete range' request.
     ///
     /// Once resolved this request will result in the deletion of all keys lying in the given range.
@@ -481,6 +496,7 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(())
     }
 
+    // go: client-go rawkv.Client.Scan L3
     /// Create a new 'scan' request.
     ///
     /// Once resolved this request will result in a `Vec` of key-value pairs that lies in the specified range.
@@ -505,6 +521,7 @@ impl<PdC: PdClient> Client<PdC> {
         self.scan_inner(range.into(), limit, false, false).await
     }
 
+    // go: client-go rawkv.Client.ReverseScan L3
     /// Create a new 'scan' request but scans in "reverse" direction.
     ///
     /// Once resolved this request will result in a `Vec` of key-value pairs that lies in the specified range.
@@ -538,6 +555,7 @@ impl<PdC: PdClient> Client<PdC> {
         self.scan_inner(range.into(), limit, false, true).await
     }
 
+    // go: client-go rawkv.ScanKeyOnly L2
     /// Create a new 'scan' request that only returns the keys.
     ///
     /// Once resolved this request will result in a `Vec` of keys that lies in the specified range.
@@ -669,6 +687,7 @@ impl<PdC: PdClient> Client<PdC> {
             .collect())
     }
 
+    // go: client-go rawkv.Client.CompareAndSwap L2
     /// Create a new *atomic* 'compare and set' request.
     ///
     /// Once resolved this request will result in an atomic `compare and set'
@@ -810,6 +829,7 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(result)
     }
 
+    // go: client-go rawkv.Client.sendReq L3
     async fn retryable_scan(
         &self,
         mut scan_args: ScanInnerArgs,

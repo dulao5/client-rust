@@ -515,6 +515,7 @@ impl ReadLockHints {
         self.read_ts
     }
 
+    // go: client-go util.TSSet.Put L2
     /// Add transactions whose locks the read may ignore (`resolvedLocks.Put`).
     pub fn put_resolved(&self, txns: impl IntoIterator<Item = u64>) {
         let mut sets = self.sets.write().unwrap_or_else(|e| e.into_inner());
@@ -543,6 +544,7 @@ impl ReadLockHints {
         sets.committed.extend(locks.accessible.iter().copied());
     }
 
+    // go: client-go util.TSSet.GetAll L2
     /// Both sets (sorted), or `None` while both are empty (`GetAll()`).
     pub fn get_all(&self) -> Option<(Vec<u64>, Vec<u64>)> {
         let sets = self.sets.read().unwrap_or_else(|e| e.into_inner());
