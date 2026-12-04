@@ -4,9 +4,10 @@ use std::ops::{Bound, Range};
 
 use serde_derive::{Deserialize, Serialize};
 
+use crate::internal_err;
+use crate::proto::{coprocessor, errorpb, kvrpcpb};
 use crate::transaction::Mutation;
-use crate::{proto::kvrpcpb, Key};
-use crate::{BoundRange, KvPair};
+use crate::{BoundRange, Error, Key, KvPair, Result};
 
 pub const RAW_KEY_PREFIX: u8 = b'r';
 pub const TXN_KEY_PREFIX: u8 = b'x';
@@ -301,6 +302,251 @@ pub(crate) fn keyspace_end_prefix(
 ) -> [u8; KEYSPACE_PREFIX_LEN] {
     let prefix = keyspace_prefix(keyspace_id, key_mode);
     (u32::from_be_bytes(prefix) + 1).to_be_bytes()
+}
+
+/// Encode a logical `[start, end)` key range into physical API v2 keyspace bytes
+/// (`client-go` `internal/apicodec/codec_v2.go:654-675`).
+///
+/// An empty `end` encodes to the keyspace's exclusive `end_prefix`.
+// go: client-go apicodec.codecV2.EncodeRange L2
+pub(crate) fn encode_range_bytes(
+    start: &[u8],
+    end: &[u8],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> (Vec<u8>, Vec<u8>) {
+    let Keyspace::Enable { keyspace_id } = keyspace else {
+        return (start.to_vec(), end.to_vec());
+    };
+    let prefix = keyspace_prefix(keyspace_id, key_mode);
+    let mut encoded_start = Vec::with_capacity(KEYSPACE_PREFIX_LEN + start.len());
+    encoded_start.extend_from_slice(&prefix);
+    encoded_start.extend_from_slice(start);
+
+    let encoded_end = if end.is_empty() {
+        keyspace_end_prefix(keyspace_id, key_mode).to_vec()
+    } else {
+        let mut buf = Vec::with_capacity(KEYSPACE_PREFIX_LEN + end.len());
+        buf.extend_from_slice(&prefix);
+        buf.extend_from_slice(end);
+        buf
+    };
+    (encoded_start, encoded_end)
+}
+
+/// Decode a physical API v2 key back into a logical key, returning an error if the key does not
+/// carry this keyspace's prefix (`client-go` `internal/apicodec/codec_v2.go:702-713`).
+// go: client-go apicodec.codecV2.DecodeKey L2
+pub(crate) fn decode_key_checked(
+    encoded_key: &[u8],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> Result<Vec<u8>> {
+    let Keyspace::Enable { keyspace_id } = keyspace else {
+        return Ok(encoded_key.to_vec());
+    };
+    let prefix = keyspace_prefix(keyspace_id, key_mode);
+    encoded_key
+        .strip_prefix(&prefix)
+        .map(|rest| rest.to_vec())
+        .ok_or_else(|| {
+            internal_err!(
+                "key out of keyspace bound (keyspace_id={keyspace_id}, len={})",
+                encoded_key.len()
+            )
+        })
+}
+
+enum DecodeRangeError {
+    OutOfBound(Error),
+    Codec(Error),
+}
+
+impl From<DecodeRangeError> for Error {
+    fn from(err: DecodeRangeError) -> Self {
+        match err {
+            DecodeRangeError::OutOfBound(e) | DecodeRangeError::Codec(e) => e,
+        }
+    }
+}
+
+fn decode_range_inner(
+    encoded_start: &[u8],
+    encoded_end: &[u8],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), DecodeRangeError> {
+    let Keyspace::Enable { keyspace_id } = keyspace else {
+        return Ok((encoded_start.to_vec(), encoded_end.to_vec()));
+    };
+    let prefix = keyspace_prefix(keyspace_id, key_mode);
+    let end_key = keyspace_end_prefix(keyspace_id, key_mode);
+    if encoded_start >= &end_key[..] || (!encoded_end.is_empty() && encoded_end <= &prefix[..]) {
+        return Err(DecodeRangeError::OutOfBound(internal_err!(
+            "range out of keyspace bound (keyspace_id={keyspace_id})"
+        )));
+    }
+    let start = encoded_start
+        .strip_prefix(&prefix)
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    let end = encoded_end
+        .strip_prefix(&prefix)
+        .map(|e| e.to_vec())
+        .unwrap_or_default();
+    Ok((start, end))
+}
+
+/// Decode a physical `[encoded_start, encoded_end)` range back into logical keyspace bounds,
+/// clamping cross-keyspace endpoints to `[]` and rejecting completely disjoint ranges
+/// (`client-go` `internal/apicodec/codec_v2.go:679-696`).
+// go: client-go apicodec.codecV2.DecodeRange L2
+pub(crate) fn decode_range_checked(
+    encoded_start: &[u8],
+    encoded_end: &[u8],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    decode_range_inner(encoded_start, encoded_end, keyspace, key_mode).map_err(Error::from)
+}
+
+/// Decode a memcomparable-encoded region range (as returned inside TiKV `errorpb::KeyNotInRegion`
+/// and `errorpb::EpochNotMatch.current_regions`) into logical keyspace bounds
+/// (`client-go` `internal/apicodec/codec_v2.go:636-652`).
+// go: client-go apicodec.codecV2.DecodeRegionRange L2
+fn decode_region_range_inner(
+    encoded_start: &[u8],
+    encoded_end: &[u8],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), DecodeRangeError> {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return Ok((encoded_start.to_vec(), encoded_end.to_vec()));
+    }
+    let mut start = encoded_start.to_vec();
+    let mut end = encoded_end.to_vec();
+    crate::kv::codec::decode_bytes_in_place(&mut start, false).map_err(DecodeRangeError::Codec)?;
+    crate::kv::codec::decode_bytes_in_place(&mut end, false).map_err(DecodeRangeError::Codec)?;
+    decode_range_inner(&start, &end, keyspace, key_mode)
+}
+
+// go: client-go apicodec.codecV2.encodeCopRange L2
+pub(crate) fn encode_cop_range(
+    range: &mut coprocessor::KeyRange,
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) {
+    let (start, end) = encode_range_bytes(&range.start, &range.end, keyspace, key_mode);
+    range.start = start;
+    range.end = end;
+}
+
+// go: client-go apicodec.codecV2.decodeCopRange L2
+pub(crate) fn decode_cop_range(
+    range: &mut coprocessor::KeyRange,
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> Result<()> {
+    let (start, end) = decode_range_checked(&range.start, &range.end, keyspace, key_mode)?;
+    range.start = start;
+    range.end = end;
+    Ok(())
+}
+
+// go: client-go apicodec.codecV2.encodeCopRanges L2
+pub(crate) fn encode_cop_ranges(
+    ranges: &mut [coprocessor::KeyRange],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return;
+    }
+    for range in ranges {
+        encode_cop_range(range, keyspace, key_mode);
+    }
+}
+
+// go: client-go apicodec.codecV2.encodeStoreBatchTasks L2
+pub(crate) fn encode_store_batch_tasks(
+    tasks: &mut [coprocessor::StoreBatchTask],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return;
+    }
+    for task in tasks {
+        encode_cop_ranges(&mut task.ranges, keyspace, key_mode);
+    }
+}
+
+/// Strip keyspace prefix from `LockInfo` fields (including recursive `shared_lock_infos`
+/// members), failing with an out-of-bound error on prefix mismatch
+/// (`client-go` `internal/apicodec/codec_v2.go:955-975`).
+// go: client-go apicodec.codecV2.decodeLockInfo L2
+pub(crate) fn decode_lock_info_checked(
+    lock: &mut kvrpcpb::LockInfo,
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> Result<()> {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return Ok(());
+    }
+    if !is_unset_key(&lock.key) {
+        lock.key = decode_key_checked(&lock.key, keyspace, key_mode)?;
+    }
+    if !is_unset_key(&lock.primary_lock) {
+        lock.primary_lock = decode_key_checked(&lock.primary_lock, keyspace, key_mode)?;
+    }
+    for secondary in &mut lock.secondaries {
+        if !is_unset_key(secondary) {
+            *secondary = decode_key_checked(secondary, keyspace, key_mode)?;
+        }
+    }
+    for member in &mut lock.shared_lock_infos {
+        decode_lock_info_checked(member, keyspace, key_mode)?;
+    }
+    Ok(())
+}
+
+/// Decode keyspace-prefixed fields inside `errorpb::Error` (`KeyNotInRegion` and
+/// `EpochNotMatch.current_regions`, dropping out-of-keyspace regions)
+/// (`client-go` `internal/apicodec/codec_v2.go:849-882`).
+// go: client-go apicodec.codecV2.decodeRegionError L2
+pub(crate) fn decode_region_error_checked(
+    region_error: &mut errorpb::Error,
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> Result<()> {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return Ok(());
+    }
+    if let Some(err_info) = region_error.key_not_in_region.as_mut() {
+        err_info.key = decode_key_checked(&err_info.key, keyspace, key_mode)?;
+        let (start, end) =
+            decode_region_range_inner(&err_info.start_key, &err_info.end_key, keyspace, key_mode)?;
+        err_info.start_key = start;
+        err_info.end_key = end;
+    }
+    if let Some(err_info) = region_error.epoch_not_match.as_mut() {
+        let mut decoded_regions = Vec::with_capacity(err_info.current_regions.len());
+        for mut meta in std::mem::take(&mut err_info.current_regions) {
+            match decode_region_range_inner(&meta.start_key, &meta.end_key, keyspace, key_mode) {
+                Ok((start, end)) => {
+                    meta.start_key = start;
+                    meta.end_key = end;
+                    decoded_regions.push(meta);
+                }
+                Err(DecodeRangeError::OutOfBound(_)) => {
+                    // Skip regions outside this keyspace (`codec_v2.go:870-873`).
+                }
+                Err(DecodeRangeError::Codec(e)) => return Err(e),
+            }
+        }
+        err_info.current_regions = decoded_regions;
+    }
+    Ok(())
 }
 
 fn prepend_bytes<const N: usize>(vec: &mut Vec<u8>, prefix: &[u8; N]) {
@@ -776,5 +1022,175 @@ mod tests {
         }
         assert_eq!(replayed_keys, 36, "expected 36 keyspace_key vectors");
         assert_eq!(replayed_ranges, 48, "expected 48 keyspace_range vectors");
+    }
+
+    #[test]
+    fn cop_v2_encode_decode_ranges_tasks_locks_and_region_errors() {
+        use crate::kv::codec::BytesEncoder;
+        use crate::proto::metapb;
+
+        let encode_bytes = |raw: &[u8]| {
+            let mut out = Vec::new();
+            out.encode_bytes(raw, false).unwrap();
+            out
+        };
+
+        let ks = Keyspace::Enable { keyspace_id: 7 };
+        let prefix = [b'x', 0, 0, 7];
+        let end_prefix = [b'x', 0, 0, 8];
+
+        // 1. encode_cop_ranges & encode_store_batch_tasks (bounded + open-ended + max 24-bit carry).
+        let mut ranges = vec![
+            coprocessor::KeyRange {
+                start: b"a".to_vec(),
+                end: b"z".to_vec(),
+            },
+            coprocessor::KeyRange {
+                start: b"".to_vec(),
+                end: b"".to_vec(),
+            },
+        ];
+        encode_cop_ranges(&mut ranges, ks, KeyMode::Txn);
+        assert_eq!(ranges[0].start, [prefix.as_slice(), b"a"].concat());
+        assert_eq!(ranges[0].end, [prefix.as_slice(), b"z"].concat());
+        assert_eq!(ranges[1].start, prefix.to_vec());
+        assert_eq!(ranges[1].end, end_prefix.to_vec());
+
+        let mut tasks = vec![coprocessor::StoreBatchTask {
+            region_id: 42,
+            ranges: vec![coprocessor::KeyRange {
+                start: b"k1".to_vec(),
+                end: vec![],
+            }],
+            ..Default::default()
+        }];
+        encode_store_batch_tasks(&mut tasks, ks, KeyMode::Txn);
+        assert_eq!(
+            tasks[0].ranges[0].start,
+            [prefix.as_slice(), b"k1"].concat()
+        );
+        assert_eq!(tasks[0].ranges[0].end, end_prefix.to_vec());
+
+        // Max 24-bit keyspace_id = 0x00ff_ffff carries into b'y'.
+        let ks_max = Keyspace::Enable {
+            keyspace_id: 0x00ff_ffff,
+        };
+        let mut max_range = coprocessor::KeyRange {
+            start: vec![],
+            end: vec![],
+        };
+        encode_cop_range(&mut max_range, ks_max, KeyMode::Txn);
+        assert_eq!(max_range.start, vec![b'x', 0xff, 0xff, 0xff]);
+        assert_eq!(max_range.end, vec![b'y', 0x00, 0x00, 0x00]);
+
+        // 2. decode_cop_range: in-keyspace, cross-keyspace clamping to [], and out-of-bound error.
+        let mut r_in = coprocessor::KeyRange {
+            start: [prefix.as_slice(), b"a"].concat(),
+            end: [prefix.as_slice(), b"b"].concat(),
+        };
+        decode_cop_range(&mut r_in, ks, KeyMode::Txn).unwrap();
+        assert_eq!(r_in.start, b"a");
+        assert_eq!(r_in.end, b"b");
+
+        let mut r_cross = coprocessor::KeyRange {
+            start: vec![b'x', 0, 0, 6, b'z'],
+            end: vec![b'x', 0, 0, 8, b'a'],
+        };
+        decode_cop_range(&mut r_cross, ks, KeyMode::Txn).unwrap();
+        assert!(r_cross.start.is_empty());
+        assert!(r_cross.end.is_empty());
+
+        let mut r_oob_after = coprocessor::KeyRange {
+            start: vec![b'x', 0, 0, 8, b'a'],
+            end: vec![b'x', 0, 0, 9],
+        };
+        assert!(decode_cop_range(&mut r_oob_after, ks, KeyMode::Txn).is_err());
+
+        let mut r_oob_before = coprocessor::KeyRange {
+            start: vec![b'x', 0, 0, 5],
+            end: prefix.to_vec(),
+        };
+        assert!(decode_cop_range(&mut r_oob_before, ks, KeyMode::Txn).is_err());
+
+        // 3. decode_lock_info_checked: normal + SharedLock wrapper + out-of-bound error.
+        let mut lock = kvrpcpb::LockInfo {
+            key: [prefix.as_slice(), b"k1"].concat(),
+            primary_lock: vec![],
+            lock_type: kvrpcpb::Op::SharedLock as i32,
+            shared_lock_infos: vec![kvrpcpb::LockInfo {
+                key: [prefix.as_slice(), b"k1"].concat(),
+                primary_lock: [prefix.as_slice(), b"p1"].concat(),
+                secondaries: vec![[prefix.as_slice(), b"s1"].concat()],
+                lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        decode_lock_info_checked(&mut lock, ks, KeyMode::Txn).unwrap();
+        assert_eq!(lock.key, b"k1");
+        assert!(lock.primary_lock.is_empty());
+        assert_eq!(lock.shared_lock_infos[0].key, b"k1");
+        assert_eq!(lock.shared_lock_infos[0].primary_lock, b"p1");
+        assert_eq!(lock.shared_lock_infos[0].secondaries, vec![b"s1".to_vec()]);
+
+        let mut bad_lock = kvrpcpb::LockInfo {
+            key: vec![b'x', 0, 0, 9, b'k'],
+            ..Default::default()
+        };
+        assert!(decode_lock_info_checked(&mut bad_lock, ks, KeyMode::Txn).is_err());
+
+        // 4. decode_region_error_checked: KeyNotInRegion & EpochNotMatch (filtering OOB regions).
+        let mut reg_err = errorpb::Error {
+            key_not_in_region: Some(errorpb::KeyNotInRegion {
+                key: [prefix.as_slice(), b"k1"].concat(),
+                start_key: encode_bytes(&[prefix.as_slice(), b"a"].concat()),
+                end_key: encode_bytes(&[end_prefix.as_slice(), b"z"].concat()),
+                ..Default::default()
+            }),
+            epoch_not_match: Some(errorpb::EpochNotMatch {
+                current_regions: vec![
+                    metapb::Region {
+                        id: 1,
+                        start_key: encode_bytes(&[b'x', 0, 0, 6, b'a']),
+                        end_key: encode_bytes(&[prefix.as_slice(), b"m"].concat()),
+                        ..Default::default()
+                    },
+                    metapb::Region {
+                        id: 2,
+                        start_key: encode_bytes(&[b'x', 0, 0, 8, b'a']),
+                        end_key: encode_bytes(&[b'x', 0, 0, 9]),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        decode_region_error_checked(&mut reg_err, ks, KeyMode::Txn).unwrap();
+        let knr = reg_err.key_not_in_region.unwrap();
+        assert_eq!(knr.key, b"k1");
+        assert_eq!(knr.start_key, b"a");
+        assert!(
+            knr.end_key.is_empty(),
+            "cross-keyspace end must clamp to []"
+        );
+        let enm = reg_err.epoch_not_match.unwrap();
+        assert_eq!(enm.current_regions.len(), 1);
+        assert_eq!(enm.current_regions[0].id, 1);
+        assert!(enm.current_regions[0].start_key.is_empty());
+        assert_eq!(enm.current_regions[0].end_key, b"m");
+
+        // 5. Disable and ApiV2NoPrefix are pass-throughs.
+        for passthrough in [Keyspace::Disable, Keyspace::ApiV2NoPrefix] {
+            let mut r = coprocessor::KeyRange {
+                start: b"a".to_vec(),
+                end: vec![],
+            };
+            encode_cop_range(&mut r, passthrough, KeyMode::Txn);
+            assert_eq!(r.start, b"a");
+            assert!(r.end.is_empty());
+            decode_cop_range(&mut r, passthrough, KeyMode::Txn).unwrap();
+            assert_eq!(r.start, b"a");
+            assert!(r.end.is_empty());
+        }
     }
 }
