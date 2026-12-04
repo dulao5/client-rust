@@ -15,10 +15,10 @@ This document summarizes the Group 8 (`dulao5/tidb-rs#598` / `#43`) closed-set p
 
 ## 2. Filed Issues & Known Differences
 
-- **`#109` (P0, correctness/availability — `scan_reverse` multi-region bug, `retryable_scan` failover/backoff, `start < end` pre-guards)**:
-  - `RawClient::scan_reverse` and `scan_keys_reverse` (`src/raw/client.rs:532, 589, 754-856`) initialize `current_key = start_key` (lower bound), route via `region_for_key(&start_key)` instead of `region_for_end_key(&end_key)`, and advance to `region.end_key()` instead of stepping backward to `region.start_key()`, breaking multi-region ordering/completeness and open-ended `Keyspace::Disable` reverse scans.
-  - `retryable_scan` bypasses `RetryableMultiRegion`, aborts on the first gRPC error with 0 retries/failover, hardcodes `DEFAULT_STORE_BACKOFF` ignoring `self.backoff`, and charges `BackoffType::RegionMiss` for all unhandled region errors.
-  - Both `scan_inner` and `delete_range` omit Go's `end.is_empty() || start < end` pre-guard.
+- **`#109` (P0, correctness/availability — `scan_reverse` multi-region bug, `retryable_scan` failover/backoff, `start < end` pre-guards, resolved)**:
+  - `RawClient::scan_inner` & `retryable_scan` (`src/raw/client.rs`) now route reverse scans via `region_for_end_key(&end_key)` and step backward via `region.start_key()` (stopping on empty or `<= start_key`), preserving global descending order and early limit termination across multiple regions (both bounded and open-ended, V1 and API v2).
+  - `retryable_scan` now uses `self.backoff.clone()` (not hardcoded `DEFAULT_STORE_BACKOFF`), retries transient gRPC errors with store-liveness check + cache invalidation + `BackoffType::TikvRpc` + `is_retry_request = true`, handles `EpochNotMatch` via `plan::on_region_epoch_not_match`, and routes all other region errors through `metrics::backoff_type_for_region_error` (failing fast on terminal region errors).
+  - Both `scan_inner` and `delete_range` enforce Go's `is_empty_range` (`end.is_some_and(|e| !e.is_empty() && start >= e)`) pre-guard before dispatching any RPC.
 - **`#110` (P1, correctness/availability — `batch_put_with_ttl` `ttls` panic/truncation, `APIVersion::V1ttl`, atomic-mode parity)**:
   - `new_raw_batch_put_request` (`src/raw/lowering.rs:55-56`) calls `ttls.take(pairs.len())` + `assert_eq!`, panicking on short/empty `ttls` and silently truncating extra entries (Go accepts empty `ttls`, returns an error on length mismatch, and sets legacy scalar `req.ttl = ttls[0]`).
   - `Config` lacks `WithAPIVersion` / `APIVersion::V1ttl` support (`Keyspace::api_version()` derives V1/V2 solely from `Config::keyspace`).
