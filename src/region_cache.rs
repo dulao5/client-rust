@@ -60,6 +60,7 @@ pub(crate) struct BatchLoadOptions {
     // go: client-go locate.WithNeedRegionHasLeaderPeer L2
     /// Whether regions without an active leader must be filtered out (`WithNeedRegionHasLeaderPeer`).
     pub(crate) need_leader: bool,
+    // go: pd/client opt.WithBuckets L3
     // go: client-go locate.WithNeedBuckets L3
     /// Whether to ask PD to attach region bucket metadata (`WithNeedBuckets`).
     pub(crate) need_buckets: bool,

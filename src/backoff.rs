@@ -17,6 +17,7 @@ pub const DEFAULT_STORE_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 1000, 1
 pub const OPTIMISTIC_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
 pub const PESSIMISTIC_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
 
+// go: pd/client retry.InitialBackoffer L3
 /// When a request is retried, we can backoff for some time to avoid saturating the network.
 ///
 /// `Backoff` is an object which determines how long to wait for.

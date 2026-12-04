@@ -12,7 +12,7 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 
 ### 1.1 Go `pd/client` behavior
 
-- `pd/client/servicediscovery/service_discovery.go` (`Init`, `ScheduleCheckMemberChanged`, `updateMember`, `switchLeader`):
+- `pd/client/servicediscovery/pd_service_discovery.go` (`Init`, `ScheduleCheckMemberChanged`, `updateMember`, `switchLeader`):
   - Connects to configured PD endpoints, queries `GetMembers` to discover cluster ID, current leader client URLs, and member list, and periodically refreshes membership (`checkMembershipCh`, ~1 min interval) to follow leader switches without waiting for an RPC error.
   - On unary RPC errors (`GetRegion`, `GetPrevRegion`, `GetRegionByID`, `ScanRegions`, `BatchScanRegions`, `GetStore`, `GetAllStores`, `UpdateGcSafePoint`), triggers leader rediscovery/reconnect and retries within the caller's context/retry budget.
   - Fast-fails `BatchScanRegions` on `codes.Unimplemented` without reconnecting so callers fall back to `ScanRegions`.
@@ -20,8 +20,8 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 ### 1.2 `client-rust` implementation
 
 - `src/pd/cluster.rs` (`Connection`, `Cluster`), `src/pd/retry.rs` (`RetryClient`, `RetryClientTrait`):
-  - `RetryClient::connect` / `connect_with_retry` discovers the PD cluster ID and leader via `GetMembers`, establishes a `tonic::transport::Channel` with keepalive and security settings, and spawns a background membership-watcher loop (`ScheduleCheckMemberChanged` equivalent) that detects PD leader changes proactively and triggers `reconnect()`.
-  - Unary RPC helpers wrap calls in `retry_call` (with `reconnect` on transport/leader errors and `pd_client_cmd_handle_cmds_duration_seconds` metrics).
+  - `RetryClient::connect` / `connect_with_retry` discovers the PD cluster ID and leader via `GetMembers`, establishes a `tonic::transport::Channel` with keepalive and security settings, and performs coalesced synchronous `reconnect()` on RPC failures (no background periodic membership-watcher loop is spawned).
+  - Unary RPC helpers wrap calls in `retry_core!` (with `reconnect` on transport/leader errors and `pd_client_cmd_handle_cmds_duration_seconds` metrics).
   - `RetryClient::batch_scan_regions` short-circuits immediately on `Error::Unimplemented` or `tonic::Code::Unimplemented` without sleeping or reconnecting.
   - `RetryClient::update_safepoint` wraps PD `UpdateGCSafePoint`.
 
@@ -39,7 +39,7 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 ### 2.2 `client-rust` implementation
 
 - `src/pd/timestamp.rs` (`TimestampOracle`):
-  - Uses a bounded mpsc channel (`MAX_PENDING_COUNT = 65536`) drained in batches up to `MAX_BATCH_SIZE = 64` onto a bidirectional `PdClient::tso` gRPC stream, distributing monotonic logical timestamps to each caller's `oneshot::Sender<Timestamp>`.
+  - Drains concurrent TSO waiters in batches up to `MAX_BATCH_SIZE = 64` onto a bidirectional `PdClient::tso` gRPC stream, distributing monotonic logical timestamps to each caller's `oneshot::Sender<Timestamp>` (note: the mpsc channel is currently allocated with capacity `MAX_BATCH_SIZE = 64` rather than the documented `MAX_PENDING_COUNT = 65536`; tracked in `#87`).
   - Enforces `TSO_BATCH_DEADLINE = 3s` per in-flight batch (`dispatcher.go:324` parity) and reconnects the TSO stream up to `MAX_STREAM_FAILURES = 3` times with exponential backoff (`10ms..1s`) before failing the oracle so `RetryClient` reconnects to a new PD leader.
   - Enforces a `TSO_WAIT_LIMIT = 15s` upper backstop on `get_timestamp` so callers never hang indefinitely even without an external statement deadline.
   - Logs TSO requests exceeding `SLOW_TSO_THRESHOLD = 30ms` and records `pd_client_cmd_handle_cmds_duration_seconds{type="tso"}`.
@@ -78,14 +78,35 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 3. **PD microservice / independent TSO service discovery**: `client-rust` connects to monolithic PD leader endpoints (`GetMembers`); PD microservice split (dedicated TSO / Scheduling keyspace-group service discovery) is not ported.
 4. **Follower-handle region reads from PD**: `client-rust` routes region queries to the PD leader (`allow_follower_handle` is not set).
 
+### 5.1 Group 4 Closed-Set Parity Audit (`dulao5/tidb-rs#598`, all 106 TiDB-called `pd-client` functions)
+
+Line-by-line audit of all **106** TiDB-called functions across all 10 `pd/client` packages (`21 mapped` [`1 L1 / 14 L2 / 6 L3`], `77 gap` [`0 P0 / 24 P1 / 53 P2`], `8 X`; **21.4% overall**, **51.7%** on core gRPC `pd-client/.`) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv` (**0 P0 gaps**).
+
+- **Filed P1 issues**:
+  - **`#87` (P1, availability/performance — PD gRPC client bugs & diffs)**:
+    - `Connection::connect` (`src/pd/cluster.rs:351-352`) creates `PdClient::new` / `KeyspaceClient::new` without `.max_decoding_message_size(...)`, leaving PD RPCs at tonic's 4 MiB default instead of `Config::grpc_max_decoding_message_size`.
+    - `TimestampOracle::new` (`src/pd/timestamp.rs:83`) allocates `mpsc::channel(MAX_BATCH_SIZE)` (64) instead of `MAX_PENDING_COUNT = 65536`.
+    - `PdMessage::send` (`src/pd/cluster.rs:509`) turns PD `header.error` into `Error::InternalError`, which `Error::is_pd_rpc_error()` ignores, bypassing `RegionCache::retry_pd_rpc` `BoPDRPC` retries.
+    - `metrics::tso_wait` (`PdCmd::Wait` / `TsoAsyncWait`) is defined (`src/metrics.rs:960`) but never called; `UpdateGCSafePoint` returns `Result<bool>` instead of `u64` new safe point; `GetStore` returns `Ok(store)` for `NodeState::Removed` instead of `Ok(None)`.
+  - **`#88` (P1, availability — PD Region-Meta Circuit Breaker)**: `circuitbreaker.{NewCircuitBreaker, CircuitBreaker.ChangeSettings, FromContext, WithCircuitBreaker}` are absent (blocks PD overload fast-fail and `tidb-rs` `ChangePDMetadataCircuitBreakerErrorRateThresholdRatio` hook).
+  - **`#89` (P1, availability/correctness — `pd/client/http` client, 13 P1 funcs)**: `client-rust` currently implements `0 / 48` `pd/client/http` functions (`reqwest` in `Cargo.toml` is dev-only):
+    - Bootstrap, TLS & lifecycle (4 P1, 4 P2): `NewClientWithServiceDiscovery`, `NewClient`, `WithTLSConfig`, `Close`.
+    - HTTP Region inspection & dedup (6 P1): `GetRegionByID`, `GetRegionByKey`, `GetRegions`, `GetRegionsByKeyRange`, `GetRegionsByStoreID`, `RegionsInfo.Merge` (`TIKV_REGION_STATUS`, `TIKV_REGION_PEERS`, `SHOW TABLE ... REGIONS`, `ADD INDEX`).
+    - Store & region-status stats (3 P1): `GetStores`, `GetStore`, `GetRegionStatusByKeyRange` (`TIKV_STORE_STATUS`, `TABLE_STORAGE_STATS`, `ANALYZE`, `ADD INDEX` / `IMPORT INTO` disk check).
+    - Remaining 33 P2 + 2 X HTTP functions cover SafeTS HTTP shortcut (`GetMinResolvedTSByStoresIDs`, covered via gRPC fallback), placement rules/groups & region labels (14 funcs: 12 P2, 2 X), and schedulers/affinity/diagnostics (16 P2).
+- **Cross-referenced existing P1 issues**:
+  - **`#80`**: `client.GetExternalTimestamp`, `client.SetExternalTimestamp`.
+  - **`#83`**: `resource_group/controller` (`NewResourceGroupController`, `Start`, `OnRequestWait`, `OnResponseWait`, `IsBackgroundRequest`).
+- **Additional `L2`/`L3` & `P2` notes**: `Config::default().timeout` is `2 s` (vs Go `3 s`; `tidb-rs` overrides via `pd_server_timeout`); `PdRpcClient` relies on RAII `Drop` rather than explicit `Close()`; `GetAllMembers`, `GetServiceDiscovery`, `UpdateOption`, `StoreGlobalConfig`, `UpdateServiceGCSafePoint`, `ScatterRegions`, `GetOperator`, `WithForwardingOption`, `WithExcludeTombstone`, and ResourceManager CRUD (`List`/`Get`/`Add`/`Modify`/`DeleteResourceGroup`) are tracked as `P2` gaps.
+
 ---
 
 ## 6. Traceability Matrix
 
 | Go Symbol (`pd/client` `85a975a5ca78` / `client-go` `c3b50791b9fb`) | Go Location | `client-rust` Location | Fidelity | Notes |
 |---|---|---|---|---|
-| `servicediscovery.pdServiceDiscovery.Init` | `pd/client/servicediscovery/service_discovery.go` | `src/pd/retry.rs` `RetryClient::connect`, `connect_with_retry` | L2 | `GetMembers` bootstrap + retry |
-| `servicediscovery.pdServiceDiscovery.ScheduleCheckMemberChanged` | `pd/client/servicediscovery/service_discovery.go` | `src/pd/retry.rs` member watcher loop | L2 | Background leader-change detection & reconnect |
+| `servicediscovery.pdServiceDiscovery.Init` | `pd/client/servicediscovery/pd_service_discovery.go` | `src/pd/retry.rs` `RetryClient::connect`, `connect_with_retry` | L2 | `GetMembers` bootstrap + retry |
+| `servicediscovery.pdServiceDiscovery.ScheduleCheckMemberChanged` | `pd/client/servicediscovery/pd_service_discovery.go` | `src/pd/retry.rs` `RetryClient::reconnect` | L2 | Coalesced synchronous reconnect on RPC failure (no background watcher loop) |
 | `tso.tsoDispatcher` (`processRequests`, `deadlineWatcher`) | `pd/client/clients/tso/dispatcher.go:324` | `src/pd/timestamp.rs` `TimestampOracle` | L2 | Batched `Tso` stream, `3s` batch deadline, `15s` wait backstop |
 | `pd.client.ScanRegions` / `BatchScanRegions` | `pd/client/client.go:994-1094` | `src/pd/cluster.rs`, `src/pd/retry.rs` `scan_regions`, `batch_scan_regions` | L2 | Fast-fail on `Unimplemented`; modern & legacy response decoding |
 | `pd.handleRegionsResponse` / `handleBatchRegionsResponse` | `pd/client/client.go` | `src/pd/retry.rs` `regions_from_scan_response`, `regions_from_batch_scan_response` | L2 | Normalizes zeroed `Peer { id: 0, store_id: 0 }` leaders to `None` |
