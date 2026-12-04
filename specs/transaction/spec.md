@@ -94,11 +94,47 @@ Line-by-line audit of all **88** functions in `client-go/txnkv/txnsnapshot` (71 
 
 ---
 
+## 3.2 Transaction Write Path (`txnkv/transaction`, Group 5 Closed-Set Audit `dulao5/tidb-rs#598`)
+
+Line-by-line audit of all **387** functions in `client-go/txnkv/transaction` (256 TiDB-called; **80 mapped** [`2 L1 / 49 L2 / 29 L3`], **78 gap** [`1 P0 / 20 P1 / 57 P2`], **229 X**; **50.6% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P0/P1 gaps and mapped-pair bugs on `Transaction`, `Committer`, `Buffer`, and write requests:
+
+- **`#91` (P0, correctness — `Op::CheckNotExists` & `stripNoNeedCommitKeys`)**:
+  - `Buffer::delete` converting optimistic `Insert` -> `CheckNotExist` leaves stale `primary_key` pointing at `CheckNotExist` (`src/transaction/buffer.rs:258-264`).
+  - `Committer::prewrite` includes `Op::CheckNotExists` in async-commit `secondaries`, and `Committer` never strips `Op::CheckNotExists` before `Commit` (`twoPhaseCommitter.stripNoNeedCommitKeys`, P0 gap), causing `TxnLockNotFound` on 2PC and broken async-commit secondary recovery.
+  - Empty-mutation `Transaction::commit()` returns `Ok(None)` early without transitioning `status` from `StartedCommit` to `Committed`.
+- **`#92` (P0 atomicity / P1 availability — primary-first `BatchRollback` & automatic `cleanup()`)**:
+  - `Committer::rollback` dispatches `BatchRollback` concurrently across all regions (and wraps in `resolve_lock`) rather than cleaning `primaryBatch` synchronously first and aborting on primary `Committed`, creating a split-commit hazard if rolled back from `StartedCommit`.
+  - `Committer::commit` returns `Err` on determinate commit failures without spawning background `twoPhaseCommitter.cleanup`, stranding partial prewrite locks until TTL expiry.
+  - `BatchRollbackRequest`, `PessimisticRollbackRequest`, and `PessimisticLockRequest` omit `16 KiB` `Batchable` chunking; `PessimisticRollback` also wraps in `resolve_lock`/`extract_error`.
+- **`#93` (P0/P1, correctness — `pessimistic_lock` TTL, re-lock rollback & dedup, `SharedLock` expansion, `keyMayBeLocked`)**:
+  - `Transaction::pessimistic_lock` passes constant `MAX_TTL` (`20s`) without `start_instant.elapsed()`, creating already-expired locks in transactions open >20s.
+  - Missing already-locked `Buffer` filtering and `deduplicateKeys` causes partial multi-region re-lock failures to roll back valid prior locks and leave stale `primary_key` (panicking `commit()`).
+  - `PlanBuilder::resolve_lock` runs with `PrewriteLockMode::None`, skipping `shared_lock_infos` expansion and failing `reject_shared_locks` on TiDB v8.5.8 FK shared locks.
+  - Only `success_keys` are rolled back on `PessimisticLockError`, leaking locks on timeout/undetermined shards (`keyMayBeLocked`); `pessimistic_lock` also advances `for_update_ts` on failure and omits primary-first ordering.
+- **`#94` (P1, correctness/availability — `LockCtx` `WaitTimeout`/`MaxExecutionDeadline`, `hashInKeys`, `WakeUpModeForceLock`)**:
+  - `new_pessimistic_lock_request` hardcodes `wait_timeout = 0`, `is_first_lock = false`, and `min_commit_ts = 0`, omitting `calculateEffectiveWaitTime`, `checkMaxExecutionTimeExceeded`, `CheckExistence` (`skipRetrievingValue`), `LockOnlyIfExists`, `InShareMode`, `CallerStartTS = 0` on pessimistic lock resolution, `skipResolveThresholdMs`, single-statement deadlock retry (`hashInKeys`), and fair locking (`WakeUpModeForceLock` / `handlePessimisticLockResponseForceLockMode`).
+- **`#95` (P1, availability — auto-heartbeat lifecycle & error handling)**:
+  - `Transaction::start_auto_heartbeat` omits `.extract_error()` (ignoring TiKV `KeyError` / `stopHeartBeat`), exits on the first transient RPC error instead of `maxConsecutiveFailure = 10`, lacks a close/cancellation channel (`ttlManager.close`, sleeping full `10s` post-commit and leaking on failed `commit()`), and omits `MaxTxnTTL` / `LockExpired`, PD-TSO physical uptime, `min_commit_ts`, and `ttlManager.reset`.
+- **`#96` (P1, correctness — `AssertionLevel`, `KVFilter`, & `PrewriteRequest::apply_shard` `pessimistic_actions` slicing)**:
+  - Omits `AssertionLevel`, per-mutation `Assertion` / `NeedConstraintCheckInPrewrite`, `checkAssertionByPessimisticLockResults`, `checkSchemaOnAssertionFail`, `AssertionFailed` error deprioritization, `KVFilter`, and slicing `pessimistic_actions` inside `PrewriteRequest::apply_shard`.
+- **`#97` (P1, availability/ops — write-path `Context` fields & `preSplitRegion`)**:
+  - `TransactionOptions` drops `priority`, `request_source`, `resource_group_tag`, and `resource_group_name` on all write/lock/rollback/heartbeat RPCs, lacks `disk_full_opt` (`SetDiskFullOpt`), `txn_source` (`SetTxnSource`), and `MaxWriteExecutionTime`, and omits `preSplitRegion` for large single-region batches (building on `#85`).
+- **`#98` (P1, correctness — `KVTxn.GetMemBuffer`)**: `Transaction::buffer` is crate-private and omits statement-level `Staging`/`Release`/`Cleanup` savepoints and `KeyFlags`/`Len`/`Size` inspection.
+- **Cross-referenced existing issues**: `#69` (`KVTxn.SetVars`, `actionPrewrite.isInterruptible`, `actionPessimisticLock.isInterruptible`), `#73` (`BoTxnLock`), `#83` (`RPCInterceptor` / RU throttling), `#85` (`SplitRegion`).
+- **Additional `L2`/`L3` transaction write-path differences**:
+  - `new_prewrite_request` hardcodes `txn_size = u64::MAX` (disabling `ResolveLockLite`), `calculateMaxCommitTS` preserves `start_version` logical bits in `current_ts`, `TransactionOptions::default()` defaults to Pessimistic (vs Go Optimistic) and options are immutable post-begin.
+  - `commit_primary` commits only `primary_key` synchronously (not co-located primary-region secondaries), `commit_secondary` uses `DEFAULT_REGION_BACKOFF` instead of `CommitSecondaryMaxBackoff` (`41s`), and `RetryableMultiRegion` uses fixed `MULTI_REGION_CONCURRENCY = 16` without cancelling sibling prewrite tasks on error.
+  - `Prewrite` `DiskFull` uses `BackoffType::DiskFull` inside `DEFAULT_REGION_BACKOFF` instead of `20s` `BoTiKVDiskFull` followed by abort; `ResolveLock` prioritizes `KeyError.locked` over `AlreadyExist` without `HasPresumeKeyNotExists` validation.
+  - `Transaction::put`/`delete`/`batch_mutate` eagerly acquire pessimistic locks inline, allow empty `vec![]` values, and `Buffer::get_write_size()` omits `Locked`/`CheckNotExist` key sizes (`calc_txn_lock_ttl` uses strict `> 16 KiB`).
+  - `Transaction::scanner` rejects reverse ranges (`scan_reverse` buffers in memory), `Buffer::batch_get_or_else` invokes the fetch closure even when `undetermined_keys` is empty, and 2PC counters/histograms (`tidb_tikvclient_txn_regions_num`, `CommitDetails`) are omitted (`P2`).
+
+---
+
 ## 4. Traceability Matrix
 
 | `client-go` Symbol | `client-go` Location (`c3b50791b9fb`) | `client-rust` Location | Fidelity | Notes |
 |---|---|---|---|---|
-| `transaction.KVTxn.SetSchemaLeaseChecker` | `txnkv/transaction/txn.go:1182` | `src/transaction/transaction.rs` `Transaction::set_schema_validator` | L2 | Registers `SchemaValidator` callback (`#59`) |
+| `transaction.KVTxn.SetSchemaLeaseChecker` | `txnkv/transaction/txn.go:317` | `src/transaction/transaction.rs` `Transaction::set_schema_validator` | L2 | Registers `SchemaValidator` callback (`#59`) |
 | `transaction.twoPhaseCommitter.checkSchemaValid` | `txnkv/transaction/2pc.go:2091-2110` | `src/transaction/transaction.rs` `Committer::check_schema_valid` | L2 | Failpoint `fail-check-schema-valid`; invoked before async/1PC prewrite and before 2PC primary commit |
 | `transaction.twoPhaseCommitter.calculateMaxCommitTS` | `txnkv/transaction/2pc.go:2112-2132` | `src/transaction/transaction.rs` `Committer::commit` | L2 | Computes `current_ts`, checks schema, adds `ASYNC_COMMIT_SAFE_WINDOW_MS` (2 s) |
 | `transaction.twoPhaseCommitter.execute` | `txnkv/transaction/2pc.go:1730-1990` | `src/transaction/transaction.rs` `Committer::commit` | L2 | Pre-prewrite TSO, 1PC/async fallback, 2PC primary commit, async secondary commit |

@@ -123,6 +123,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
+    // go: client-go transaction.NewTiKVTxn L2
     pub(crate) fn new(
         timestamp: Timestamp,
         rpc: Arc<PdC>,
@@ -170,7 +171,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     /// Install a pre-commit schema-validity validator (`client-go` `KVTxn.SetSchemaLeaseChecker`,
-    /// `txnkv/transaction/txn.go:1182`, `2pc.go:1933-1938, 2091-2120`).
+    /// `txnkv/transaction/txn.go:317`, `2pc.go:1933-1938, 2091-2120`).
     ///
     /// Called with `current_ts` before prewrite when async commit or 1PC is enabled, and with
     /// `commit_ts` before committing the primary key in normal 2PC (including fallback paths).
@@ -187,6 +188,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.schema_validator = None;
     }
 
+    // go: client-go transaction.KVTxn.Get L2
     /// Create a new 'get' request
     ///
     /// Once resolved this request will result in the fetching of the value associated with the
@@ -316,6 +318,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(self.get(key).await?.is_some())
     }
 
+    // go: client-go transaction.KVTxn.BatchGet L2
     // go: client-go txnsnapshot.KVSnapshot.BatchGetWithTier L3
     /// Create a new 'batch get' request.
     ///
@@ -365,6 +368,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
         // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
         // through the snapshot's `ClientHelper`.
+        // go: client-go transaction.NewBufferBatchGetter L3
         self.buffer
             .batch_get_or_else(keys, move |keys| async move {
                 // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
@@ -519,6 +523,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .map(KvPair::into_key))
     }
 
+    // go: client-go transaction.KVTxn.IterReverse L3
     /// Create a 'scan_reverse' request.
     ///
     /// Similar to [`scan`](Transaction::scan), but scans in the reverse direction.
@@ -564,6 +569,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         KVScanner::from_transaction(self, range, options)
     }
 
+    // go: client-go transaction.KVTxn.Set L2
     /// Sets the value associated with the given key.
     ///
     /// # Examples
@@ -629,6 +635,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    // go: client-go transaction.KVTxn.Delete L2
     /// Deletes the given key and its value from the database.
     ///
     /// Deleting a non-existent key will not result in an error.
@@ -702,6 +709,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    // go: client-go transaction.KVTxn.LockKeys L2
     /// Lock the given keys without mutating their values.
     ///
     /// In optimistic mode, write conflicts are not checked until commit.
@@ -748,6 +756,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    // go: client-go transaction.KVTxn.Commit L2
     /// Commits the actions of the transaction. On success, we return the commit timestamp (or
     /// `None` if there was nothing to commit).
     ///
@@ -816,6 +825,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         res
     }
 
+    // go: client-go transaction.KVTxn.Rollback L2
     /// Rollback the transaction.
     ///
     /// If it succeeds, all mutations made by this transaction will be discarded.
@@ -878,6 +888,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         res
     }
 
+    // go: client-go transaction.KVTxn.StartTS L1
     /// Get the start timestamp of this transaction.
     pub fn start_timestamp(&self) -> Timestamp {
         self.timestamp.clone()
@@ -896,6 +907,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         &self.options.replica_read
     }
 
+    // go: client-go transaction.sendTxnHeartBeat L3
     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
     ///
     /// Returns the TTL set on the transaction's locks by TiKV.
@@ -970,6 +982,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             .map(move |pairs| pairs.map(move |pair| pair.truncate_keyspace(keyspace)))
     }
 
+    // go: client-go transaction.KVTxn.lockKeys L2
+    // go: client-go transaction.actionPessimisticLock.handleSingleBatch L3
+    // go: client-go transaction.twoPhaseCommitter.pessimisticLockMutations L3
     /// Pessimistically lock the keys, and optionally retrieve corresponding values.
     /// If a key does not exist, the corresponding pair will not appear in the result.
     ///
@@ -1003,6 +1018,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let first_key = keys[0].clone().key();
         // we do not set the primary key here, because pessimistic lock request
         // can fail, in which case the keys may not be part of the transaction.
+        // go: client-go transaction.KVTxn.selectPrimaryForPessimisticLock L3
         let primary_lock = self
             .buffer
             .get_primary_key()
@@ -1050,6 +1066,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             }
         } else {
             // primary key will be set here if needed
+            // go: client-go transaction.KVTxn.resetPrimary L3
             self.buffer.primary_key_or(&first_key);
 
             self.start_auto_heartbeat().await;
@@ -1062,6 +1079,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
     }
 
+    // go: client-go transaction.KVTxn.asyncPessimisticRollback L2
+    // go: client-go transaction.actionPessimisticRollback.handleSingleBatch L2
+    // go: client-go transaction.twoPhaseCommitter.pessimisticRollbackMutations L2
     /// Rollback pessimistic lock
     async fn pessimistic_lock_rollback(
         &mut self,
@@ -1102,6 +1122,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    // go: client-go transaction.KVTxn.Valid L2
     /// Checks if the transaction can perform arbitrary operations.
     async fn check_allow_operation(&self) -> Result<()> {
         match self.get_status() {
@@ -1118,6 +1139,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         matches!(self.options.kind, TransactionKind::Pessimistic(_))
     }
 
+    // go: client-go transaction.ttlManager.run L2
     async fn start_auto_heartbeat(&mut self) {
         if !self.options.heartbeat_option.is_auto_heartbeat() || self.is_heartbeat_started {
             return;
@@ -1144,6 +1166,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             "starting auto-heartbeat"
         );
 
+        // go: client-go transaction.keepAlive L3
         let heartbeat_task = async move {
             loop {
                 tokio::time::sleep(heartbeat_interval).await;
@@ -1173,6 +1196,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         };
 
         let start_ts_for_log = self.timestamp.version();
+        // go: client-go transaction.KVTxn.spawn L3
         tokio::spawn(async move {
             if let Err(err) = heartbeat_task.await {
                 error!(
@@ -1188,6 +1212,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.status.load(atomic::Ordering::Acquire).into()
     }
 
+    // go: client-go transaction.KVTxn.close L3
     fn set_status(&self, status: TransactionStatus) {
         self.status.store(status as u8, atomic::Ordering::Release);
     }
@@ -1551,6 +1576,7 @@ impl TransactionOptions {
         }
     }
 
+    // go: client-go transaction.KVTxn.SetPessimistic L3
     /// Default options for a pessimistic transaction.
     pub fn new_pessimistic() -> TransactionOptions {
         TransactionOptions {
@@ -1573,6 +1599,8 @@ impl TransactionOptions {
         }
     }
 
+    // go: client-go transaction.KVTxn.SetEnableAsyncCommit L2
+    // go: client-go transaction.twoPhaseCommitter.checkAsyncCommit L3
     /// Try to use async commit.
     #[must_use]
     pub fn use_async_commit(mut self) -> TransactionOptions {
@@ -1580,6 +1608,8 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go transaction.KVTxn.SetEnable1PC L2
+    // go: client-go transaction.twoPhaseCommitter.checkOnePC L3
     /// Try to use 1pc.
     #[must_use]
     pub fn try_one_pc(mut self) -> TransactionOptions {
@@ -1627,6 +1657,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go transaction.KVTxn.SetPriority L2
     // go: client-go txnsnapshot.KVSnapshot.SetPriority L2
     /// Set TiKV `Context.priority` for this transaction's reads (`get`, `batch_get`, `scan`,
     /// `scanner`). `None` leaves the default priority (`Normal`, or `High` for `u64::MAX` gets).
@@ -1648,6 +1679,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go transaction.KVTxn.SetRequestSourceType L3
     /// Set TiKV `Context.request_source` for this transaction's reads (`get`, `batch_get`, `scan`,
     /// `scanner`), e.g. `"internal_meta"`. `None` or empty leaves it unset.
     #[must_use]
@@ -1674,6 +1706,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go transaction.KVTxn.SetResourceGroupTag L2
     // go: client-go txnsnapshot.KVSnapshot.SetResourceGroupTag L2
     /// Set TiKV `Context.resource_group_tag` for this transaction's reads (`get`, `batch_get`,
     /// `scan`, `scanner`).
@@ -1683,6 +1716,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go transaction.KVTxn.SetResourceGroupName L2
     // go: client-go txnsnapshot.KVSnapshot.SetResourceGroupName L2
     /// Set TiKV `Context.resource_control_context.resource_group_name` for this transaction's
     /// reads (`get`, `batch_get`, `scan`, `scanner`).
@@ -1729,6 +1763,7 @@ impl TransactionOptions {
     }
 
     // Returns true if these options describe a pessimistic transaction.
+    // go: client-go transaction.KVTxn.IsPessimistic L2
     pub fn is_pessimistic(&self) -> bool {
         match self.kind {
             TransactionKind::Pessimistic(_) => true,
@@ -1789,6 +1824,7 @@ impl std::fmt::Display for CommitTsExpiredHex<'_> {
     }
 }
 
+// go: client-go transaction.newTwoPhaseCommitter L2
 /// A struct wrapping the details of two-phase commit protocol (2PC).
 ///
 /// The two phases are `prewrite` and `commit`.
@@ -1836,7 +1872,7 @@ impl<PdC: PdClient> Committer<PdC> {
     async fn commit(mut self) -> Result<Option<Timestamp>> {
         debug!(start_ts = self.start_version.version(); "committing (2pc)");
 
-        // go: client-go transaction.twoPhaseCommitter.execute L1
+        // go: client-go transaction.twoPhaseCommitter.execute L2
         // Every prewrite sets `min_commit_ts >= max(start_ts, for_update_ts) + 1`
         // (`prewrite.go:121-125`). When async commit or 1PC may calculate `commit_ts` on TiKV,
         // additionally fetch a fresh PD TSO before prewrite starts so `min_commit_ts > latest_ts`
@@ -1852,9 +1888,13 @@ impl<PdC: PdClient> Committer<PdC> {
             .version()
             .max(for_update_ts)
             .saturating_add(1);
+        // go: client-go transaction.twoPhaseCommitter.isAsyncCommit L2
+        // go: client-go transaction.twoPhaseCommitter.isOnePC L2
         let (min_commit_ts, max_commit_ts) = if self.options.async_commit || self.options.try_one_pc
         {
+            // go: client-go transaction.KVTxn.GetTimestampForCommit L2
             let latest_ts = self.rpc.clone().get_timestamp().await?;
+            // go: client-go transaction.twoPhaseCommitter.calculateMaxCommitTS L2
             let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
             let min_commit_ts = latest_ts.version().saturating_add(1).max(min_floor);
             let current_ts = self
@@ -1914,9 +1954,11 @@ impl<PdC: PdClient> Committer<PdC> {
         let commit_ts = if self.options.async_commit {
             min_commit_ts.unwrap()
         } else {
+            // go: client-go transaction.twoPhaseCommitter.commitMutations L2
             match self.commit_primary_with_retry().await {
                 Ok(commit_ts) => commit_ts,
                 Err(e) => {
+                    // go: client-go transaction.twoPhaseCommitter.getUndeterminedErr L2
                     return if self.undetermined {
                         Err(Error::UndeterminedError(Box::new(e)))
                     } else {
@@ -1937,6 +1979,8 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(Some(commit_ts))
     }
 
+    // go: client-go transaction.twoPhaseCommitter.doActionOnMutations L2
+    // go: client-go transaction.twoPhaseCommitter.prewriteMutations L2
     async fn prewrite(
         &mut self,
         min_commit_ts: u64,
@@ -1969,6 +2013,7 @@ impl<PdC: PdClient> Committer<PdC> {
         request.use_async_commit = self.options.async_commit;
         request.try_one_pc = self.options.try_one_pc;
         if self.options.async_commit {
+            // go: client-go transaction.twoPhaseCommitter.asyncSecondaries L3
             request.secondaries = self
                 .mutations
                 .iter()
@@ -2028,7 +2073,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let plan = builder.merge(CollectError).extract_error().plan();
         let response = plan.execute().await?;
 
-        // go: client-go transaction.actionPrewrite.handleSingleBatch L1
+        // go: client-go transaction.actionPrewrite.handleSingleBatch L2
         if self.options.try_one_pc && response.len() == 1 {
             if response[0].one_pc_commit_ts != 0 {
                 return Ok(Timestamp::try_from_version(response[0].one_pc_commit_ts));
@@ -2044,7 +2089,9 @@ impl<PdC: PdClient> Committer<PdC> {
                 start_ts = self.start_version.version();
                 "1pc failed and falls back to normal 2pc commit procedure"
             );
+            // go: client-go transaction.twoPhaseCommitter.setOnePC L2
             self.options.try_one_pc = false;
+            // go: client-go transaction.twoPhaseCommitter.setAsyncCommit L2
             self.options.async_commit = false;
             return Ok(None);
         }
@@ -2073,6 +2120,9 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(min_commit_ts)
     }
 
+    // go: client-go transaction.actionCommit.handleSingleBatch L2
+    // go: client-go transaction.twoPhaseCommitter.commitTxn L2
+    // go: client-go transaction.twoPhaseCommitter.doActionOnGroupMutations L3
     /// Commits the primary key and returns the commit version
     async fn commit_primary(&mut self) -> Result<Timestamp> {
         debug!(start_ts = self.start_version.version(); "committing primary");
@@ -2124,6 +2174,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 // which is the SAFE direction — the caller verifies instead of assuming a clean
                 // outcome. Distinguishing per-layer error provenance is a precision improvement,
                 // not a safety fix, and is left as follow-up.
+                // go: client-go transaction.twoPhaseCommitter.setUndeterminedErr L2
                 if is_commit_outcome_unknown(e) {
                     self.undetermined = true;
                 }
@@ -2248,6 +2299,7 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(())
     }
 
+    // go: client-go transaction.twoPhaseCommitter.cleanupMutations L3
     /// Roll back the transaction.
     ///
     /// `prewritten` must be `true` when the transaction has already started
@@ -2285,6 +2337,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let keyspace = self.keyspace;
         match self.options.kind {
             TransactionKind::Pessimistic(for_update_ts) if !prewritten => {
+                // go: client-go transaction.KVTxn.rollbackPessimisticLocks L2
                 let req =
                     new_pessimistic_rollback_request(keys, start_version.clone(), for_update_ts);
                 let plan = PlanBuilder::new(rpc, keyspace, req)
@@ -2297,6 +2350,7 @@ impl<PdC: PdClient> Committer<PdC> {
             // Optimistic, or pessimistic after prewrite: BatchRollback clears
             // both pessimistic and 2PC locks by start_ts.
             _ => {
+                // go: client-go transaction.actionCleanup.handleSingleBatch L3
                 let req = new_batch_rollback_request(keys, start_version.clone());
                 let plan = PlanBuilder::new(rpc, keyspace, req)
                     .resolve_lock(start_version, lock_backoff, keyspace)
@@ -2309,6 +2363,7 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(())
     }
 
+    // go: client-go transaction.txnLockTTL L2
     fn calc_txn_lock_ttl(&mut self) -> u64 {
         let mut lock_ttl = DEFAULT_LOCK_TTL;
         if self.write_size > TXN_COMMIT_BATCH_SIZE {
@@ -4471,7 +4526,7 @@ mod tests {
         );
     }
 
-    // go: client-go transaction.actionPrewrite.handleSingleBatch L1
+    // go: client-go transaction.actionPrewrite.handleSingleBatch L2
     //
     // Verifies that:
     // 1. Single-region 1PC returning `one_pc_commit_ts == 0` (and `min_commit_ts == 0`) falls
@@ -4591,7 +4646,7 @@ mod tests {
         assert_eq!(ac_commit_calls.load(Ordering::SeqCst), 1);
     }
 
-    // go: client-go transaction.twoPhaseCommitter.execute L1
+    // go: client-go transaction.twoPhaseCommitter.execute L2
     #[tokio::test]
     async fn one_pc_and_async_commit_prewrite_sets_min_and_max_commit_ts() {
         use super::{TransactionKind, ASYNC_COMMIT_SAFE_WINDOW_MS, TS_LOGICAL_BITS};

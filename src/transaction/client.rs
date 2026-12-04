@@ -294,6 +294,7 @@ impl Client {
         self.pd.clone().get_timestamp_silent().await
     }
 
+    // go: client-go transaction.KVTxn.GetClusterID L3
     /// Return the PD cluster ID captured during handshake (0 extra RPCs).
     pub fn cluster_id(&self) -> u64 {
         self.pd.cluster_id()

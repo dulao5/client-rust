@@ -256,6 +256,7 @@ impl KvRequest for kvrpcpb::PrewriteRequest {
 impl Shardable for kvrpcpb::PrewriteRequest {
     type Shard = Vec<kvrpcpb::Mutation>;
 
+    // go: client-go transaction.twoPhaseCommitter.groupMutations L3
     fn shards(
         &self,
         pd_client: &Arc<impl PdClient>,
@@ -276,12 +277,13 @@ impl Shardable for kvrpcpb::PrewriteRequest {
             .boxed()
     }
 
-    // go: client-go transaction.actionPrewrite.buildPrewriteRequest L2
+    // go: client-go transaction.twoPhaseCommitter.buildPrewriteRequest L2
     fn apply_shard(&mut self, shard: Self::Shard) {
         let has_primary = shard.iter().any(|m| m.key == self.primary_lock);
 
         // Only enable 1PC when the entire transaction fits in this single shard (checked BEFORE
         // replacing `self.mutations` with `shard`, since `self.mutations.len()` is the total count).
+        // go: client-go transaction.twoPhaseCommitter.checkOnePCFallBack L3
         if self.try_one_pc && (!has_primary || shard.len() != self.mutations.len()) {
             self.try_one_pc = false;
         }
@@ -303,6 +305,7 @@ impl Shardable for kvrpcpb::PrewriteRequest {
 impl Batchable for kvrpcpb::PrewriteRequest {
     type Item = kvrpcpb::Mutation;
 
+    // go: client-go transaction.twoPhaseCommitter.keyValueSize L1
     fn item_size(item: &Self::Item) -> u64 {
         let mut size = item.key.len() as u64;
         size += item.value.len() as u64;
@@ -361,6 +364,7 @@ impl Shardable for kvrpcpb::CommitRequest {
 impl Batchable for kvrpcpb::CommitRequest {
     type Item = Vec<u8>;
 
+    // go: client-go transaction.twoPhaseCommitter.keySize L2
     fn item_size(item: &Self::Item) -> u64 {
         item.len() as u64
     }
@@ -458,6 +462,7 @@ impl Merge<ResponseWithShard<kvrpcpb::PessimisticLockResponse, Vec<kvrpcpb::Muta
 {
     type Out = Vec<KvPair>;
 
+    // go: client-go transaction.actionPessimisticLock.handlePessimisticLockResponseNormalMode L3
     fn merge(
         &self,
         input: Vec<
@@ -986,6 +991,7 @@ impl HasLocks for kvrpcpb::PessimisticRollbackResponse {
     }
 }
 
+// go: client-go transaction.actionPessimisticLock.handleKeyErrorForResolve L3
 impl HasLocks for kvrpcpb::PessimisticLockResponse {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
         self.errors
@@ -1478,7 +1484,7 @@ mod tests {
         assert_eq!(shards[0].1.id(), 1);
     }
 
-    // go: client-go transaction.actionPrewrite.buildPrewriteRequest L2
+    // go: client-go transaction.twoPhaseCommitter.buildPrewriteRequest L2
     #[test]
     fn prewrite_apply_shard_clears_secondaries_and_one_pc_on_split_shards() {
         use crate::request::Shardable;

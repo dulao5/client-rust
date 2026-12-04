@@ -1392,6 +1392,7 @@ fn normalize_batch_size(batch_size: u32) -> u32 {
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
+    // go: client-go transaction.KVTxn.Iter L2
     /// Create a paginated transactional scanner over a range, the equivalent
     /// of client-go's `KVTxn.Iter(start, end)`.
     ///
