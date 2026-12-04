@@ -336,7 +336,8 @@ pub(crate) fn encode_range_bytes(
 
 /// Decode a physical API v2 key back into a logical key, returning an error if the key does not
 /// carry this keyspace's prefix (`client-go` `internal/apicodec/codec_v2.go:702-713`).
-// go: client-go apicodec.codecV2.DecodeKey L2
+// Symbol-level fidelity stays L3 while the legacy `TruncateKeyspace` error paths (#101) remain.
+// go: client-go apicodec.codecV2.DecodeKey L3
 pub(crate) fn decode_key_checked(
     encoded_key: &[u8],
     keyspace: Keyspace,
@@ -400,7 +401,8 @@ fn decode_range_inner(
 /// Decode a physical `[encoded_start, encoded_end)` range back into logical keyspace bounds,
 /// clamping cross-keyspace endpoints to `[]` and rejecting completely disjoint ranges
 /// (`client-go` `internal/apicodec/codec_v2.go:679-696`).
-// go: client-go apicodec.codecV2.DecodeRange L2
+// Symbol-level fidelity stays L3 while the legacy `TruncateKeyspace` error paths (#101) remain.
+// go: client-go apicodec.codecV2.DecodeRange L3
 pub(crate) fn decode_range_checked(
     encoded_start: &[u8],
     encoded_end: &[u8],
@@ -413,7 +415,8 @@ pub(crate) fn decode_range_checked(
 /// Decode a memcomparable-encoded region range (as returned inside TiKV `errorpb::KeyNotInRegion`
 /// and `errorpb::EpochNotMatch.current_regions`) into logical keyspace bounds
 /// (`client-go` `internal/apicodec/codec_v2.go:636-652`).
-// go: client-go apicodec.codecV2.DecodeRegionRange L2
+// Symbol-level fidelity stays L3 while the legacy `TruncateKeyspace` error paths (#101) remain.
+// go: client-go apicodec.codecV2.DecodeRegionRange L3
 fn decode_region_range_inner(
     encoded_start: &[u8],
     encoded_end: &[u8],
@@ -484,7 +487,8 @@ pub(crate) fn encode_store_batch_tasks(
 /// Strip keyspace prefix from `LockInfo` fields (including recursive `shared_lock_infos`
 /// members), failing with an out-of-bound error on prefix mismatch
 /// (`client-go` `internal/apicodec/codec_v2.go:955-975`).
-// go: client-go apicodec.codecV2.decodeLockInfo L2
+// Symbol-level fidelity stays L3 while the legacy `TruncateKeyspace` error paths (#101) remain.
+// go: client-go apicodec.codecV2.decodeLockInfo L3
 pub(crate) fn decode_lock_info_checked(
     lock: &mut kvrpcpb::LockInfo,
     keyspace: Keyspace,
@@ -513,7 +517,8 @@ pub(crate) fn decode_lock_info_checked(
 /// Decode keyspace-prefixed fields inside `errorpb::Error` (`KeyNotInRegion` and
 /// `EpochNotMatch.current_regions`, dropping out-of-keyspace regions)
 /// (`client-go` `internal/apicodec/codec_v2.go:849-882`).
-// go: client-go apicodec.codecV2.decodeRegionError L2
+// Symbol-level fidelity stays L3 while the legacy `TruncateKeyspace` error paths (#101) remain.
+// go: client-go apicodec.codecV2.decodeRegionError L3
 pub(crate) fn decode_region_error_checked(
     region_error: &mut errorpb::Error,
     keyspace: Keyspace,
