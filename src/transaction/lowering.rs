@@ -25,6 +25,7 @@ pub fn new_get_request(key: Key, timestamp: Timestamp) -> kvrpcpb::GetRequest {
     requests::new_get_request(key.into(), timestamp.version())
 }
 
+// go: client-go txnsnapshot.KVSnapshot.buildBatchGetRequest L2
 pub fn new_batch_get_request(
     keys: impl Iterator<Item = Key>,
     timestamp: Timestamp,

@@ -153,6 +153,7 @@ pub use crate::kv::Key;
 pub use crate::kv::KvPair;
 #[doc(inline)]
 pub use crate::kv::Value;
+// go: client-go txnsnapshot.IsoLevel.ToPB L1
 #[doc(inline)]
 pub use crate::proto::kvrpcpb::IsolationLevel;
 #[doc(inline)]

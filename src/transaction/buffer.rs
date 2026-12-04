@@ -292,6 +292,7 @@ impl Buffer {
             .sum()
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.getSnapCacheWithoutLock L3
     fn get_from_mutations(&self, key: &Key) -> MutationValue {
         self.entry_map
             .get(key)
@@ -299,6 +300,7 @@ impl Buffer {
             .unwrap_or(MutationValue::Undetermined)
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.UpdateSnapshotCache L3
     fn update_cache(&mut self, key: Key, value: Option<Value>) {
         match self.entry_map.get(&key) {
             Some(BufferEntry::Locked(None)) => {

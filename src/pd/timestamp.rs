@@ -88,6 +88,7 @@ impl TimestampOracle {
         Ok(TimestampOracle { request_tx })
     }
 
+    // go: client-go oracles.pdOracle.getTimestamp L2
     /// Fetch a timestamp from PD, warning if latency exceeds `30ms` (`oracle/oracles/pd.go:252`).
     pub(crate) async fn get_timestamp(self) -> Result<Timestamp> {
         self.get_timestamp_inner(true).await

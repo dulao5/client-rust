@@ -27,6 +27,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    // go: client-go txnsnapshot.KVSnapshot.Get L2
     /// Get the value associated with the given key.
     pub async fn get(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
         trace!("invoking get request on snapshot");
@@ -39,6 +40,7 @@ impl Snapshot {
         self.transaction.key_exists(key).await
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.BatchGet L2
     /// Get the values associated with the given keys.
     pub async fn batch_get(
         &mut self,
@@ -58,6 +60,7 @@ impl Snapshot {
         self.transaction.scan(range, limit).await
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.Iter L2
     /// Scan a range incrementally, buffering at most one batch of pairs in memory.
     ///
     /// Equivalent of client-go's `KVSnapshot.Iter(start, end)`; see
@@ -67,6 +70,7 @@ impl Snapshot {
         self.transaction.scanner(range).await
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.IterReverse L2
     /// Create an owned streaming forward/reverse scanner over `range` with `options`.
     ///
     /// Consumes this [`Snapshot`] and shares its lock hints without holding any borrow lifetime.
@@ -129,6 +133,7 @@ impl Snapshot {
         self.transaction.scan_keys_reverse(range, limit).await
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetReplicaRead L2
     /// Set the replica-read routing policy for subsequent read operations on this snapshot.
     ///
     /// Mirrors client-go `KVSnapshot.SetReplicaRead` (`txnsnapshot/snapshot.go:977-981`).

@@ -91,6 +91,7 @@ pub enum Error {
     /// Whether the transaction is committed or not is undetermined
     #[error("Whether the transaction is committed or not is undetermined")]
     UndeterminedError(Box<Error>),
+    // go: client-go txnlock.primaryMismatch.Error L2
     /// Wraps a per-key error returned by TiKV.
     #[error("{0:?}")]
     KeyError(Box<ProtoKeyError>),
@@ -155,6 +156,7 @@ pub enum Error {
     },
     #[error("Keyspace not found: {0}")]
     KeyspaceNotFound(String),
+    // go: client-go txnlock.txnNotFoundErr.Error L2
     #[error("Transaction not found error: {:?}", _0)]
     TxnNotFound(kvrpcpb::TxnNotFound),
     /// Attempted to create or use the sync client (including calling its methods) from within a Tokio async runtime context
@@ -163,11 +165,13 @@ pub enum Error {
 Use the async TransactionClient instead, or create and use SyncTransactionClient outside of any Tokio runtime.{0}"
     )]
     NestedRuntimeError(String),
+    // go: client-go oracle.ErrFutureTSRead.Error L1
     /// Read timestamp is ahead of the latest TSO allocated by PD (client-go `oracle.ErrFutureTSRead`).
     #[error(
         "cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current_ts}"
     )]
     FutureTsRead { read_ts: u64, current_ts: u64 },
+    // go: client-go oracle.ErrLatestStaleRead.Error L1
     /// `u64::MAX` cannot be used as a stale read timestamp (client-go `oracle.ErrLatestStaleRead`).
     #[error("cannot set read ts to max uint64 for stale read")]
     LatestStaleRead,

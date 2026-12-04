@@ -23,6 +23,7 @@ pub trait TimestampExt: Sized {
 }
 
 impl TimestampExt for Timestamp {
+    // go: client-go oracle.ComposeTS L2
     fn version(&self) -> u64 {
         // `from_version(u64::MAX)` (TiDB's MaxTS, "read the latest committed version") stores
         // the bit pattern as i64 -1 parts; compose in u64 so it round-trips instead of
@@ -32,6 +33,8 @@ impl TimestampExt for Timestamp {
         (physical << PHYSICAL_SHIFT_BITS).wrapping_add(logical)
     }
 
+    // go: client-go oracle.ExtractLogical L2
+    // go: client-go oracle.ExtractPhysical L2
     fn from_version(version: u64) -> Self {
         let version = version as i64;
         Self {

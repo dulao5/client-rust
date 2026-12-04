@@ -127,6 +127,7 @@ impl ScanOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetScanBatchSize L2
     /// Set the scan batch size per page RPC (values `<= 1` fall back to `256`).
     #[must_use]
     pub fn batch_size(mut self, batch_size: u32) -> Self {
@@ -134,6 +135,7 @@ impl ScanOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetKeyOnly L2
     /// Set whether TiKV may omit values (`ScanRequest.key_only`).
     #[must_use]
     pub fn key_only(mut self, key_only: bool) -> Self {
@@ -141,6 +143,7 @@ impl ScanOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetSampleStep L2
     /// Set `ScanRequest.sample_step`.
     #[must_use]
     pub fn sample_step(mut self, sample_step: u32) -> Self {
@@ -258,6 +261,7 @@ pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     status: Arc<AtomicU8>,
     pd_client: Arc<PdC>,
     keyspace: Keyspace,
+    // go: client-go txnsnapshot.Scanner.startTS L1
     timestamp: Timestamp,
     retry_options: RetryOptions,
     lock_hints: ReadLockHints,
@@ -304,6 +308,7 @@ enum ScanRoundOutcome {
 }
 
 impl<PdC: PdClient> KVScanner<PdC> {
+    // go: client-go txnsnapshot.newScanner L2
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         pd_client: Arc<PdC>,
@@ -428,6 +433,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         )
     }
 
+    // go: client-go txnsnapshot.Scanner.Valid L1
     /// Return whether the scanner is still valid (not closed, exhausted, or failed).
     pub fn is_valid(&self) -> bool {
         self.valid
@@ -448,6 +454,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         self.cache.front().is_some_and(|pair| pair.error.is_some())
     }
 
+    // go: client-go txnsnapshot.Scanner.Close L1
     /// Close and invalidate the scanner, releasing any buffered page entries immediately.
     pub fn close(&mut self) {
         self.cache.clear();
@@ -455,6 +462,9 @@ impl<PdC: PdClient> KVScanner<PdC> {
         self.valid = false;
     }
 
+    // go: client-go txnsnapshot.Scanner.Key L3
+    // go: client-go txnsnapshot.Scanner.Next L2
+    // go: client-go txnsnapshot.Scanner.Value L3
     /// Advance to the next pair in scan order, fetching pages lazily from TiKV as needed.
     ///
     /// Returns `Ok(None)` upon reaching EOF and invalidates the scanner. Calling `next` again after
@@ -575,6 +585,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         }
     }
 
+    // go: client-go txnsnapshot.Scanner.resolveCurrentLock L2
     async fn resolve_current_lock(&self, key: Key) -> Result<Option<Value>> {
         let encoded_key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
         let retry_options = self.retry_options.for_read();
@@ -591,6 +602,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         .await
     }
 
+    // go: client-go txnsnapshot.Scanner.getData L2
     /// Fetch one TiKV page, scanning a single currently located region with retries for region
     /// errors and response-level locks, while preserving per-pair errors.
     async fn fetch_remote_page(&mut self) -> Result<(VecDeque<BufferedScanPair>, usize)> {

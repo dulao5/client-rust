@@ -95,6 +95,7 @@ impl ReplicaRead {
         }
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetMatchStoreLabels L2
     // go: client-go locate.WithMatchLabels L2
     /// Require preferred stores to match every `(key, value)` entry in `labels`.
     #[must_use]

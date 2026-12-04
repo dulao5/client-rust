@@ -65,6 +65,14 @@ Mirrors `client-go/util/codec/bytes.go` and `client-go/internal/apicodec/codec_v
 2. **Release-branch `ValidateReadTSForTidbSnapshot` gate**: `client-go` skips validation when `!isStaleRead` unless `ValidateReadTSForTidbSnapshot{}` is set in `ctx` (`pd.go:674-677`); `client-rust`'s `LowResolutionTs::validate_read_ts` always runs full validation when invoked (callers decide whether to call it).
 3. **Adaptive `LowResolutionTs` refresh interval shrinking**: `client-go` dynamically shrinks `lastTSUpdateInterval` when stale reads request very small staleness (`pd.go:414-460, 696`); `client-rust` keeps the configured `update_interval` fixed until updated via `set_update_interval`.
 4. **Global `TxnScope` only**: `client-rust` currently tracks only the global TSO scope (`suffix_bits = 0`), not per-DC local `TxnScope` maps (`pd.go:297`).
+5. **Group 2 closed-set audit (`dulao5/tidb-rs#598`, `oracle`: 5/9 = 55.6% [4 P2 gaps, 1 X]; `oracle/oracles`: 21/28 = 75.0% [2 P1 gaps, 5 P2 gaps, 34 X])**:
+   - **External timestamp RPCs absent (`#80`, P1)**: `pdOracle.SetExternalTimestamp` and `pdOracle.GetExternalTimestamp` are not yet wired into `Cluster`/`RetryClient`/`PdClient`/`TransactionClient` (protobuf stubs exist at `src/generated/pdpb.rs:3377, 3402`).
+   - **Cold-start & background refresh lifecycle (`NewPdOracle`, `updateTS`)**: `LowResolutionTs` starts cold (`None`) with background refresh disabled by default (`set_refresh_enabled(false)`) and calls `pd.get_timestamp_silent()` (suppressing the `>30 ms` slow-TSO warning).
+   - **2 s `MAX_AGE` TTL & PD fallback (`GetLowResolutionTimestamp`, `IsExpired`, `UntilExpired`)**: `low_resolution_ts()` returns `None` once `arrival.elapsed() >= 2 s`, and `low_resolution_timestamp()` / `low_resolution_ts_or_refresh()` fall back to `pd.get_timestamp()` on cold/stale cache (whereas Go returns raw `lastTS` or cold-start error/`true`/`0`).
+   - **Cold-start `GetStaleTimestamp` behavior**: `LowResolutionTs::stale_ts` computes and returns the stale TS after 1 singleflight PD RPC on cold start (Go returns the initial error after warming), sharing `singleflight_fetch` (which increments `validate_read_ts_from_pd_count` and wraps PD errors with `"fail to validate read timestamp: ..."`).
+   - **Async TSO future & metrics (`GetTimestampAsync`, `tsFuture.Wait`)**: `current_timestamp_async` / `get_timestamp_silent` are lazy Rust `async fn`s (not eagerly queued before `.await`), omit `tidb_tikvclient_ts_future_wait_seconds`, and still run `RetryClient`'s 10-attempt reconnect retry; conversely `PdRpcClient::get_timestamp` folds `30_000 ms` `PdRpc` backoff directly into PD TSO fetching.
+   - **`SetLowResolutionTimestampUpdateInterval`**: clamps positive intervals to `[10 ms, 60_000 ms]`, updates the gauge and wakes `run_refresh_loop` immediately via `watch`, and omits the Go info log (logged in `tidb-rs`).
+   - **`ValidateReadTS` invocation & non-Tokio fallback**: requires explicit caller invocation (not auto-called on KV RPC dispatch, `#68`); when no Tokio runtime handle is available, dropping the first waiter cancels the non-detached `singleflight_fetch` future without clearing `validation_flight`.
 
 ---
 
@@ -73,7 +81,9 @@ Mirrors `client-go/util/codec/bytes.go` and `client-go/internal/apicodec/codec_v
 | Reference | Location | `client-rust` location | Fidelity | Notes |
 |---|---|---|---|---|
 | `oracle.ComposeTS` / `ExtractPhysical` / `ExtractLogical` | `oracle/oracle.go:97-110` | `src/timestamp.rs` `TimestampExt` | L2 | Verified by 8 `tso_compose` govec vectors; `u64::MAX` round-trips |
-| `oracle.pdOracle.ValidateReadTS` | `oracle/oracles/pd.go:667-714` | `src/pd/low_resolution_ts.rs` `LowResolutionTs::validate_read_ts` | L2 | Verified by 17 `validate_read_ts` govec vectors (result + PD RPC count) |
-| `oracle.pdOracle.GetStaleTimestamp` | `oracle/oracles/pd.go:607-632` | `src/pd/low_resolution_ts.rs` `stale_ts` / `cached_stale_ts` | L2 | Verified by 6 `stale_ts` govec vectors |
+| `oracles.pdOracle.ValidateReadTS` | `oracle/oracles/pd.go:667-714` | `src/pd/low_resolution_ts.rs` `LowResolutionTs::validate_read_ts` | L2 | Verified by 17 `validate_read_ts` govec vectors (result + PD RPC count) |
+| `oracles.pdOracle.GetStaleTimestamp` | `oracle/oracles/pd.go:607-632` | `src/pd/low_resolution_ts.rs` `stale_ts` / `cached_stale_ts` | L2 | Verified by 6 `stale_ts` govec vectors |
 | `codec.EncodeBytes` / `DecodeBytes` | `util/codec/bytes.go:69-162` | `src/kv/codec.rs` `BytesEncoder::encode_bytes`, `decode_bytes_in_place` | L2 | Verified by 18 memcomparable govec vectors (13 valid + 5 error) |
 | `apicodec.NewCodecV2` / `EncodeKey` / `EncodeRange` / `EncodeRegionRange` | `internal/apicodec/codec_v2.go:63-92, 611-714` | `src/request/keyspace.rs` `EncodeKeyspace`, `TruncateKeyspace`, `keyspace_end_prefix`; `src/transaction/transaction/scanner.rs` `encode_txn_bounds` | L2 | Fixed `maxKeyspaceID = 0x00ff_ffff` range end-key wrap (both `BoundRange` and `KVScanner` unbounded scans); verified by 84 keyspace govec vectors + max-keyspace forward/reverse scanner tests |
+
+> Full function-level closed-set inventory for `oracle` (10 functions) and `oracle/oracles` (62 functions) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`.

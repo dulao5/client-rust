@@ -86,6 +86,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
+    // go: client-go txnsnapshot.ClientHelper.SendReqCtx L2
     /// Send the current contents of `hints` with every dispatch of this request, retries
     /// included (client-go `ClientHelper.SendReqCtx`). Pair it with
     /// [`resolve_lock_for_read`](PlanBuilder::resolve_lock_for_read) on the same hints.

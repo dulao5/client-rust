@@ -47,6 +47,7 @@ use crate::transaction::requests::TransactionStatusKind;
 use crate::Error;
 use crate::Result;
 
+// go: client-go txnlock.Lock.String L2
 struct GoLockDisplay<'a>(&'a kvrpcpb::LockInfo);
 
 impl std::fmt::Display for GoLockDisplay<'_> {
@@ -71,6 +72,7 @@ impl std::fmt::Display for GoLockDisplay<'_> {
     }
 }
 
+// go: client-go txnlock.TxnStatus.String L2
 struct GoTxnStatusDisplay<'a>(&'a TransactionStatus);
 
 impl std::fmt::Display for GoTxnStatusDisplay<'_> {
@@ -194,6 +196,7 @@ impl std::fmt::Display for ResolveLockErrorDisplay<'_> {
     }
 }
 
+// go: client-go txnlock.Lock.IsShared L1
 /// Refuse to resolve a SHARED lock wrapper, as client-go does (`resolveLocks` /
 /// `BatchResolveLocks`: "misuse ... trying to resolve a shared lock directly",
 /// txnlock/lock_resolver.go:291, :605; `Lock.IsShared` is `Op_SharedLock`, :207).
@@ -224,6 +227,7 @@ pub(crate) fn reject_shared_locks(locks: &[kvrpcpb::LockInfo]) -> Result<()> {
     Ok(())
 }
 
+// go: client-go txnlock.NewLock L2
 /// The locks to resolve for a lock met by a coprocessor request: the members of a shared
 /// lock wrapper, or the lock itself (TiDB `copIteratorWorker.handleLockErr`,
 /// store/copr/coprocessor.go:1824-1831).
@@ -235,6 +239,7 @@ pub(crate) fn expand_shared_lock(lock: kvrpcpb::LockInfo) -> Vec<kvrpcpb::LockIn
     }
 }
 
+// go: client-go txnlock.Lock.IsPessimistic L1
 /// client-go `Lock.IsPessimistic` (txnlock/lock_resolver.go:201): a pessimistic lock, or the
 /// pessimistic member of a shared lock.
 pub(crate) fn is_pessimistic(lock: &kvrpcpb::LockInfo) -> bool {
@@ -242,6 +247,7 @@ pub(crate) fn is_pessimistic(lock: &kvrpcpb::LockInfo) -> bool {
         || lock.lock_type == kvrpcpb::Op::SharedPessimisticLock as i32
 }
 
+// go: client-go txnlock.LockResolver.ResolveLocks L2
 /// _Resolves_ the given locks. Returns locks still live. When there is no live locks, all the given locks are resolved.
 ///
 /// If a key has a lock, the latest status of the key is unknown. We need to "resolve" the lock,
@@ -309,6 +315,7 @@ pub(crate) struct ReadLocks {
     /// Start timestamps of transactions committed at or before the read's timestamp
     /// (`canAccess`, sent as `Context.committed_locks`): TiKV reads through their locks.
     pub accessible: Vec<u64>,
+    // go: client-go txnlock.txnExpireTime.value L1
     /// Milliseconds until the first of the `live` locks expires, 0 if none or already
     /// expired: client-go `msBeforeTxnExpired` (`txnExpireTime`, lock_resolver.go:671), the
     /// `TTL` of `ResolveLockResult`. Callers cap each lock-backoff sleep with it
@@ -317,6 +324,7 @@ pub(crate) struct ReadLocks {
 }
 
 impl ReadLocks {
+    // go: client-go txnlock.txnExpireTime.update L2
     /// client-go `txnExpireTime.update` (lock_resolver.go:676): keep the minimum, negatives
     /// as 0.
     fn update_expire(&mut self, ms: i64) {
@@ -493,6 +501,7 @@ struct HintSets {
 }
 
 impl ReadLockHints {
+    // go: client-go txnsnapshot.NewClientHelper L2
     /// Empty hints for reads at `read_ts`.
     pub fn new(read_ts: u64) -> ReadLockHints {
         ReadLockHints {
@@ -548,6 +557,9 @@ impl ReadLockHints {
     }
 }
 
+// go: client-go txnlock.LockResolver.ResolveLocksForRead L2
+// go: client-go txnlock.LockResolver.ResolveLocksWithOpts L2
+// go: client-go txnsnapshot.ClientHelper.ResolveLocksWithOpts L2
 /// [`resolve_locks`] for a read: client-go's `resolveLocks` with `ForRead` (lock_resolver.go:
 /// 497, reached through `ClientHelper.ResolveLocksWithOpts`). The transactions of the
 /// encountered locks are classified as in lock_resolver.go:624-639, and the read may then
@@ -588,6 +600,7 @@ pub(crate) async fn resolve_locks_for_read(
     .await
 }
 
+// go: client-go txnlock.LockResolver.resolveLocks L2
 pub(crate) async fn resolve_locks_impl(
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
@@ -691,6 +704,7 @@ pub(crate) async fn resolve_locks_impl(
             );
             continue;
         }
+        // go: client-go txnlock.LockResolver.resolveAsyncResolveData L3
         let regions = clean_regions.entry(lock.lock_version).or_default();
         let plan = ResolvePlan::new(&lock, keys, lite);
         for (key, lite) in plan.requests() {
@@ -822,6 +836,7 @@ struct ResolvePlan {
 
 impl ResolvePlan {
     // glue: client-go resolveLock's lite decision
+    // go: client-go txnlock.LockResolver.resolveLock L2
     fn new(lock: &kvrpcpb::LockInfo, keys: Vec<Vec<u8>>, lite: bool) -> ResolvePlan {
         // lock_resolver.go:1208: `resolveLite := lite || l.TxnSize < resolveLockLiteThreshold`
         // (only for a 2PC transaction: async commit resolves every key it recovered).
@@ -891,6 +906,7 @@ fn resolve_in_background(
     });
 }
 
+// go: client-go txnlock.LockResolver.resolvePessimisticLock L2
 /// Roll back one pessimistic lock, leaving the rest of its transaction alone. This is
 /// client-go's `resolvePessimisticLock`.
 async fn pessimistic_rollback_lock(
@@ -924,6 +940,7 @@ async fn pessimistic_rollback_lock(
     Ok(())
 }
 
+// go: client-go txnlock.LockResolver.resolveRegionLocks L3
 /// Resolve every lock of transaction `start_version` in the region holding `key`, unless that
 /// region is already in `clean_regions`. ResolveLock sweeps the whole region, so one successful
 /// request per region is enough no matter how many of the transaction's keys point to it.
@@ -1087,12 +1104,14 @@ struct ResolvedCache {
 }
 
 impl LockResolverState {
+    // go: client-go txnlock.LockResolver.getResolved L1
     /// client-go `getResolved`.
     pub fn get_resolved(&self, txn_id: u64) -> Option<Arc<TransactionStatus>> {
         let cache = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         cache.map.get(&txn_id).cloned()
     }
 
+    // go: client-go txnlock.LockResolver.saveResolved L2
     /// client-go `saveResolved` (lock_resolver.go:236-263): only settled statuses; a second
     /// save of a transaction must agree with the first (`HasSameDeterminedStatus`). As in
     /// client-go v8.5.8 (c3b5079), a violation panics in every build: the cache would
@@ -1270,6 +1289,7 @@ pub struct LockResolver {
 }
 
 impl LockResolver {
+    // go: client-go txnlock.NewLockResolver L3
     pub fn new(ctx: ResolveLocksContext) -> Self {
         Self {
             ctx,
@@ -1331,6 +1351,7 @@ impl LockResolver {
             Err(err) => return Err(err),
         };
 
+        // go: client-go txnlock.LockResolver.resolveAsyncCommitLock L2
         let primary_lock = match &status.kind {
             TransactionStatusKind::Locked(_, primary_lock)
                 if status.is_expired && primary_lock.use_async_commit =>
@@ -1405,6 +1426,7 @@ impl LockResolver {
         })
     }
 
+    // go: client-go txnlock.LockResolver.BatchResolveLocks L3
     /// _Cleanup_ the given locks. Returns whether all the given locks are resolved.
     ///
     /// Note: Will rollback RUNNING transactions. ONLY use in GC.
@@ -1536,6 +1558,7 @@ impl LockResolver {
         Ok(())
     }
 
+    // go: client-go txnlock.LockResolver.getTxnStatus L2
     #[allow(clippy::too_many_arguments)]
     pub async fn check_txn_status(
         &mut self,
@@ -1634,6 +1657,8 @@ impl LockResolver {
         Ok(res)
     }
 
+    // go: client-go txnlock.LockResolver.checkAllSecondaries L2
+    // go: client-go txnlock.LockResolver.checkSecondaries L2
     async fn check_all_secondaries(
         &mut self,
         pd_client: Arc<impl PdClient>,
@@ -1673,6 +1698,7 @@ impl LockResolver {
         Ok(ver_id)
     }
 
+    // go: client-go txnlock.LockResolver.getTxnStatusFromLock L2
     #[allow(clippy::too_many_arguments)]
     async fn get_txn_status_from_lock(
         &mut self,
@@ -1744,6 +1770,7 @@ impl LockResolver {
     }
 }
 
+// go: client-go txnlock.ExtractLockFromKeyErr L3
 pub trait HasLocks {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
         Vec::new()
@@ -1752,6 +1779,7 @@ pub trait HasLocks {
 
 // Return duration in milliseconds until lock expired.
 // If the lock has expired, return a negative value.
+// go: client-go oracles.pdOracle.UntilExpired L2
 pub fn lock_until_expired_ms(lock_version: u64, ttl: u64, current: Timestamp) -> i64 {
     Timestamp::from_version(lock_version).physical + ttl as i64 - current.physical
 }

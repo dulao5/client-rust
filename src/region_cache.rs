@@ -244,7 +244,7 @@ impl CachedRegion {
                 })
                 .collect()
         };
-        // go: client-go locate.newRegion L1
+        // go: client-go locate.newRegion L2
         // Mirror `internal/locate/region_cache.go:426-428`: a region with PD-reported
         // `down_peers` must expire after its remaining TTL instead of sliding forward forever.
         let initial_flags = if region.has_down_peers() {

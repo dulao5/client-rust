@@ -245,6 +245,7 @@ impl Client {
         Ok(self.new_transaction(timestamp, options))
     }
 
+    // go: client-go txnsnapshot.NewTiKVSnapshot L2
     /// Create a new [`Snapshot`](Snapshot) at the given [`Timestamp`](Timestamp).
     pub fn snapshot(&self, timestamp: Timestamp, options: TransactionOptions) -> Snapshot {
         debug!("creating new snapshot");

@@ -74,6 +74,26 @@ This document records the behavior of `client-go` (`txnkv/transaction/`), the co
 
 ---
 
+## 3.1 Snapshot Read Path (`txnkv/txnsnapshot`, Group 2 Closed-Set Audit `dulao5/tidb-rs#598`)
+
+Line-by-line audit of all **88** functions in `client-go/txnkv/txnsnapshot` (71 TiDB-called; **41 mapped** [`4 L1 / 31 L2 / 6 L3`], **26 gap** [`0 P0 / 4 P1 / 22 P2`], **21 X**; **61.2% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P1 gaps and mapped-pair differences on `Snapshot`, `Buffer`, and `KVScanner`:
+
+- **`#77` (P1, correctness/performance — `BatchGetResponse.error`, `MaxTS` caching, `5120`-key chunking)**:
+  - `HasKeyErrors for BatchGetResponse` (`src/store/errors.rs:141-145`) ignores response-level `self.error`, and `pair_locks!` (`src/transaction/requests.rs:58-74`) ignores `self.error.locked` when `self.pairs` is non-empty.
+  - `Buffer::update_cache` (`src/transaction/buffer.rs:64,109,169`) caches `u64::MAX` (`MaxTS`) reads instead of skipping (`snapshot.go:1132`; worked around in `tidb-rs` by rebuilding `Snapshot` per `MaxTS` read).
+  - `shardable_keys!(BatchGetRequest)` omits Go's `batchGetSize = 5120` per-region key chunking (`appendBatchKeysBySize`), and `ResolveLock::execute` re-sends the full shard on partial lock hits rather than narrowing to locked keys.
+- **`#78` (P1, correctness — `ReturnCommitTS` / `NeedCommitTs` / `checkCommitTSRequired`)**: `GetRequest` and `BatchGetRequest` never set `need_commit_ts`, responses discard `commit_ts`, and `Buffer` does not track `CommitTS` (blocking `ReturnCommitTS` and `RCCheckTS`).
+- **`#79` (P1, performance — `SetIsStalenessReadOnly`)**: `apply_target_to_context` (`src/store/request.rs:206`) forces `ctx.stale_read = false`; stale-read `DataIsNotReady` and lock fallback (`DisableStaleReadMeetLock`) are unimplemented.
+- **`#69` (P1, availability — `KVSnapshot.SetVars` / `Backoffer.CheckKilled`)**: `Snapshot`/`Transaction`/`Backoff` lack `Variables` (`Killed` polling and automatic `BackOffWeight` scaling).
+- **Additional `L2`/`L3` snapshot & scanner differences**:
+  - Empty values: `GetResponse` (`!not_found && value.is_empty()`) returns `Ok(Some(vec![]))` and `BatchGetResponse` keeps empty values (`tidb-rs` filters empty values to `NotExist`).
+  - `get_at_max_ts` defaults unset `priority` to `CommandPri::High` (Go uses `PriorityNormal`); `execute_point_get` omits the `before-send-point-get` failpoint.
+  - `ReadTimeout` (`src/request/plan.rs:150-154`) is consumed after round 1 rather than staying active across round-1 internal retries, and `per_region = true` re-arms `read_timeout` on `BatchGet` re-shard.
+  - `KVScanner` is lazy on construction, returns `Option<KvPair>` instead of stateful `Key()`/`Value()`, allocates separate `for_read()` budgets per remote page and per `resolve_current_lock` (vs Go sharing one `20 s` `Next()` `Backoffer`), attaches `ReadLockHints` and `match_labels` to `ScanRequest`, and omits `SnapshotRuntimeStats` / `ExecDetailsV2` / `RPCInterceptor` / `ResourceGroupTagger` (`P2`).
+  - Most snapshot context options (except `set_replica_read` and `ScanOptions`) are immutable via `TransactionOptions` rather than mutable `Snapshot` setters.
+
+---
+
 ## 4. Traceability Matrix
 
 | `client-go` Symbol | `client-go` Location (`c3b50791b9fb`) | `client-rust` Location | Fidelity | Notes |
