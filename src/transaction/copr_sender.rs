@@ -48,7 +48,6 @@ use log::debug;
 
 use super::coprocessor::CoprocessorRpc;
 use crate::backoff::Backoff;
-use crate::internal_err;
 use crate::metrics;
 use crate::metrics::BackoffType;
 use crate::pd::PdClient;
@@ -60,6 +59,10 @@ use crate::proto::metapb;
 use crate::region::RegionVerId;
 use crate::region::StoreId;
 use crate::region_cache::EpochNotMatchOutcome;
+use crate::request::keyspace::{
+    decode_cop_range, decode_lock_info_checked, decode_range_checked, decode_region_error_checked,
+    encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
+};
 use crate::request::plan::check_store_liveness;
 use crate::request::plan::grpc_error_action;
 use crate::request::plan::handle_region_error;
@@ -72,6 +75,8 @@ use crate::request::plan::GrpcErrorAction;
 use crate::request::replica::ReplicaRead;
 use crate::request::replica::ReplicaSelector;
 use crate::request::replica::SelectedReplica;
+use crate::request::EncodeKeyspace;
+use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::stats::tikv_stats;
 use crate::store::Liveness;
@@ -173,6 +178,27 @@ fn epoch_not_match_resp() -> coprocessor::Response {
     }
 }
 
+/// Decode API v2 keyspace-prefixed fields of an incoming `coprocessor::Response`
+/// (`client-go` `internal/apicodec/codec_v2.go:572-585`): `region_error`, `locked`, and `range`.
+///
+/// Called at the return boundary of [`CopSender::send_with_options`] so internal `RegionCache`
+/// updates (`on_region_epoch_not_match`) continue operating on raw physical region keys.
+fn decode_cop_response(resp: &mut coprocessor::Response, keyspace: Keyspace) -> Result<()> {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return Ok(());
+    }
+    if let Some(region_err) = resp.region_error.as_mut() {
+        decode_region_error_checked(region_err, keyspace, KeyMode::Txn)?;
+    }
+    if let Some(lock) = resp.locked.as_mut() {
+        decode_lock_info_checked(lock, keyspace, KeyMode::Txn)?;
+    }
+    if let Some(range) = resp.range.as_mut() {
+        decode_cop_range(range, keyspace, KeyMode::Txn)?;
+    }
+    Ok(())
+}
+
 enum RoundOutcome {
     RetryNextRound,
     Done(Box<CopSendResult>),
@@ -199,9 +225,6 @@ impl<PdC: PdClient> CopSender<PdC> {
         keyspace: Keyspace,
         timestamp: Timestamp,
     ) -> Result<Self> {
-        if !matches!(keyspace, Keyspace::Disable) {
-            return Err(internal_err!("CopSender does not support keyspaces"));
-        }
         let lock_hints = ReadLockHints::new(timestamp.version());
         Ok(CopSender {
             pd_client,
@@ -249,18 +272,37 @@ impl<PdC: PdClient> CopSender<PdC> {
         bo: &mut Backoff,
         ranges: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<RegionLocation>> {
+        let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)>;
+        let query_ranges: &[(Vec<u8>, Vec<u8>)] =
+            if matches!(self.keyspace, Keyspace::Enable { .. }) {
+                encoded_ranges = ranges
+                    .iter()
+                    .map(|(start, end)| encode_range_bytes(start, end, self.keyspace, KeyMode::Txn))
+                    .collect();
+                &encoded_ranges
+            } else {
+                ranges
+            };
         let regions = self
             .pd_client
-            .batch_locate_key_ranges_with_backoff(bo, ranges)
+            .batch_locate_key_ranges_with_backoff(bo, query_ranges)
             .await?;
-        Ok(regions
+        regions
             .into_iter()
-            .map(|region| RegionLocation {
-                ver_id: region.ver_id(),
-                start_key: region.region.start_key.clone(),
-                end_key: region.region.end_key.clone(),
+            .map(|region| {
+                let (start_key, end_key) = decode_range_checked(
+                    &region.region.start_key,
+                    &region.region.end_key,
+                    self.keyspace,
+                    KeyMode::Txn,
+                )?;
+                Ok(RegionLocation {
+                    ver_id: region.ver_id(),
+                    start_key,
+                    end_key,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// client-go `RegionCache.GetTiKVRPCContext` (`internal/locate/region_cache.go:915-1001`) for
@@ -325,8 +367,17 @@ impl<PdC: PdClient> CopSender<PdC> {
         if bo.txn_start_ts().is_none() {
             bo.set_txn_start_ts(self.timestamp.version());
         }
-        req.context.get_or_insert_with(Default::default).api_version =
-            self.keyspace.api_version().into();
+        {
+            let ctx = req.context.get_or_insert_with(Default::default);
+            ctx.api_version = self.keyspace.api_version().into();
+            if let Keyspace::Enable { keyspace_id } = self.keyspace {
+                ctx.keyspace_id = keyspace_id;
+            }
+        }
+        // Encode outgoing coprocessor ranges & store-batch tasks once before retries
+        // (`client-go` `internal/apicodec/codec_v2.go:272-281`).
+        encode_cop_ranges(&mut req.ranges, self.keyspace, KeyMode::Txn);
+        encode_store_batch_tasks(&mut req.tasks, self.keyspace, KeyMode::Txn);
 
         let replica_read = options
             .replica_read
@@ -371,7 +422,10 @@ impl<PdC: PdClient> CopSender<PdC> {
                 )
                 .await?
             {
-                RoundOutcome::Done(result) => return Ok(*result),
+                RoundOutcome::Done(mut result) => {
+                    decode_cop_response(&mut result.resp, self.keyspace)?;
+                    return Ok(*result);
+                }
                 RoundOutcome::RetryNextRound => {}
             }
         }
@@ -971,7 +1025,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             bo.set_txn_start_ts(self.timestamp.version());
         }
         let read = resolve_locks_for_read(
-            expand_shared_lock(lock),
+            expand_shared_lock(lock).encode_keyspace(self.keyspace, KeyMode::Txn),
             self.timestamp.clone(),
             self.pd_client.clone(),
             self.keyspace,
@@ -997,6 +1051,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::internal_err;
     use crate::mock::DeadLeaderFixture;
     use crate::mock::MockKvClient;
     use crate::mock::MockPdClient;
@@ -4828,5 +4883,277 @@ mod tests {
             (10..=12).contains(&total),
             "expected bounded CopSender attempts (10 leader + 1 follower), got {total}"
         );
+    }
+
+    #[tokio::test]
+    async fn cop_sender_apiv2_keyspace_locate_send_decode_and_resolve_lock() {
+        use crate::kv::codec::BytesEncoder;
+        use crate::region::RegionWithLeader;
+
+        let encode_bytes = |raw: &[u8]| {
+            let mut out = Vec::new();
+            out.encode_bytes(raw, false).unwrap();
+            out
+        };
+
+        let ks = Keyspace::Enable { keyspace_id: 7 };
+        let prefix = [b'x', 0, 0, 7];
+        let end_prefix = [b'x', 0, 0, 8];
+
+        // Two regions covering keyspace 7:
+        // R1: [b"x\0\0\x06a", b"x\0\0\x07m") -> logical ["", "m")
+        // R2: [b"x\0\0\x07m", b"x\0\0\x08z") -> logical ["m", "")
+        let r1 = RegionWithLeader::new(
+            metapb::Region {
+                id: 701,
+                start_key: vec![b'x', 0, 0, 6, b'a'],
+                end_key: [prefix.as_slice(), b"m"].concat(),
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 711,
+                    store_id: 41,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 711,
+                store_id: 41,
+                ..Default::default()
+            }),
+        );
+        let r2 = RegionWithLeader::new(
+            metapb::Region {
+                id: 702,
+                start_key: [prefix.as_slice(), b"m"].concat(),
+                end_key: vec![b'x', 0, 0, 8, b'z'],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 712,
+                    store_id: 41,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 712,
+                store_id: 41,
+                ..Default::default()
+            }),
+        );
+        let r1_ver = r1.ver_id();
+        let r2_ver = r2.ver_id();
+
+        let cop_calls = Arc::new(AtomicUsize::new(0));
+        let cop_calls_hook = cop_calls.clone();
+        let seen_reqs = Arc::new(Mutex::new(Vec::<coprocessor::Request>::new()));
+        let seen_reqs_hook = seen_reqs.clone();
+        let seen_check_primary = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_check_hook = seen_check_primary.clone();
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if let Some(req) = req.downcast_ref::<coprocessor::Request>() {
+                seen_reqs_hook.lock().unwrap().push(req.clone());
+                let call = cop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // Transient ServerIsBusy on attempt 0 forces an in-sender retry: outgoing
+                    // ranges/tasks must NOT be double-encoded on attempt 1.
+                    return Ok(Box::new(coprocessor::Response {
+                        region_error: Some(errorpb::Error {
+                            server_is_busy: Some(errorpb::ServerIsBusy::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if call == 1 {
+                    // Return cross-keyspace range + SharedLock wrapper with physical keys.
+                    let member = kvrpcpb::LockInfo {
+                        key: [prefix.as_slice(), b"k1"].concat(),
+                        primary_lock: [prefix.as_slice(), b"p1"].concat(),
+                        lock_version: 5,
+                        lock_ttl: 0,
+                        lock_type: kvrpcpb::Op::Lock as i32,
+                        ..Default::default()
+                    };
+                    let wrapper = kvrpcpb::LockInfo {
+                        key: [prefix.as_slice(), b"k1"].concat(),
+                        lock_type: kvrpcpb::Op::SharedLock as i32,
+                        shared_lock_infos: vec![member],
+                        ..Default::default()
+                    };
+                    return Ok(Box::new(coprocessor::Response {
+                        data: b"ok".to_vec(),
+                        range: Some(coprocessor::KeyRange {
+                            start: [prefix.as_slice(), b"a"].concat(),
+                            end: vec![b'x', 0, 0, 8, b'z'],
+                        }),
+                        locked: Some(wrapper),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                // Call 2 (region 702): return EpochNotMatch with 1 in-keyspace split child and
+                // 1 out-of-keyspace region (memcomparable-encoded on wire).
+                return Ok(Box::new(coprocessor::Response {
+                    region_error: Some(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch {
+                            current_regions: vec![
+                                metapb::Region {
+                                    id: 702,
+                                    start_key: encode_bytes(&[prefix.as_slice(), b"m"].concat()),
+                                    end_key: encode_bytes(&[prefix.as_slice(), b"t"].concat()),
+                                    region_epoch: Some(metapb::RegionEpoch {
+                                        conf_ver: 1,
+                                        version: 2,
+                                    }),
+                                    peers: vec![metapb::Peer {
+                                        id: 712,
+                                        store_id: 41,
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                },
+                                metapb::Region {
+                                    id: 999,
+                                    start_key: encode_bytes(&[b'x', 0, 0, 9, b'a']),
+                                    end_key: encode_bytes(&[b'x', 0, 0, 9, b'z']),
+                                    region_epoch: Some(metapb::RegionEpoch {
+                                        conf_ver: 1,
+                                        version: 2,
+                                    }),
+                                    ..Default::default()
+                                },
+                            ],
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(req) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                seen_check_hook
+                    .lock()
+                    .unwrap()
+                    .push(req.primary_key.clone());
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    lock_ttl: 0,
+                    commit_version: 0,
+                    action: kvrpcpb::Action::TtlExpireRollback as i32,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::ResolveLockRequest>() {
+                return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+            }
+            panic!("unexpected RPC in API v2 CopSender test");
+        });
+
+        let mock_pd = Arc::new(CachedMockPd::new(vec![r1, r2]));
+        let pd_client = Arc::new(RegionCachePdClient::new(
+            crate::region_cache::RegionCache::new(mock_pd),
+            kv,
+        ));
+
+        // Both Enable and ApiV2NoPrefix must construct cleanly.
+        assert!(CopSender::new(
+            pd_client.clone(),
+            Keyspace::ApiV2NoPrefix,
+            Timestamp::from_version(100),
+        )
+        .is_ok());
+
+        let cop = CopSender::new(pd_client.clone(), ks, Timestamp::from_version(100)).unwrap();
+
+        // 1. locate_key_ranges maps open-ended logical range to clamped logical RegionLocations.
+        let mut backoff = bo();
+        let locs = cop
+            .locate_key_ranges(&mut backoff, &[(vec![], vec![])])
+            .await
+            .unwrap();
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[0].ver_id, r1_ver);
+        assert!(locs[0].start_key.is_empty());
+        assert_eq!(locs[0].end_key, b"m");
+        assert_eq!(locs[1].ver_id, r2_ver);
+        assert_eq!(locs[1].start_key, b"m");
+        assert!(locs[1].end_key.is_empty());
+
+        // 2. send_with_options sets api_version=V2 + keyspace_id=7, encodes ranges & tasks ONCE
+        //    across retries, and decodes resp.range + resp.locked.
+        let req = coprocessor::Request {
+            ranges: vec![coprocessor::KeyRange {
+                start: b"a".to_vec(),
+                end: vec![],
+            }],
+            tasks: vec![coprocessor::StoreBatchTask {
+                region_id: 702,
+                ranges: vec![coprocessor::KeyRange {
+                    start: b"m".to_vec(),
+                    end: b"z".to_vec(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let res = cop
+            .send(&mut backoff, &r1_ver, req, Duration::from_secs(5))
+            .await
+            .unwrap();
+        {
+            let recorded = seen_reqs.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "expected initial attempt + 1 retry");
+            for sent in recorded.iter() {
+                let ctx = sent.context.as_ref().unwrap();
+                assert_eq!(ctx.api_version, kvrpcpb::ApiVersion::V2 as i32);
+                assert_eq!(ctx.keyspace_id, 7);
+                assert_eq!(sent.ranges[0].start, [prefix.as_slice(), b"a"].concat());
+                assert_eq!(sent.ranges[0].end, end_prefix.to_vec());
+                assert_eq!(
+                    sent.tasks[0].ranges[0].start,
+                    [prefix.as_slice(), b"m"].concat()
+                );
+                assert_eq!(
+                    sent.tasks[0].ranges[0].end,
+                    [prefix.as_slice(), b"z"].concat()
+                );
+            }
+        }
+        let resp_range = res.resp.range.expect("expected decoded resp.range");
+        assert_eq!(resp_range.start, b"a");
+        assert!(resp_range.end.is_empty(), "cross-keyspace end must clamp");
+        let decoded_lock = res.resp.locked.expect("expected decoded resp.locked");
+        assert_eq!(decoded_lock.key, b"k1");
+        assert_eq!(decoded_lock.shared_lock_infos[0].key, b"k1");
+        assert_eq!(decoded_lock.shared_lock_infos[0].primary_lock, b"p1");
+
+        // 3. resolve_lock re-encodes the decoded SharedLock wrapper back to physical keys.
+        cop.resolve_lock(&mut backoff, decoded_lock).await.unwrap();
+        assert_eq!(
+            *seen_check_primary.lock().unwrap(),
+            vec![[prefix.as_slice(), b"p1"].concat()]
+        );
+
+        // 4. EpochNotMatch updates RegionCache with raw physical bounds while returning decoded
+        //    logical EpochNotMatch (filtering out-of-keyspace region 999).
+        let res_enm = cop
+            .send(
+                &mut backoff,
+                &r2_ver,
+                coprocessor::Request::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let enm = res_enm.resp.region_error.unwrap().epoch_not_match.unwrap();
+        assert_eq!(enm.current_regions.len(), 1);
+        assert_eq!(enm.current_regions[0].id, 702);
+        assert_eq!(enm.current_regions[0].start_key, b"m");
+        assert_eq!(enm.current_regions[0].end_key, b"t");
     }
 }
