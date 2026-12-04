@@ -46,6 +46,7 @@ pub trait KvConnect: Sized + Send + Sync + 'static {
     }
 }
 
+// go: client-go client.NewRPCClient L3
 #[derive(new, Clone)]
 pub struct TikvConnect {
     security_mgr: Arc<SecurityManager>,
@@ -84,6 +85,7 @@ pub enum StoreType {
 }
 
 impl StoreType {
+    // go: client-go tikvrpc.GetStoreTypeByMeta L1
     /// client-go `tikvrpc.GetStoreTypeByMeta` (tikvrpc/endpoint.go:81-91): by the store's
     /// `engine` label.
     pub fn of_store(store: &metapb::Store) -> StoreType {
@@ -107,6 +109,8 @@ impl KvConnect for TikvConnect {
         self.connect_store(address, StoreType::TiKV).await
     }
 
+    // go: client-go client.connArray.Init L3
+    // go: client-go client.newConnArray L3
     async fn connect_store(&self, address: &str, store_type: StoreType) -> Result<KvRpcClient> {
         let mut clients = Vec::with_capacity(self.connection_count);
         for _ in 0..self.connection_count.max(1) {
@@ -191,6 +195,7 @@ pub trait KvClient {
     async fn dispatch(&self, req: &dyn Request) -> Result<Box<dyn Any>>;
 }
 
+// go: client-go client.connArray.Close L3
 /// This client handles requests for a single TiKV node. It converts the data
 /// types and abstractions of the client program into the grpc data types.
 /// Like client-go (`RPCClient.sendRequest`, internal/client/client.go:619-627), a request that
@@ -220,6 +225,7 @@ impl KvRpcClient {
         }
     }
 
+    // go: client-go client.connArray.Get L2
     fn pick(&self) -> &TikvClient<Channel> {
         let n = self.rpc_clients.len();
         if n == 1 {
@@ -229,8 +235,10 @@ impl KvRpcClient {
     }
 }
 
+// go: client-go tikvrpc.CallRPC L2
 #[async_trait]
 impl KvClient for KvRpcClient {
+    // go: client-go client.RPCClient.sendRequest L3
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
         if let Some(batch) = &self.batch {
             if let Some((cmd, timeout)) = request.batch_cmd(request.default_timeout()) {

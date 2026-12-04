@@ -4,6 +4,7 @@ use crate::proto::kvrpcpb;
 use crate::Error;
 
 // Those that can have a single region error
+// go: client-go tikvrpc.Response.GetRegionError L2
 pub trait HasRegionError {
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error>;
 }

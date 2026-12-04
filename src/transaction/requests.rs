@@ -93,6 +93,7 @@ macro_rules! error_locks {
     };
 }
 
+// go: client-go tikvrpc.NewRequest L3
 pub fn new_get_request(key: Vec<u8>, timestamp: u64) -> kvrpcpb::GetRequest {
     let mut req = kvrpcpb::GetRequest::default();
     req.key = key;

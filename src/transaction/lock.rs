@@ -999,6 +999,7 @@ async fn resolve_lock_with_retry(
         let sent = async { plan.execute().await.map(|_| ()) };
         // R12: concurrent region-wide resolves of one transaction in one region are sent once
         // (client-go `reqCollapse`; lite requests carry keys and are never collapsed).
+        // go: client-go client.reqCollapse.tryCollapseRequest L3
         let result = match pd_client.lock_resolver_state() {
             Some(state) if !lite => state.collapse_resolve(ver_id.id, start_version, sent).await,
             _ => sent.await,
@@ -1158,6 +1159,7 @@ impl LockResolverState {
         }
     }
 
+    // go: client-go client.reqCollapse.collapse L3
     /// Run `send` (a region-wide `ResolveLock` of transaction `start_version` in region
     /// `region_id`) unless the same request is already in flight; then wait for that one
     /// instead (client-go `resolveRegionSf.DoChan`). Only success is shared: if the request

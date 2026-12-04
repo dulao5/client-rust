@@ -19,6 +19,7 @@ use crate::region::RegionWithLeader;
 use crate::region::StoreId;
 use crate::store::Liveness;
 
+// go: client-go tikvrpc.NewReplicaReadRequest L3
 /// Replica selection policy for transactional KV reads.
 ///
 /// Mirrors client-go `kv.ReplicaReadType` (`kv/store_vars.go:58-71`), excluding `Learner`.
