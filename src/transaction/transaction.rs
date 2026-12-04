@@ -159,7 +159,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         Transaction {
             status: Arc::new(AtomicU8::new(status as u8)),
             timestamp,
-            buffer: Buffer::new(options.is_pessimistic()),
+            buffer: Buffer::new(options.is_pessimistic())
+                .with_read_cache(timestamp_version != u64::MAX),
             rpc,
             options,
             keyspace,
@@ -5039,5 +5040,134 @@ mod tests {
         assert_eq!(checked3.len(), 2);
         assert!(checked3[0] >= start_ts);
         assert_eq!(checked3[1], commit_ts);
+    }
+
+    #[tokio::test]
+    async fn batch_get_partial_lock_retains_unlocked_pairs_and_retries_only_locked_keys() {
+        use crate::KvPair;
+
+        let seen_batches = Arc::new(Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
+        let batches_hook = seen_batches.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(req) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    let mut batches = batches_hook.lock().unwrap();
+                    let round = batches.len();
+                    batches.push(req.keys.clone());
+                    if round == 0 {
+                        // k1 and k3 are unlocked; k2 is locked.
+                        return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                            pairs: vec![
+                                kvrpcpb::KvPair {
+                                    key: vec![1],
+                                    value: b"v1".to_vec(),
+                                    ..Default::default()
+                                },
+                                kvrpcpb::KvPair {
+                                    key: vec![2],
+                                    error: Some(kvrpcpb::KeyError {
+                                        locked: Some(kvrpcpb::LockInfo {
+                                            key: vec![2],
+                                            primary_lock: vec![2],
+                                            lock_version: 5,
+                                            lock_ttl: 1,
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                                kvrpcpb::KvPair {
+                                    key: vec![3],
+                                    value: b"v3".to_vec(),
+                                    ..Default::default()
+                                },
+                            ],
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    // Round 2 must only ask for the previously locked key [2].
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: vec![kvrpcpb::KvPair {
+                            key: vec![2],
+                            value: b"v2".to_vec(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 6,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in batch_get partial lock test");
+            },
+        )));
+
+        let mut txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        let mut pairs: Vec<KvPair> = txn
+            .batch_get(vec![vec![1], vec![2], vec![3]])
+            .await
+            .unwrap()
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            pairs,
+            vec![
+                KvPair(vec![1].into(), b"v1".to_vec()),
+                KvPair(vec![2].into(), b"v2".to_vec()),
+                KvPair(vec![3].into(), b"v3".to_vec()),
+            ]
+        );
+        let batches = seen_batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(
+            batches[1],
+            vec![vec![2]],
+            "retry after partial lock must request only the locked key"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_ts_transaction_does_not_cache_reads_between_calls() {
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let gc = get_calls.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::GetRequest>() {
+                    let n = gc.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: format!("v{n}").into_bytes(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in max_ts cache test");
+            },
+        )));
+
+        let mut txn = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            pd,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        assert_eq!(txn.get(vec![1]).await.unwrap(), Some(b"v0".to_vec()));
+        assert_eq!(txn.get(vec![1]).await.unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(get_calls.load(Ordering::SeqCst), 2);
     }
 }

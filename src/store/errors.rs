@@ -141,7 +141,13 @@ impl HasKeyErrors for kvrpcpb::ScanResponse {
 
 impl HasKeyErrors for kvrpcpb::BatchGetResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(self.pairs.iter_mut().map(|pair| pair.error.take()))
+        extract_errors(
+            self.error
+                .take()
+                .into_iter()
+                .map(Some)
+                .chain(self.pairs.iter_mut().map(|pair| pair.error.take())),
+        )
     }
 }
 
@@ -254,5 +260,35 @@ mod test {
 
         let mut resp: Result<kvrpcpb::CommitResponse, _> = Err(internal_err!("some error"));
         assert!(resp.key_errors().is_some());
+    }
+
+    #[test]
+    fn batch_get_response_extracts_top_level_and_pair_key_errors() {
+        let mut resp = kvrpcpb::BatchGetResponse {
+            error: Some(kvrpcpb::KeyError {
+                abort: "top-level error".to_owned(),
+                ..Default::default()
+            }),
+            pairs: vec![
+                kvrpcpb::KvPair {
+                    key: b"k1".to_vec(),
+                    value: b"v1".to_vec(),
+                    ..Default::default()
+                },
+                kvrpcpb::KvPair {
+                    key: b"k2".to_vec(),
+                    error: Some(kvrpcpb::KeyError {
+                        retryable: "pair error".to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let errs = resp.key_errors().expect("expected key errors");
+        assert_eq!(errs.len(), 2);
+        assert!(matches!(&errs[0], Error::KeyError(e) if e.abort == "top-level error"));
+        assert!(matches!(&errs[1], Error::KeyError(e) if e.retryable == "pair error"));
     }
 }

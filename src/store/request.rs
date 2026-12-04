@@ -43,6 +43,9 @@ pub trait Request: Any + Sync + Send + 'static {
     ) -> Result<Box<dyn Any>>;
     fn label(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
     // go: client-go locate.isReadReq L1
     /// Whether this request is a transactional KV read eligible for `Context.replica_read`
     /// (client-go `isReadReq`, `internal/locate/replica_selector.go:599-607`:
@@ -322,6 +325,10 @@ macro_rules! impl_request {
 
             fn as_any(&self) -> &dyn Any {
                 self
+            }
+
+            fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+                Some(self)
             }
 
             fn is_read_req(&self) -> bool {

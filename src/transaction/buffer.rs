@@ -20,6 +20,7 @@ pub struct Buffer {
     primary_key: Option<Key>,
     entry_map: BTreeMap<Key, BufferEntry>,
     is_pessimistic: bool,
+    cache_reads: bool,
 }
 
 impl Buffer {
@@ -31,7 +32,17 @@ impl Buffer {
             primary_key: None,
             entry_map: BTreeMap::new(),
             is_pessimistic,
+            cache_reads: true,
         }
+    }
+
+    /// Control whether snapshot reads are cached in the local buffer.
+    ///
+    /// Disabled for `start_ts == u64::MAX` (`MaxTS`), which always reads the latest committed
+    /// state and must not cache stale values across reads (`client-go` `snapshot.go:1132`).
+    pub fn with_read_cache(mut self, cache_reads: bool) -> Self {
+        self.cache_reads = cache_reads;
+        self
     }
 
     // go: client-go transaction.twoPhaseCommitter.primary L3
@@ -330,8 +341,11 @@ impl Buffer {
             .unwrap_or(MutationValue::Undetermined)
     }
 
-    // go: client-go txnsnapshot.KVSnapshot.UpdateSnapshotCache L3
+    // go: client-go txnsnapshot.KVSnapshot.UpdateSnapshotCache L2
     fn update_cache(&mut self, key: Key, value: Option<Value>) {
+        if !self.cache_reads {
+            return;
+        }
         match self.entry_map.get(&key) {
             Some(BufferEntry::Locked(None)) => {
                 self.entry_map.insert(key, BufferEntry::Locked(Some(value)));
@@ -712,5 +726,51 @@ mod tests {
                 .unwrap(),
             val
         );
+    }
+
+    #[test]
+    fn max_ts_read_cache_disabled_refetches_without_panicking() {
+        let mut buffer = Buffer::new(false).with_read_cache(false);
+        let key: Key = b"k1".to_vec().into();
+
+        // Consecutive get_or_else calls see updated values and never panic on mismatch.
+        let v1 =
+            block_on(buffer.get_or_else(key.clone(), |_| ready(Ok(Some(b"v1".to_vec()))))).unwrap();
+        assert_eq!(v1, Some(b"v1".to_vec()));
+        let v2 =
+            block_on(buffer.get_or_else(key.clone(), |_| ready(Ok(Some(b"v2".to_vec()))))).unwrap();
+        assert_eq!(v2, Some(b"v2".to_vec()));
+
+        // Consecutive batch_get_or_else calls re-fetch and see updated values.
+        let b1: Vec<KvPair> =
+            block_on(buffer.batch_get_or_else(std::iter::once(key.clone()), |_| {
+                ready(Ok(vec![KvPair(b"k1".to_vec().into(), b"v3".to_vec())]))
+            }))
+            .unwrap()
+            .collect();
+        assert_eq!(b1, vec![KvPair(b"k1".to_vec().into(), b"v3".to_vec())]);
+        let b2: Vec<KvPair> =
+            block_on(buffer.batch_get_or_else(std::iter::once(key.clone()), |_| {
+                ready(Ok(vec![KvPair(b"k1".to_vec().into(), b"v4".to_vec())]))
+            }))
+            .unwrap()
+            .collect();
+        assert_eq!(b2, vec![KvPair(b"k1".to_vec().into(), b"v4".to_vec())]);
+
+        // scan_and_fetch with update_cache=true also does not cache or panic when values change.
+        let s1: Vec<KvPair> =
+            block_on(buffer.scan_and_fetch((..).into(), 10, true, false, |_, _| {
+                ready(Ok(vec![KvPair(b"k1".to_vec().into(), b"v5".to_vec())]))
+            }))
+            .unwrap()
+            .collect();
+        assert_eq!(s1, vec![KvPair(b"k1".to_vec().into(), b"v5".to_vec())]);
+        let s2: Vec<KvPair> =
+            block_on(buffer.scan_and_fetch((..).into(), 10, true, false, |_, _| {
+                ready(Ok(vec![KvPair(b"k1".to_vec().into(), b"v6".to_vec())]))
+            }))
+            .unwrap()
+            .collect();
+        assert_eq!(s2, vec![KvPair(b"k1".to_vec().into(), b"v6".to_vec())]);
     }
 }

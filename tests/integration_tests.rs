@@ -1645,3 +1645,130 @@ async fn txn_update_gc_safepoint_returns_active_safepoint() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[serial]
+async fn txn_batch_get_chunking_and_max_ts_no_cache() -> Result<()> {
+    use tikv_client::TimestampExt;
+
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    // 1. Write 5,200 keys (> BATCH_GET_SIZE = 5120) and read all of them via batch_get.
+    const TOTAL_KEYS: usize = 5200;
+    let keys: Vec<Key> = (0..TOTAL_KEYS)
+        .map(|i| Key::from(format!("bg_chunk_{i:05}").into_bytes()))
+        .collect();
+    for chunk in keys.chunks(500) {
+        let mut txn = client.begin_optimistic().await?;
+        for k in chunk {
+            txn.put(k.clone(), b"v1".to_vec()).await?;
+        }
+        txn.commit().await?;
+    }
+
+    let mut snap = client.snapshot(
+        client.current_timestamp().await?,
+        TransactionOptions::new_optimistic(),
+    );
+    let got: HashMap<Key, Value> = snap
+        .batch_get(keys.clone())
+        .await?
+        .map(|KvPair(k, v)| (k, v))
+        .collect();
+    assert_eq!(got.len(), TOTAL_KEYS);
+    assert_eq!(got.get(&keys[0]).map(Vec::as_slice), Some(b"v1".as_slice()));
+    assert_eq!(
+        got.get(&keys[TOTAL_KEYS - 1]).map(Vec::as_slice),
+        Some(b"v1".as_slice())
+    );
+
+    // 2. MaxTS (u64::MAX) snapshot must not cache reads across calls or panic when values change.
+    let mut max_snap = client.snapshot(
+        tikv_client::Timestamp::from_version(u64::MAX),
+        TransactionOptions::new_optimistic(),
+    );
+    assert_eq!(max_snap.get(keys[0].clone()).await?, Some(b"v1".to_vec()));
+
+    let mut updater = client.begin_optimistic().await?;
+    updater.put(keys[0].clone(), b"v2".to_vec()).await?;
+    updater.commit().await?;
+
+    assert_eq!(max_snap.get(keys[0].clone()).await?, Some(b"v2".to_vec()));
+    let bg_after: Vec<KvPair> = max_snap.batch_get(vec![keys[0].clone()]).await?.collect();
+    assert_eq!(bg_after, vec![KvPair(keys[0].clone(), b"v2".to_vec())]);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn txn_cleanup_pessimistic_locks_live() -> Result<()> {
+    use tikv_client::transaction::ResolveLocksOptions;
+
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    let k1 = Key::from(b"cleanup_pess_k1".to_vec());
+    let k2 = Key::from(b"cleanup_pess_k2".to_vec());
+
+    // Acquire real TiKV pessimistic locks on primary + secondary keys without committing.
+    let mut pess = client
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(tikv_client::CheckLevel::None),
+        )
+        .await?;
+    pess.put(k1.clone(), b"v1".to_vec()).await?;
+    pess.put(k2.clone(), b"v2".to_vec()).await?;
+
+    let safepoint = client.current_timestamp().await?;
+    let locks_before = client
+        .scan_locks(
+            &safepoint,
+            b"cleanup_pess_".to_vec()..b"cleanup_pess`".to_vec(),
+            64,
+        )
+        .await?;
+    assert_eq!(locks_before.len(), 2);
+
+    // cleanup_locks rolls back both pessimistic locks via PessimisticRollback without panicking or
+    // leaving orphaned locks.
+    let res = client
+        .cleanup_locks(
+            b"cleanup_pess_".to_vec()..b"cleanup_pess`".to_vec(),
+            &safepoint,
+            ResolveLocksOptions::default(),
+        )
+        .await?;
+    assert!(res.resolved_locks >= 2);
+
+    let locks_after = client
+        .scan_locks(
+            &safepoint,
+            b"cleanup_pess_".to_vec()..b"cleanup_pess`".to_vec(),
+            64,
+        )
+        .await?;
+    assert!(locks_after.is_empty());
+
+    // Subsequent optimistic transaction writes both keys cleanly.
+    let mut writer = client.begin_optimistic().await?;
+    writer.put(k1.clone(), b"after1".to_vec()).await?;
+    writer.put(k2.clone(), b"after2".to_vec()).await?;
+    writer.commit().await?;
+
+    let mut snap = client.snapshot(
+        client.current_timestamp().await?,
+        TransactionOptions::new_optimistic(),
+    );
+    assert_eq!(snap.get(k1).await?, Some(b"after1".to_vec()));
+    assert_eq!(snap.get(k2).await?, Some(b"after2".to_vec()));
+
+    Ok(())
+}
