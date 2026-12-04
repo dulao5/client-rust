@@ -45,6 +45,7 @@ use crate::store::{region_stream_for_keys, region_stream_for_range};
 use crate::timestamp::TimestampExt;
 use crate::transaction::requests::kvrpcpb::prewrite_request::PessimisticAction;
 use crate::transaction::HasLocks;
+use crate::transaction::PartialBatchGet;
 use crate::util::iter::FlatMapOkIterExt;
 use crate::Error;
 use crate::KvPair;
@@ -52,26 +53,29 @@ use crate::Result;
 use crate::Value;
 
 // implement HasLocks for a response type that has a `pairs` field,
-// where locks can be extracted from both the `pairs` and `error` fields
+// where locks can be extracted from both the `error` and `pairs` fields
 macro_rules! pair_locks {
     ($response_type:ty) => {
-        // go: client-go txnsnapshot.collectBatchGetResponseData L3
+        // go: client-go txnsnapshot.collectBatchGetResponseData L2
         impl HasLocks for $response_type {
             fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
-                if self.pairs.is_empty() {
-                    self.error
-                        .as_mut()
-                        .and_then(|error| error.locked.take())
-                        .into_iter()
-                        .collect()
-                } else {
-                    self.pairs
-                        .iter_mut()
-                        .filter_map(|pair| {
-                            pair.error.as_mut().and_then(|error| error.locked.take())
-                        })
-                        .collect()
+                // When a response-level error is present, inspect only `self.error` and skip
+                // `self.pairs` (`client-go` `snapshot.go:416-423`): a non-lock top-level KeyError
+                // must surface immediately instead of being overwritten by a lock-resolution retry.
+                if let Some(error) = self.error.as_mut() {
+                    return error.locked.take().into_iter().collect();
                 }
+                if self
+                    .pairs
+                    .iter()
+                    .any(|pair| pair.error.as_ref().is_some_and(|e| e.locked.is_none()))
+                {
+                    return Vec::new();
+                }
+                self.pairs
+                    .iter_mut()
+                    .filter_map(|pair| pair.error.as_mut().and_then(|error| error.locked.take()))
+                    .collect()
             }
         }
     };
@@ -137,7 +141,44 @@ impl KvRequest for kvrpcpb::BatchGetRequest {
     type Response = kvrpcpb::BatchGetResponse;
 }
 
-shardable_keys!(kvrpcpb::BatchGetRequest);
+// go: client-go txnsnapshot.appendBatchKeysBySize L2
+/// Maximum number of keys sent in a single per-region `BatchGet` RPC (`client-go` `batchGetSize`,
+/// `txnkv/txnsnapshot/snapshot.go:74, 370-383`).
+pub(crate) const BATCH_GET_SIZE: usize = 5120;
+
+impl Shardable for kvrpcpb::BatchGetRequest {
+    type Shard = Vec<Vec<u8>>;
+
+    fn shards(
+        &self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        let mut keys = self.keys.clone();
+        keys.sort();
+        region_stream_for_keys(keys.into_iter(), pd_client.clone())
+            .flat_map(|result| match result {
+                Ok((keys, region)) => {
+                    let chunks: Vec<Vec<Vec<u8>>> = keys
+                        .chunks(BATCH_GET_SIZE)
+                        .map(|chunk| chunk.to_vec())
+                        .collect();
+                    stream::iter(chunks)
+                        .map(move |batch| Ok((batch, region.clone())))
+                        .boxed()
+                }
+                Err(e) => stream::iter(Err(e)).boxed(),
+            })
+            .boxed()
+    }
+
+    fn apply_shard(&mut self, shard: Self::Shard) {
+        self.keys = shard;
+    }
+
+    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
+        self.set_leader(&store.region_with_leader)
+    }
+}
 
 impl Merge<kvrpcpb::BatchGetResponse> for Collect {
     type Out = Vec<KvPair>;
@@ -710,14 +751,27 @@ pub struct TransactionStatus {
     // go: client-go txnlock.TxnStatus.Action L2
     pub action: kvrpcpb::Action,
     pub is_expired: bool, // Available only when kind is Locked.
+    /// Raw protobuf `action` when TiKV returned a newer/unknown enum value not in `kvrpcpb::Action`.
+    pub(crate) unknown_action: Option<i32>,
 }
 
 impl From<kvrpcpb::CheckTxnStatusResponse> for TransactionStatus {
     fn from(mut resp: kvrpcpb::CheckTxnStatusResponse) -> TransactionStatus {
+        let (action, unknown_action) = match Action::try_from(resp.action) {
+            Ok(action) => (action, None),
+            Err(_) => {
+                log::warn!(
+                    action = resp.action;
+                    "unknown CheckTxnStatus action; treating as undetermined"
+                );
+                (Action::NoAction, Some(resp.action))
+            }
+        };
         TransactionStatus {
-            action: Action::try_from(resp.action).unwrap(),
+            action,
             kind: (resp.commit_version, resp.lock_ttl, resp.lock_info.take()).into(),
             is_expired: false,
+            unknown_action,
         }
     }
 }
@@ -745,6 +799,7 @@ impl TransactionStatus {
             kind,
             action: kvrpcpb::Action::NoAction,
             is_expired: false,
+            unknown_action: None,
         }
     }
 
@@ -775,12 +830,15 @@ impl TransactionStatus {
         match self.kind {
             TransactionStatusKind::Committed(..) => true,
             // go: client-go txnlock.TxnStatus.IsRolledBack L1
-            TransactionStatusKind::RolledBack => matches!(
-                self.action,
-                kvrpcpb::Action::NoAction
-                    | kvrpcpb::Action::LockNotExistRollback
-                    | kvrpcpb::Action::TtlExpireRollback
-            ),
+            TransactionStatusKind::RolledBack => {
+                self.unknown_action.is_none()
+                    && matches!(
+                        self.action,
+                        kvrpcpb::Action::NoAction
+                            | kvrpcpb::Action::LockNotExistRollback
+                            | kvrpcpb::Action::TtlExpireRollback
+                    )
+            }
             TransactionStatusKind::Locked(..) => false,
         }
     }
@@ -966,7 +1024,85 @@ impl SecondaryLocksStatus {
     }
 }
 
-pair_locks!(kvrpcpb::BatchGetResponse);
+// go: client-go txnsnapshot.collectBatchGetResponseData L2
+impl HasLocks for kvrpcpb::BatchGetResponse {
+    fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
+        if let Some(error) = self.error.as_mut() {
+            return error.locked.take().into_iter().collect();
+        }
+        if self
+            .pairs
+            .iter()
+            .any(|pair| pair.error.as_ref().is_some_and(|e| e.locked.is_none()))
+        {
+            return Vec::new();
+        }
+        self.pairs
+            .iter_mut()
+            .filter_map(|pair| pair.error.as_mut().and_then(|error| error.locked.take()))
+            .collect()
+    }
+
+    fn take_locks_with_batch_get_partial(
+        &mut self,
+    ) -> (Vec<kvrpcpb::LockInfo>, Option<PartialBatchGet>) {
+        // When a response-level error is present, inspect only `self.error` and skip `self.pairs`
+        // (`client-go` `snapshot.go:416-423, 687-691`). A non-lock top-level `KeyError` returns
+        // empty locks so `ResolveLock` exits immediately and surfaces it.
+        if let Some(error) = self.error.as_mut() {
+            return (error.locked.take().into_iter().collect(), None);
+        }
+        // If any pair carries a non-lock `KeyError`, exit immediately without extracting locks or
+        // mutating `self.pairs` (`client-go` `snapshot.go:431-434`).
+        if self
+            .pairs
+            .iter()
+            .any(|pair| pair.error.as_ref().is_some_and(|e| e.locked.is_none()))
+        {
+            return (Vec::new(), None);
+        }
+        let pairs = std::mem::take(&mut self.pairs);
+        let mut locks = Vec::new();
+        let mut locked_keys = Vec::new();
+        let mut kept_pairs = Vec::with_capacity(pairs.len());
+        for mut pair in pairs {
+            if let Some(lock) = pair.error.as_mut().and_then(|error| error.locked.take()) {
+                let retry_key = if !lock.key.is_empty() {
+                    lock.key.clone()
+                } else {
+                    pair.key
+                };
+                locked_keys.push(retry_key);
+                locks.push(lock);
+            } else {
+                kept_pairs.push(pair);
+            }
+        }
+        if locks.is_empty() {
+            self.pairs = kept_pairs;
+            (Vec::new(), None)
+        } else {
+            (
+                locks,
+                Some(PartialBatchGet {
+                    kept_pairs,
+                    locked_keys,
+                }),
+            )
+        }
+    }
+
+    fn prepend_batch_get_pairs(&mut self, mut pairs: Vec<kvrpcpb::KvPair>) {
+        // If the final response carried a region error, leave it alone so `RetryableMultiRegion`
+        // can re-shard and re-execute the original batch cleanly without duplicate pairs.
+        if self.region_error.is_some() {
+            return;
+        }
+        pairs.append(&mut self.pairs);
+        self.pairs = pairs;
+    }
+}
+
 pair_locks!(kvrpcpb::ScanResponse);
 error_locks!(kvrpcpb::GetResponse);
 error_locks!(kvrpcpb::ResolveLockResponse);
@@ -1299,6 +1435,7 @@ mod tests {
             kind: TransactionStatusKind::Committed(Timestamp::from_version(5)),
             action: kvrpcpb::Action::NoAction,
             is_expired: false,
+            unknown_action: None,
         };
         assert!(committed.is_cacheable());
 
@@ -1311,6 +1448,7 @@ mod tests {
                 kind: TransactionStatusKind::RolledBack,
                 action,
                 is_expired: false,
+                unknown_action: None,
             };
             assert!(rolled_back.is_determined(), "{action:?}");
             assert!(rolled_back.is_cacheable(), "{action:?}");
@@ -1328,6 +1466,7 @@ mod tests {
                 kind: TransactionStatusKind::RolledBack,
                 action,
                 is_expired: false,
+                unknown_action: None,
             };
             assert!(!undetermined.is_determined(), "{action:?}");
             assert!(!undetermined.is_cacheable(), "{action:?}");
@@ -1346,6 +1485,7 @@ mod tests {
             ),
             action: kvrpcpb::Action::NoAction,
             is_expired: true,
+            unknown_action: None,
         };
         assert!(!expired_async_commit_lock.is_cacheable());
     }
@@ -1568,5 +1708,164 @@ mod tests {
             TransactionStatusKind::from((42, 3_000, Some(info))),
             TransactionStatusKind::Locked(3_000, ref l) if l.key == b"k"
         ));
+    }
+
+    #[test]
+    fn check_txn_status_unknown_action_does_not_panic_and_is_undetermined() {
+        let status = TransactionStatus::from(kvrpcpb::CheckTxnStatusResponse {
+            action: 999,
+            commit_version: 0,
+            lock_ttl: 0,
+            ..Default::default()
+        });
+        assert_eq!(status.unknown_action, Some(999));
+        assert!(!status.is_determined());
+        assert!(!status.is_cacheable());
+    }
+
+    #[test]
+    fn batch_get_response_extracts_top_level_lock_even_when_pairs_non_empty() {
+        use crate::transaction::HasLocks;
+
+        let mut resp = kvrpcpb::BatchGetResponse {
+            error: Some(kvrpcpb::KeyError {
+                locked: Some(kvrpcpb::LockInfo {
+                    key: b"k0".to_vec(),
+                    lock_version: 10,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            pairs: vec![kvrpcpb::KvPair {
+                key: b"k1".to_vec(),
+                value: b"v1".to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (locks, partial) = resp.take_locks_with_batch_get_partial();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].key, b"k0");
+        assert!(
+            partial.is_none(),
+            "response-level error must not narrow pending keys or collect partial pairs"
+        );
+    }
+
+    #[test]
+    fn batch_get_and_scan_non_lock_key_error_not_swallowed_by_sibling_lock() {
+        use crate::store::HasKeyErrors;
+        use crate::transaction::HasLocks;
+
+        // 1. BatchGetResponse with top-level non-lock KeyError + locked pair: must return empty
+        //    locks and preserve top-level error for HasKeyErrors (`snapshot.go:416-423`).
+        let mut resp = kvrpcpb::BatchGetResponse {
+            error: Some(kvrpcpb::KeyError {
+                abort: "quota exceeded".to_owned(),
+                ..Default::default()
+            }),
+            pairs: vec![kvrpcpb::KvPair {
+                key: b"k1".to_vec(),
+                error: Some(kvrpcpb::KeyError {
+                    locked: Some(kvrpcpb::LockInfo {
+                        key: b"k1".to_vec(),
+                        lock_version: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (locks, partial) = resp.take_locks_with_batch_get_partial();
+        assert!(locks.is_empty());
+        assert!(partial.is_none());
+        assert!(resp.take_locks().is_empty());
+        assert!(resp.key_errors().is_some());
+
+        // 2. BatchGetResponse with error=None, pairs[0] non-lock KeyError, pairs[1] locked:
+        //    must return empty locks without mutating self.pairs (`snapshot.go:431-434`).
+        let mut resp2 = kvrpcpb::BatchGetResponse {
+            error: None,
+            pairs: vec![
+                kvrpcpb::KvPair {
+                    key: b"k0".to_vec(),
+                    error: Some(kvrpcpb::KeyError {
+                        retryable: "storage error".to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                kvrpcpb::KvPair {
+                    key: b"k1".to_vec(),
+                    error: Some(kvrpcpb::KeyError {
+                        locked: Some(kvrpcpb::LockInfo {
+                            key: b"k1".to_vec(),
+                            lock_version: 10,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (locks2, partial2) = resp2.take_locks_with_batch_get_partial();
+        assert!(locks2.is_empty());
+        assert!(partial2.is_none());
+        assert_eq!(resp2.pairs.len(), 2);
+        assert!(resp2.key_errors().is_some());
+
+        // 3. ScanResponse with top-level non-lock KeyError + locked pair: must return empty locks.
+        let mut scan = kvrpcpb::ScanResponse {
+            error: Some(kvrpcpb::KeyError {
+                abort: "scan aborted".to_owned(),
+                ..Default::default()
+            }),
+            pairs: vec![kvrpcpb::KvPair {
+                key: b"k1".to_vec(),
+                error: Some(kvrpcpb::KeyError {
+                    locked: Some(kvrpcpb::LockInfo {
+                        key: b"k1".to_vec(),
+                        lock_version: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(scan.take_locks().is_empty());
+        assert!(scan.key_errors().is_some());
+    }
+
+    #[tokio::test]
+    async fn batch_get_shards_chunks_single_region_at_5120_keys() {
+        use std::sync::Arc;
+
+        use futures::StreamExt;
+
+        use super::new_batch_get_request;
+        use super::BATCH_GET_SIZE;
+        use crate::mock::MockPdClient;
+        use crate::request::Shardable;
+
+        let pd = Arc::new(MockPdClient::default());
+        // Keys starting with 0x00 all fall in region 1 ([0]..[10]).
+        let total = BATCH_GET_SIZE * 2 + 1760;
+        let keys: Vec<Vec<u8>> = (0..total)
+            .map(|i| {
+                let mut k = vec![0u8];
+                k.extend_from_slice(&(i as u32).to_be_bytes());
+                k
+            })
+            .collect();
+        let req = new_batch_get_request(keys, 100);
+        let shards: Vec<Vec<Vec<u8>>> = req.shards(&pd).map(|res| res.unwrap().0).collect().await;
+        let sizes: Vec<usize> = shards.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![BATCH_GET_SIZE, BATCH_GET_SIZE, 1760]);
     }
 }

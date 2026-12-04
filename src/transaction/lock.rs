@@ -82,11 +82,15 @@ impl std::fmt::Display for GoTxnStatusDisplay<'_> {
             TransactionStatusKind::RolledBack => (0, 0),
             TransactionStatusKind::Locked(ttl, _) => (*ttl, 0),
         };
-        write!(
-            f,
-            "ttl:{ttl} commit_ts:{commit_ts} action: {}",
-            self.0.action.as_str_name()
-        )
+        if let Some(raw) = self.0.unknown_action {
+            write!(f, "ttl:{ttl} commit_ts:{commit_ts} action: Unknown({raw})")
+        } else {
+            write!(
+                f,
+                "ttl:{ttl} commit_ts:{commit_ts} action: {}",
+                self.0.action.as_str_name()
+            )
+        }
     }
 }
 
@@ -283,6 +287,7 @@ pub(crate) async fn resolve_locks_with_expiry(
     .await
 }
 
+#[cfg(test)]
 pub async fn resolve_locks(
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
@@ -653,17 +658,14 @@ pub(crate) async fn resolve_locks_impl(
             LockAction::Resolve {
                 commit_version,
                 keys,
+                read,
             } => {
                 metrics::lock_resolver(LockMetric::Expired);
                 if for_read {
-                    // lock_resolver.go:624-634: rolled back, or committed after the read →
-                    // ignore; committed at or before it → read through.
-                    let verdict = if commit_version == 0 || commit_version > caller_start_ts {
-                        ReadVerdict::Ignore
-                    } else {
-                        ReadVerdict::Access
-                    };
-                    out.classify(lock.lock_version, verdict);
+                    if read == ReadVerdict::Neither {
+                        metrics::lock_resolver(LockMetric::NotExpired);
+                    }
+                    out.classify(lock.lock_version, read);
                 }
                 (commit_version, keys)
             }
@@ -687,6 +689,9 @@ pub(crate) async fn resolve_locks_impl(
             LockAction::Done { read } => {
                 metrics::lock_resolver(LockMetric::Expired);
                 if for_read {
+                    if read == ReadVerdict::Neither {
+                        metrics::lock_resolver(LockMetric::NotExpired);
+                    }
                     out.classify(lock.lock_version, read);
                 }
                 continue;
@@ -706,7 +711,8 @@ pub(crate) async fn resolve_locks_impl(
             );
             continue;
         }
-        // go: client-go txnlock.LockResolver.resolveAsyncResolveData L3
+        // go: client-go txnlock.LockResolver.resolveAsyncResolveData L2
+        let is_async_commit = !keys.is_empty();
         let regions = clean_regions.entry(lock.lock_version).or_default();
         let plan = ResolvePlan::new(&lock, keys, lite);
         for (key, lite) in plan.requests() {
@@ -715,6 +721,7 @@ pub(crate) async fn resolve_locks_impl(
                 &lock,
                 commit_version,
                 lite,
+                is_async_commit,
                 pd_client.clone(),
                 keyspace,
                 region_backoff.clone(),
@@ -723,7 +730,7 @@ pub(crate) async fn resolve_locks_impl(
             .await?;
         }
     }
-    if !out.live.is_empty() {
+    if out.ms_before_expired > 0 {
         metrics::lock_resolver(LockMetric::WaitExpired);
     }
     Ok(out)
@@ -773,10 +780,13 @@ impl ReadVerdict {
 /// What `resolve_locks` has to do about one encountered lock.
 enum LockAction {
     /// The transaction's fate is known: resolve its locks with `commit_version` (zero rolls
-    /// back) in the regions of `keys` and of the encountered lock itself.
+    /// back) in the regions of `keys` and of the encountered lock itself. `read` records how
+    /// a read at `caller_start_ts` classifies the underlying [`TransactionStatus`]
+    /// (`lock_resolver.go:624-639`).
     Resolve {
         commit_version: u64,
         keys: Vec<Vec<u8>>,
+        read: ReadVerdict,
     },
     /// The transaction is still alive; its primary lock is reported back to the caller.
     /// `min_commit_ts_pushed`: `CheckTxnStatus` answered `MinCommitTsPushed`.
@@ -794,15 +804,18 @@ enum LockAction {
 
 impl LockAction {
     /// The action for a transaction whose `CheckTxnStatus` answer is taken as is.
-    fn from_status(status: &TransactionStatus) -> Self {
+    fn from_status(status: &TransactionStatus, caller_start_ts: u64) -> Self {
+        let read = ReadVerdict::of(status, caller_start_ts);
         match &status.kind {
             TransactionStatusKind::Committed(ts) => LockAction::Resolve {
                 commit_version: ts.version(),
                 keys: Vec::new(),
+                read,
             },
             TransactionStatusKind::RolledBack => LockAction::Resolve {
                 commit_version: 0,
                 keys: Vec::new(),
+                read,
             },
             TransactionStatusKind::Locked(ttl, primary_lock) => LockAction::Live {
                 primary_lock: primary_lock.clone(),
@@ -818,6 +831,10 @@ impl LockAction {
 /// (lock_resolver.go:1208). TiDB's `tikv-client.resolve-lock-lite-threshold`; not
 /// configurable here yet.
 pub(crate) const RESOLVE_LOCK_LITE_THRESHOLD: u64 = 16;
+
+/// `client-go` `client.MaxWriteExecutionTime` (`20s`, `internal/client/client.go`), applied to
+/// `ResolveLock` (single and batch) and `PessimisticRollback` RPCs (`lock_resolver.go:370, 1241, 1311`).
+const MAX_WRITE_EXECUTION_TIME_MS: u64 = 20_000;
 
 /// Backoff of a background lock cleanup: client-go gives it its own backoffer of
 /// `asyncResolveLockMaxBackoff` = 40 s (lock_resolver.go:48, :586, :1093). Here an attempt
@@ -880,6 +897,7 @@ fn resolve_in_background(
     keyspace: Keyspace,
 ) {
     let lock_for_log = lock.clone();
+    let is_async_commit = !keys.is_empty();
     let plan = ResolvePlan::new(lock, keys, lite);
     tokio::spawn(async move {
         let mut regions = HashSet::new();
@@ -889,6 +907,7 @@ fn resolve_in_background(
                 &lock_for_log,
                 commit_version,
                 lite,
+                is_async_commit,
                 pd_client.clone(),
                 keyspace,
                 ASYNC_RESOLVE_LOCK_BACKOFF,
@@ -917,6 +936,7 @@ async fn pessimistic_rollback_lock(
     keyspace: Keyspace,
     region_backoff: Backoff,
 ) -> Result<()> {
+    metrics::lock_resolver(LockMetric::QueryResolveLocks);
     if lock.key == lock.primary_lock {
         // The lock is its transaction's primary: the CheckTxnStatus just sent to this very
         // key, with `resolving_pessimistic_lock` set, has already unlocked it if it had
@@ -929,11 +949,14 @@ async fn pessimistic_rollback_lock(
     } else {
         lock.lock_for_update_ts
     };
-    let req = requests::new_pessimistic_rollback_request(
+    let mut req = requests::new_pessimistic_rollback_request(
         vec![lock.key.clone()],
         lock.lock_version,
         for_update_ts,
     );
+    req.context
+        .get_or_insert_with(Default::default)
+        .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
     let plan = crate::request::PlanBuilder::new(pd_client, keyspace, req)
         .retry_multi_region(region_backoff)
         .extract_error()
@@ -942,19 +965,24 @@ async fn pessimistic_rollback_lock(
     Ok(())
 }
 
-// go: client-go txnlock.LockResolver.resolveRegionLocks L3
+// go: client-go txnlock.LockResolver.resolveRegionLocks L2
 /// Resolve every lock of transaction `start_version` in the region holding `key`, unless that
 /// region is already in `clean_regions`. ResolveLock sweeps the whole region, so one successful
 /// request per region is enough no matter how many of the transaction's keys point to it.
 ///
 /// `lite`: resolve `key` alone (`ResolveLockRequest.keys = [key]`, client-go
 /// lock_resolver.go:1230-1235); the region is then not recorded as clean (:1267).
+///
+/// `swallow_key_error`: when resolving an async-commit transaction's locks (`resolveRegionLocks`,
+/// `lock_resolver.go:1196-1201`), log and ignore `KeyError` responses so remaining regions still
+/// resolve cleanly; 2PC `resolveLock` (`:1262-1266`) returns the `KeyError`.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_lock_with_retry(
     key: &Key,
     lock: &kvrpcpb::LockInfo,
     commit_version: u64,
     lite: bool,
+    swallow_key_error: bool,
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
     mut backoff: Backoff,
@@ -974,6 +1002,10 @@ async fn resolve_lock_with_retry(
         }
         let mut request =
             requests::new_resolve_lock_request(start_version, commit_version, is_txn_file);
+        request
+            .context
+            .get_or_insert_with(Default::default)
+            .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
         if lite {
             metrics::lock_resolver(LockMetric::ResolveLockLite);
             request.keys = vec![key.to_vec()];
@@ -1041,6 +1073,9 @@ async fn resolve_lock_with_retry(
                         };
                         "resolveLock error"
                     );
+                    if swallow_key_error {
+                        return Ok(());
+                    }
                     return Err(Error::KeyError(key_err));
                 }
                 Some(e) => return Err(e),
@@ -1362,7 +1397,9 @@ impl LockResolver {
             {
                 primary_lock
             }
-            TransactionStatusKind::Locked(..) => return Ok(LockAction::from_status(&status)),
+            TransactionStatusKind::Locked(..) => {
+                return Ok(LockAction::from_status(&status, caller_start_ts))
+            }
             _ if is_pessimistic(lock) => {
                 // The primary named by this pessimistic lock is gone, but that does not settle
                 // the transaction's fate: when resolving a pessimistic lock TiKV deliberately
@@ -1379,7 +1416,7 @@ impl LockResolver {
                     read: ReadVerdict::of(&status, caller_start_ts),
                 });
             }
-            _ => return Ok(LockAction::from_status(&status)),
+            _ => return Ok(LockAction::from_status(&status, caller_start_ts)),
         };
 
         // TiKV will not roll back an expired async-commit primary: the transaction's decision
@@ -1407,7 +1444,7 @@ impl LockResolver {
                     keyspace,
                 )
                 .await?;
-            return Ok(LockAction::from_status(&status));
+            return Ok(LockAction::from_status(&status, caller_start_ts));
         }
 
         let commit_version =
@@ -1415,6 +1452,7 @@ impl LockResolver {
         // The recovered status is final: cache it so further locks of this transaction skip
         // the recovery, as client-go's `resolveAsyncCommitLock` does with `saveResolved`.
         let recovered = Arc::new(TransactionStatus::from_commit_version(commit_version));
+        let read = ReadVerdict::of(&recovered, caller_start_ts);
         self.ctx
             .save_resolved(lock.lock_version, recovered.clone())
             .await;
@@ -1427,10 +1465,11 @@ impl LockResolver {
         Ok(LockAction::Resolve {
             commit_version,
             keys,
+            read,
         })
     }
 
-    // go: client-go txnlock.LockResolver.BatchResolveLocks L3
+    // go: client-go txnlock.LockResolver.BatchResolveLocks L2
     /// _Cleanup_ the given locks. Returns whether all the given locks are resolved.
     ///
     /// Note: Will rollback RUNNING transactions. ONLY use in GC.
@@ -1459,10 +1498,11 @@ impl LockResolver {
             {
                 continue;
             }
+            metrics::lock_resolver(LockMetric::Expired);
 
             let l_is_pessimistic = is_pessimistic(&l);
             // Use currentTS = math.MaxUint64 means rollback the txn, no matter the lock is expired or not!
-            let mut status = self
+            let mut status = match self
                 .check_txn_status(
                     pd_client.clone(),
                     keyspace,
@@ -1475,48 +1515,81 @@ impl LockResolver {
                     l_is_pessimistic,
                     l.is_txn_file,
                 )
+                .await
+            {
+                Ok(status) => status,
+                Err(Error::KeyError(key_err))
+                    if key_err.primary_mismatch.is_some() && l_is_pessimistic =>
+                {
+                    pessimistic_rollback_lock(
+                        &l,
+                        pd_client.clone(),
+                        keyspace,
+                        self.region_backoff.clone(),
+                    )
+                    .await?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            if l_is_pessimistic {
+                // Pessimistic locks may point at a stale primary (pingcap/tidb#42937), so their
+                // state cannot be placed in batch `txn_infos`; roll back only this lock after
+                // checking txn status (`pingcap/tidb#45134`, `lock_resolver.go:307-322`).
+                pessimistic_rollback_lock(
+                    &l,
+                    pd_client.clone(),
+                    keyspace,
+                    self.region_backoff.clone(),
+                )
                 .await?;
+                continue;
+            }
 
             // If the transaction uses async commit, check_txn_status will reject rolling back the primary lock.
             // Then we need to check the secondary locks to determine the final status of the transaction.
             if let TransactionStatusKind::Locked(_, lock_info) = &status.kind {
-                let secondary_status = self
-                    .check_all_secondaries(
-                        pd_client.clone(),
-                        keyspace,
-                        lock_info.secondaries.clone(),
-                        txn_id,
-                    )
-                    .await?;
-                debug!(
-                    txn_id = txn_id,
-                    commit_ts:? = secondary_status.commit_ts,
-                    min_commit_version = secondary_status.min_commit_ts,
-                    fallback_2pc = secondary_status.fallback_2pc;
-                    "secondary status"
-                );
-
-                if secondary_status.fallback_2pc {
-                    debug!(txn_id = txn_id; "fallback to 2pc, check_txn_status again");
-                    status = self
-                        .check_txn_status(
+                if lock_info.use_async_commit {
+                    metrics::lock_resolver(LockMetric::ResolveAsyncCommit);
+                    let secondary_status = self
+                        .check_all_secondaries(
                             pd_client.clone(),
                             keyspace,
+                            lock_info.secondaries.clone(),
                             txn_id,
-                            l.primary_lock,
-                            0,
-                            u64::MAX,
-                            true,
-                            true,
-                            l_is_pessimistic,
-                            l.is_txn_file,
                         )
                         .await?;
-                } else {
-                    let commit_ts =
-                        secondary_status.resolved_commit_version(lock_info.min_commit_ts)?;
-                    txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
-                    continue;
+                    debug!(
+                        txn_id = txn_id,
+                        commit_ts:? = secondary_status.commit_ts,
+                        min_commit_version = secondary_status.min_commit_ts,
+                        fallback_2pc = secondary_status.fallback_2pc;
+                        "secondary status"
+                    );
+
+                    if secondary_status.fallback_2pc {
+                        debug!(txn_id = txn_id; "fallback to 2pc, check_txn_status again");
+                        status = self
+                            .check_txn_status(
+                                pd_client.clone(),
+                                keyspace,
+                                txn_id,
+                                l.primary_lock,
+                                0,
+                                u64::MAX,
+                                true,
+                                true,
+                                l_is_pessimistic,
+                                l.is_txn_file,
+                            )
+                            .await?;
+                    } else {
+                        let commit_ts =
+                            secondary_status.resolved_commit_version(lock_info.min_commit_ts)?;
+                        txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
+                        continue;
+                    }
                 }
             }
 
@@ -1533,6 +1606,10 @@ impl LockResolver {
                 }
                 TransactionStatusKind::RolledBack => txn_infos.insert(txn_id, (0, l.is_txn_file)),
             };
+        }
+
+        if txn_infos.is_empty() {
+            return Ok(());
         }
 
         debug!(
@@ -1692,7 +1769,11 @@ impl LockResolver {
     ) -> Result<RegionVerId> {
         let ver_id = store.region_with_leader.ver_id();
         metrics::lock_resolver(LockMetric::BatchResolve);
-        let request = requests::new_batch_resolve_lock_request(txn_infos.clone());
+        let mut request = requests::new_batch_resolve_lock_request(txn_infos.clone());
+        request
+            .context
+            .get_or_insert_with(Default::default)
+            .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
             .single_region_with_store(store.clone())
             .await?
@@ -1759,6 +1840,7 @@ impl LockResolver {
                             kind: TransactionStatusKind::Locked(lock.lock_ttl, lock.clone()),
                             action: kvrpcpb::Action::NoAction,
                             is_expired: false,
+                            unknown_action: None,
                         };
                         return Ok(Arc::new(status));
                     }
@@ -1774,11 +1856,29 @@ impl LockResolver {
     }
 }
 
+/// Unlocked pairs collected from a partial `BatchGetResponse` together with the locked keys that
+/// still need to be retried after lock resolution.
+pub struct PartialBatchGet {
+    pub kept_pairs: Vec<kvrpcpb::KvPair>,
+    pub locked_keys: Vec<Vec<u8>>,
+}
+
 // go: client-go txnlock.ExtractLockFromKeyErr L3
 pub trait HasLocks {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
         Vec::new()
     }
+
+    /// Extract locks and, for `BatchGetResponse` without a response-level `error`, also
+    /// partition out already-unlocked pairs and the subset of locked keys to retry.
+    fn take_locks_with_batch_get_partial(
+        &mut self,
+    ) -> (Vec<kvrpcpb::LockInfo>, Option<PartialBatchGet>) {
+        (self.take_locks(), None)
+    }
+
+    /// Prepend previously collected unlocked pairs onto a final `BatchGetResponse`.
+    fn prepend_batch_get_pairs(&mut self, _pairs: Vec<kvrpcpb::KvPair>) {}
 }
 
 // Return duration in milliseconds until lock expired.
@@ -2470,6 +2570,7 @@ mod tests {
                 kind: TransactionStatusKind::RolledBack,
                 action: kvrpcpb::Action::LockNotExistDoNothing,
                 is_expired: false,
+                unknown_action: None,
             }),
         );
     }
@@ -2769,6 +2870,7 @@ mod tests {
             &lock1,
             2,
             false,
+            false,
             client.clone(),
             keyspace,
             backoff.clone(),
@@ -2794,6 +2896,7 @@ mod tests {
             (&key).into(),
             &lock2,
             4,
+            false,
             false,
             client,
             keyspace,
@@ -3578,6 +3681,7 @@ mod tests {
             kind: TransactionStatusKind::Committed(Timestamp::from_version(55)),
             action: kvrpcpb::Action::MinCommitTsPushed,
             is_expired: false,
+            unknown_action: None,
         };
         assert_eq!(
             GoTxnStatusDisplay(&status).to_string(),
@@ -3617,6 +3721,7 @@ mod tests {
             &err_lock,
             20,
             true,
+            false,
             err_client,
             Keyspace::Disable,
             Backoff::no_backoff(),
@@ -4093,5 +4198,277 @@ mod tests {
             }
         }
         assert_eq!(count, 25, "expected 25 lock_resolver vectors");
+    }
+
+    #[tokio::test]
+    async fn cleanup_locks_routes_pessimistic_to_pessimistic_rollback_and_gates_async_commit() {
+        let pess_rollback_keys = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let pess_rollback_deadlines = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let batch_resolve_calls = Arc::new(AtomicUsize::new(0));
+        let check_secondary_calls = Arc::new(AtomicUsize::new(0));
+
+        let pr_keys = pess_rollback_keys.clone();
+        let pr_deadlines = pess_rollback_deadlines.clone();
+        let br_calls = batch_resolve_calls.clone();
+        let cs_calls = check_secondary_calls.clone();
+
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(req) = req.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                    if req.lock_ts == 100 {
+                        // PrimaryMismatch on a pessimistic lock with a stale primary.
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            error: Some(kvrpcpb::KeyError {
+                                primary_mismatch: Some(kvrpcpb::PrimaryMismatch::default()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.lock_ts == 200 {
+                        // Pessimistic lock whose primary returned LockNotExistDoNothing.
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            action: kvrpcpb::Action::LockNotExistDoNothing as i32,
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.lock_ts == 300 {
+                        // Non-async-commit lock still reporting Locked (must NOT call CheckSecondaryLocks).
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            lock_ttl: 5_000,
+                            lock_info: Some(kvrpcpb::LockInfo {
+                                key: vec![3],
+                                primary_lock: vec![3],
+                                lock_version: 300,
+                                lock_ttl: 5_000,
+                                use_async_commit: false,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::PessimisticRollbackRequest>() {
+                    pr_keys.lock().unwrap().extend(req.keys.iter().cloned());
+                    pr_deadlines.lock().unwrap().push(
+                        req.context
+                            .as_ref()
+                            .map_or(0, |c| c.max_execution_duration_ms),
+                    );
+                    return Ok(
+                        Box::new(kvrpcpb::PessimisticRollbackResponse::default()) as Box<dyn Any>
+                    );
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    br_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckSecondaryLocksRequest>() {
+                    cs_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(
+                        Box::new(kvrpcpb::CheckSecondaryLocksResponse::default()) as Box<dyn Any>
+                    );
+                }
+                panic!("unexpected RPC in cleanup_locks test");
+            },
+        )));
+
+        let store = pd.clone().store_for_key(&Key::from(vec![1])).await.unwrap();
+        let mut resolver = LockResolver::new(ResolveLocksContext::default());
+
+        // 1. Pessimistic locks (including SharedPessimisticLock and PrimaryMismatch) route to
+        //    PessimisticRollback and NEVER invoke batch ResolveLock.
+        let pess_locks = vec![
+            kvrpcpb::LockInfo {
+                key: vec![2],
+                primary_lock: vec![1],
+                lock_version: 100,
+                lock_for_update_ts: 105,
+                lock_type: kvrpcpb::Op::PessimisticLock as i32,
+                ..Default::default()
+            },
+            kvrpcpb::LockInfo {
+                key: vec![4],
+                primary_lock: vec![1],
+                lock_version: 200,
+                lock_for_update_ts: 205,
+                lock_type: kvrpcpb::Op::SharedPessimisticLock as i32,
+                ..Default::default()
+            },
+        ];
+        resolver
+            .cleanup_locks(store.clone(), pess_locks, pd.clone(), Keyspace::Disable)
+            .await
+            .unwrap();
+        assert_eq!(*pess_rollback_keys.lock().unwrap(), vec![vec![2], vec![4]]);
+        assert_eq!(
+            *pess_rollback_deadlines.lock().unwrap(),
+            vec![MAX_WRITE_EXECUTION_TIME_MS, MAX_WRITE_EXECUTION_TIME_MS]
+        );
+        assert_eq!(
+            batch_resolve_calls.load(Ordering::SeqCst),
+            0,
+            "pessimistic-only batch must not issue batch ResolveLock"
+        );
+
+        // 2. Non-async-commit Locked status must NOT call CheckSecondaryLocks and returns ResolveLockError.
+        let non_async_lock = kvrpcpb::LockInfo {
+            key: vec![3],
+            primary_lock: vec![3],
+            lock_version: 300,
+            lock_type: kvrpcpb::Op::Put as i32,
+            ..Default::default()
+        };
+        let err = resolver
+            .cleanup_locks(store, vec![non_async_lock], pd, Keyspace::Disable)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ResolveLockError(_)));
+        assert_eq!(
+            check_secondary_calls.load(Ordering::SeqCst),
+            0,
+            "non-async-commit Locked must not call CheckSecondaryLocks"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_async_commit_resolve_swallows_key_error_and_sets_write_timeout() {
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let seen_deadlines = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+
+        let rc = resolve_calls.clone();
+        let deadlines = seen_deadlines.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        lock_ttl: 1,
+                        lock_info: Some(kvrpcpb::LockInfo {
+                            key: PRIMARY_KEY.to_vec(),
+                            primary_lock: PRIMARY_KEY.to_vec(),
+                            lock_version: EXPIRED_TXN_VERSION,
+                            lock_ttl: 1,
+                            min_commit_ts: 500,
+                            use_async_commit: true,
+                            secondaries: vec![SECONDARY_KEY.to_vec()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckSecondaryLocksRequest>() {
+                    return Ok(Box::new(kvrpcpb::CheckSecondaryLocksResponse {
+                        locks: vec![kvrpcpb::LockInfo {
+                            key: SECONDARY_KEY.to_vec(),
+                            primary_lock: PRIMARY_KEY.to_vec(),
+                            lock_version: EXPIRED_TXN_VERSION,
+                            min_commit_ts: 600,
+                            use_async_commit: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(req) = req.downcast_ref::<kvrpcpb::ResolveLockRequest>() {
+                    deadlines.lock().unwrap().push(
+                        req.context
+                            .as_ref()
+                            .map_or(0, |c| c.max_execution_duration_ms),
+                    );
+                    let idx = rc.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        // First region returns a KeyError; async-commit sync resolve must log &
+                        // swallow it and continue resolving the remaining region.
+                        return Ok(Box::new(kvrpcpb::ResolveLockResponse {
+                            error: Some(kvrpcpb::KeyError {
+                                abort: "concurrently resolved".to_owned(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+                }
+                panic!("unexpected RPC");
+            },
+        )));
+
+        let lock = kvrpcpb::LockInfo {
+            key: PRIMARY_KEY.to_vec(),
+            primary_lock: PRIMARY_KEY.to_vec(),
+            lock_version: EXPIRED_TXN_VERSION,
+            lock_ttl: 1,
+            use_async_commit: true,
+            ..Default::default()
+        };
+        let live = resolve_locks(
+            vec![lock],
+            Timestamp::from_version(1000),
+            pd,
+            Keyspace::Disable,
+        )
+        .await
+        .expect("async-commit sync resolve must swallow KeyError and finish all regions");
+        assert!(live.is_empty());
+        assert_eq!(
+            resolve_calls.load(Ordering::SeqCst),
+            2,
+            "both primary and secondary regions must receive ResolveLock"
+        );
+        assert_eq!(
+            *seen_deadlines.lock().unwrap(),
+            vec![MAX_WRITE_EXECUTION_TIME_MS, MAX_WRITE_EXECUTION_TIME_MS]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_locks_for_read_does_not_ignore_undetermined_unknown_action_or_do_nothing() {
+        for raw_action in [999i32, kvrpcpb::Action::LockNotExistDoNothing as i32] {
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |req: &dyn Any| {
+                    if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            lock_ttl: 0,
+                            commit_version: 0,
+                            action: raw_action,
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::ResolveLockRequest>() {
+                        return Ok(
+                            Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>
+                        );
+                    }
+                    panic!("unexpected RPC in undetermined action read-verdict test");
+                },
+            )));
+
+            let lock = kvrpcpb::LockInfo {
+                key: vec![1u8],
+                primary_lock: vec![1u8],
+                lock_version: EXPIRED_TXN_VERSION,
+                lock_ttl: 1,
+                lock_type: kvrpcpb::Op::Put as i32,
+                ..Default::default()
+            };
+            let outcome = resolve_locks_for_read(
+                vec![lock],
+                Timestamp::from_version(1000),
+                pd,
+                Keyspace::Disable,
+                true,
+                Backoff::no_backoff(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                outcome.ignorable.is_empty(),
+                "undetermined action={raw_action} must not classify lock as ReadVerdict::Ignore"
+            );
+            assert!(
+                outcome.accessible.is_empty(),
+                "undetermined action={raw_action} must not classify lock as ReadVerdict::Access"
+            );
+        }
     }
 }

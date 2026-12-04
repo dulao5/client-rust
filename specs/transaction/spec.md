@@ -154,7 +154,7 @@ Line-by-line audit of all **374** functions across `internal/unionstore` (114), 
 - **`#107` (P1, availability/correctness — `SetEntrySizeLimit`, `MaxKeyLen`, `BTreeMap::range` panic, & `scan_inner` lock resolution)**:
   - `Buffer::{put, insert, delete}` omit `MaxKeyLen` (`65535`) and `SetEntrySizeLimit` (`ErrEntryTooLarge` / `ErrTxnTooLarge`).
   - `Buffer::scan_and_fetch` (`src/transaction/buffer.rs`) and `Buffer::mutation_iter` pass unvalidated `BoundRange` directly to `BTreeMap::range`, panicking on inverted (`start > end`) or equal-excluded bounds.
-  - `Transaction::scan_inner` uses write-style `.resolve_lock(...)` without `ReadLockHints` instead of `.resolve_lock_for_read(...)`; `Buffer::scan_and_fetch` caches pre-`limit` pairs and triggers `assert!(&value == v)` panic in `Buffer::update_cache` on `u64::MAX` reads (`#77`).
+  - `Transaction::scan_inner` uses write-style `.resolve_lock(...)` without `ReadLockHints` instead of `.resolve_lock_for_read(...)`; `Buffer::scan_and_fetch` caches pre-`limit` pairs (`u64::MAX` read-cache skip and panic guard resolved in `#77`).
 - **Cross-referenced existing issues**: `#77`, `#78`, `#91`, `#93`, `#96`, `#98`.
 - **Additional `L2`/`L3` & `P2` notes**:
   - `Buffer` uses an owned `BTreeMap<Key, BufferEntry>` with `&mut self` exclusivity instead of Go's GC-avoiding `arena` + dual `ART`/`RBT` backends + `sync.RWMutex` (`200` internal allocator/tree-node/DFS-cursor helpers classified `X`).

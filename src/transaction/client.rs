@@ -23,7 +23,6 @@ use crate::transaction::lock::ResolveLocksOptions;
 use crate::transaction::lowering::new_scan_lock_request;
 use crate::transaction::lowering::new_unsafe_destroy_range_request;
 use crate::transaction::requests::new_mvcc_get_by_key_request;
-use crate::transaction::resolve_locks;
 use crate::transaction::KVScanner;
 use crate::transaction::ResolveLocksContext;
 use crate::transaction::ScanOptions;
@@ -608,32 +607,44 @@ async fn resolve_locks_with_pd(
     mut backoff: Backoff,
 ) -> Result<Vec<ProtoLockInfo>> {
     use crate::request::TruncateKeyspace;
+    use crate::transaction::lock::resolve_locks_with_expiry;
+    use crate::transaction::lock::LockBackoff;
 
+    if backoff.is_unstarted_time_budget() {
+        backoff = backoff.start();
+    }
+    let region_backoff = if backoff.is_time_budget() {
+        backoff.clone()
+    } else {
+        DEFAULT_REGION_BACKOFF
+    };
+    let mut lock_backoff = LockBackoff::new(backoff);
     let mut live_locks = locks;
     loop {
-        let resolved_locks = resolve_locks(
+        let found = resolve_locks_with_expiry(
             live_locks.encode_keyspace(keyspace, KeyMode::Txn),
             timestamp.clone(),
             pd.clone(),
             keyspace,
+            region_backoff.clone(),
         )
         .await?;
-        live_locks = resolved_locks.truncate_keyspace(keyspace);
+        live_locks = found.live.truncate_keyspace(keyspace);
         if live_locks.is_empty() {
             return Ok(live_locks);
         }
 
-        let t = crate::metrics::BackoffType::RegionMiss;
-        match backoff.next_step(t, None) {
-            None => return Ok(live_locks),
-            Some(step) => {
-                let err = crate::Error::ResolveLockError(live_locks);
-                backoff.finish_step(t, step, &err).await;
-                let crate::Error::ResolveLockError(returned_locks) = err else {
-                    unreachable!();
-                };
-                live_locks = returned_locks;
-            }
+        match lock_backoff
+            .wait_or_exhausted(found.ms_before_expired, pd.clone(), live_locks.clone())
+            .await
+        {
+            Ok(()) => {}
+            Err(Error::BackoffExhausted { last, .. }) => match *last {
+                Error::ResolveLockError(remaining) => return Ok(remaining),
+                other => return Err(other),
+            },
+            Err(Error::ResolveLockError(remaining)) => return Ok(remaining),
+            Err(err) => return Err(err),
         }
     }
 }
@@ -718,12 +729,13 @@ mod tests {
     use crate::proto::kvrpcpb;
 
     #[tokio::test]
-    async fn resolve_locks_preserves_region_miss_curve_on_time_budget() {
+    async fn resolve_locks_uses_txn_lock_fast_and_caps_by_ms_before_expired() {
         let lock = ProtoLockInfo {
             key: b"k".to_vec(),
             primary_lock: b"pk".to_vec(),
-            lock_version: u64::MAX - (1 << 18),
-            lock_ttl: 60_000,
+            // Physical timestamp 0; TTL 1 ms -> ms_before_expired == 1 ms under MockPdClient clock (0).
+            lock_version: 0,
+            lock_ttl: 1,
             ..Default::default()
         };
         let lock_for_resp = lock.clone();
@@ -731,7 +743,7 @@ mod tests {
             move |req: &dyn Any| {
                 if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
                     return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
-                        lock_ttl: 60_000,
+                        lock_ttl: 1,
                         lock_info: Some(lock_for_resp.clone()),
                         ..Default::default()
                     }) as Box<dyn Any>);
@@ -739,7 +751,7 @@ mod tests {
                 panic!("unexpected request");
             },
         )));
-        let bo = Backoff::time_budget(6).start();
+        let bo = Backoff::time_budget(4).start();
         let start = crate::util::log::test_logger::checkpoint();
         let remaining = resolve_locks_with_pd(
             pd,
@@ -751,14 +763,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(remaining.len(), 1);
-        // regionMiss sleeps 2ms + 4ms = 6ms, then stops without returning BackoffExhausted.
-        assert_eq!(bo.total_sleep_ms(), 6);
+        // txnLockFast's 2ms base step is capped to ms_before_expired (1ms) per round until the 4ms
+        // budget is exhausted, returning remaining live locks without BackoffExhausted.
+        assert_eq!(bo.total_sleep_ms(), 4);
         let records = crate::util::log::test_logger::since(start);
         assert!(records.iter().any(|r| {
             r.level == log::Level::Debug
                 && r.message == "retry later"
-                && r.kv("type") == Some("regionMiss")
-                && r.kv("totalSleep") == Some("2")
+                && r.kv("type") == Some("txnLockFast")
+                && r.kv("totalSleep") == Some("1")
         }));
     }
 

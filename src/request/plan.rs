@@ -46,6 +46,7 @@ use crate::transaction::resolve_locks_for_read;
 use crate::transaction::resolve_locks_with_expiry;
 use crate::transaction::HasLocks;
 use crate::transaction::LockBackoff;
+use crate::transaction::PartialBatchGet;
 use crate::transaction::ReadLockHints;
 use crate::transaction::ResolveLocksContext;
 use crate::transaction::ResolveLocksOptions;
@@ -122,6 +123,13 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     /// region's retries, lock resolution and lock waits share one budget as client-go's
     /// per-batch `bo` does. Plans without lock resolution ignore it.
     fn use_budget(&mut self, _budget: &Backoff) {}
+
+    /// Narrow an inner `BatchGetRequest`'s key list to `keys` when retrying only locked keys
+    /// after collecting already-unlocked pairs (`client-go` `snapshot.go:689-691`).
+    #[doc(hidden)]
+    fn narrow_batch_get_keys(&mut self, _keys: Vec<Vec<u8>>) -> bool {
+        false
+    }
 }
 
 /// The simplest plan which just dispatches a request to a specific kv server.
@@ -262,6 +270,19 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     fn mark_retry_request(&mut self) {
         self.request.set_is_retry_request(true);
+    }
+
+    fn narrow_batch_get_keys(&mut self, keys: Vec<Vec<u8>>) -> bool {
+        if let Some(req) = self
+            .request
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<kvrpcpb::BatchGetRequest>())
+        {
+            req.keys = keys;
+            true
+        } else {
+            false
+        }
     }
 
     async fn execute(&self) -> Result<Self::Result> {
@@ -2213,6 +2234,10 @@ macro_rules! forward_target_plan_methods {
             self.inner.consume_read_timeout();
         }
 
+        fn narrow_batch_get_keys(&mut self, keys: Vec<Vec<u8>>) -> bool {
+            self.inner.narrow_batch_get_keys(keys)
+        }
+
         fn mark_retry_request(&mut self) {
             self.inner.mark_retry_request();
         }
@@ -2357,12 +2382,16 @@ where
             "{}: a read's lock resolution has an unstarted time budget",
             self.inner.label()
         );
-        let mut result = self.inner.execute().await?;
-        let clone = self.clone();
+        let mut inner = self.inner.clone();
+        let mut result = inner.execute().await?;
+        let mut collected_pairs: Vec<kvrpcpb::KvPair> = Vec::new();
         let mut lock_backoff = LockBackoff::new(self.backoff.clone());
         loop {
-            let mut locks = result.take_locks();
+            let (mut locks, partial) = result.take_locks_with_batch_get_partial();
             if locks.is_empty() {
+                if !collected_pairs.is_empty() {
+                    result.prepend_batch_get_pairs(collected_pairs);
+                }
                 return Ok(result);
             }
             if self.prewrite_mode != PrewriteLockMode::None {
@@ -2394,7 +2423,7 @@ where
             }
             // Once a response returned locks, the first selector round is over; post-lock retries
             // must use the default timeout (`snapshot.go:845`).
-            self.inner.consume_read_timeout();
+            inner.consume_read_timeout();
 
             if self.backoff.is_none() {
                 return Err(Error::ResolveLockError(locks));
@@ -2429,15 +2458,22 @@ where
                     .await?
                 }
             };
-            if found.live.is_empty() {
-                result = self.inner.execute().await?;
-            } else {
+            if !found.live.is_empty() {
                 // client-go `BackoffWithMaxSleepTxnLockFast(msBeforeExpired)`.
                 lock_backoff
                     .wait_or_exhausted(found.ms_before_expired, pd_client, found.live)
                     .await?;
-                result = clone.inner.execute().await?;
             }
+            if let Some(PartialBatchGet {
+                kept_pairs,
+                locked_keys,
+            }) = partial
+            {
+                if !locked_keys.is_empty() && inner.narrow_batch_get_keys(locked_keys) {
+                    collected_pairs.extend(kept_pairs);
+                }
+            }
+            result = inner.execute().await?;
         }
     }
 }
@@ -2761,6 +2797,16 @@ impl<Resp: HasKeyErrors, Shard> HasKeyErrors for ResponseWithShard<Resp, Shard> 
 impl<Resp: HasLocks, Shard> HasLocks for ResponseWithShard<Resp, Shard> {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
         self.0.take_locks()
+    }
+
+    fn take_locks_with_batch_get_partial(
+        &mut self,
+    ) -> (Vec<kvrpcpb::LockInfo>, Option<PartialBatchGet>) {
+        self.0.take_locks_with_batch_get_partial()
+    }
+
+    fn prepend_batch_get_pairs(&mut self, pairs: Vec<kvrpcpb::KvPair>) {
+        self.0.prepend_batch_get_pairs(pairs);
     }
 }
 
