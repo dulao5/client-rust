@@ -54,8 +54,13 @@ pub struct Targetted;
 impl PlanBuilderPhase for Targetted {}
 
 impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+    // go: client-go tikv.KVStore.SendReq L3
+    // go: client-go tikv.NewRegionRequestSender L3
     // go: client-go locate.NewRegionRequestSender L3
     pub fn new(pd_client: Arc<PdC>, keyspace: Keyspace, mut request: Req) -> Self {
+        // go: client-go apicodec.codecV1.EncodeRequest L2
+        // go: client-go apicodec.codecV2.EncodeRequest L3
+        // go: client-go apicodec.setAPICtx L3
         request.set_api_version(keyspace.api_version());
         if !request.is_read_req() {
             request.clear_replica_read();

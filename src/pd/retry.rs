@@ -205,6 +205,7 @@ impl RetryClient<Cluster> {
         .await
     }
 
+    // go: client-go tikv.NewPDClient L3
     // go: pd/client servicediscovery.pdServiceDiscovery.Init L2
     pub async fn connect_with_retry(
         endpoints: &[String],

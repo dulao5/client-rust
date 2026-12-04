@@ -21,6 +21,7 @@ use crate::proto::kvrpcpb::KvPair;
 
 const _PROPTEST_KEY_MAX: usize = 1024 * 2; // 2 KB
 
+// go: client-go kv.CmpKey L1
 /// The key part of a key/value pair.
 ///
 /// In TiKV, keys are an ordered sequence of bytes. This has an advantage over choosing `String` as
@@ -111,6 +112,7 @@ impl Key {
         self.0.last().map(|i| *i == 0).unwrap_or(false)
     }
 
+    // go: client-go kv.NextKey L2
     /// Push a zero to the end of the key.
     ///
     /// Extending a zero makes the new key the smallest key that is greater than than the original one.

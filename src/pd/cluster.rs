@@ -507,6 +507,7 @@ trait PdMessage: Sized {
         let response = Self::rpc(req, client).await?;
 
         if let Some(err) = response.header().and_then(|h| h.error.as_ref()) {
+            // go: client-go error.PDError.Error L3
             Err(internal_err!(err.message))
         } else {
             Ok(response)

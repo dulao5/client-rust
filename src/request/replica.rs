@@ -41,6 +41,7 @@ pub enum ReplicaReadType {
 }
 
 impl ReplicaReadType {
+    // go: client-go kv.ReplicaReadType.IsFollowerRead L1
     /// Returns `true` when non-leader replicas may be selected for normal reads
     /// (client-go `ReplicaReadType.IsFollowerRead`).
     pub fn is_follower_read(self) -> bool {
@@ -96,6 +97,7 @@ impl ReplicaRead {
         }
     }
 
+    // go: client-go tikv.WithMatchLabels L2
     // go: client-go txnsnapshot.KVSnapshot.SetMatchStoreLabels L2
     // go: client-go locate.WithMatchLabels L2
     /// Require preferred stores to match every `(key, value)` entry in `labels`.

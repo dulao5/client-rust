@@ -357,6 +357,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let timestamp = self.timestamp.clone();
         let rpc = self.rpc.clone();
         let keyspace = self.keyspace;
+        // go: client-go apicodec.codecV2.encodeKeys L2
         let keys = keys
             .into_iter()
             .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
@@ -1306,6 +1307,7 @@ pub(super) fn apply_read_context(
     }
     let ctx = context.get_or_insert_with(Default::default);
     if let Some(pri) = read_ctx.priority {
+        // go: client-go txnutil.Priority.ToPB L2
         ctx.priority = pri as i32;
     }
     if let Some(level) = read_ctx.isolation_level {
@@ -1488,6 +1490,7 @@ const MAX_TTL: u64 = 20000;
 const DEFAULT_LOCK_TTL: u64 = 3000;
 /// The default heartbeat interval
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(MAX_TTL / 2);
+// go: client-go kv.init L2
 /// TiKV recommends each RPC packet should be less than around 1MB. We keep KV size of
 /// each request below 16KB.
 pub const TXN_COMMIT_BATCH_SIZE: u64 = 16 * 1024;

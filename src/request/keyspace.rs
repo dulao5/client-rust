@@ -15,7 +15,9 @@ pub const KEYSPACE_PREFIX_LEN: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Keyspace {
+    // go: client-go apicodec.codecV1.GetKeyspaceID L3
     Disable,
+    // go: client-go apicodec.codecV2.GetKeyspaceID L2
     Enable {
         keyspace_id: u32,
     },
@@ -34,6 +36,8 @@ pub enum KeyMode {
 }
 
 impl Keyspace {
+    // go: client-go apicodec.codecV1.GetAPIVersion L2
+    // go: client-go apicodec.codecV2.GetAPIVersion L2
     pub fn api_version(&self) -> kvrpcpb::ApiVersion {
         match self {
             Keyspace::Disable => kvrpcpb::ApiVersion::V1,
@@ -52,6 +56,8 @@ pub trait TruncateKeyspace {
 }
 
 impl EncodeKeyspace for Key {
+    // go: client-go apicodec.codecV1.EncodeKey L2
+    // go: client-go apicodec.codecV2.EncodeKey L2
     fn encode_keyspace(mut self, keyspace: Keyspace, key_mode: KeyMode) -> Self {
         let Keyspace::Enable { keyspace_id } = keyspace else {
             return self;
@@ -65,6 +71,7 @@ impl EncodeKeyspace for Key {
 }
 
 impl EncodeKeyspace for KvPair {
+    // go: client-go apicodec.codecV2.encodeParis L2
     fn encode_keyspace(mut self, keyspace: Keyspace, key_mode: KeyMode) -> Self {
         self.0 = self.0.encode_keyspace(keyspace, key_mode);
         self
@@ -72,6 +79,8 @@ impl EncodeKeyspace for KvPair {
 }
 
 impl EncodeKeyspace for BoundRange {
+    // go: client-go apicodec.codecV1.EncodeRange L2
+    // go: client-go apicodec.codecV2.encodeRange L2
     fn encode_keyspace(mut self, keyspace: Keyspace, key_mode: KeyMode) -> Self {
         self.from = match self.from {
             Bound::Included(key) => Bound::Included(key.encode_keyspace(keyspace, key_mode)),
@@ -98,6 +107,7 @@ impl EncodeKeyspace for BoundRange {
 }
 
 impl EncodeKeyspace for Mutation {
+    // go: client-go apicodec.codecV2.encodeMutations L2
     fn encode_keyspace(self, keyspace: Keyspace, key_mode: KeyMode) -> Self {
         match self {
             Mutation::Put(key, val) => Mutation::Put(key.encode_keyspace(keyspace, key_mode), val),
@@ -107,6 +117,8 @@ impl EncodeKeyspace for Mutation {
 }
 
 impl TruncateKeyspace for Key {
+    // go: client-go apicodec.codecV1.DecodeKey L2
+    // go: client-go apicodec.codecV2.DecodeKey L3
     fn truncate_keyspace(mut self, keyspace: Keyspace) -> Self {
         if !matches!(keyspace, Keyspace::Enable { .. }) {
             return self;
@@ -126,6 +138,8 @@ impl TruncateKeyspace for KvPair {
 }
 
 impl TruncateKeyspace for Range<Key> {
+    // go: client-go apicodec.codecV1.DecodeRange L3
+    // go: client-go apicodec.codecV2.DecodeRange L3
     fn truncate_keyspace(mut self, keyspace: Keyspace) -> Self {
         self.start = self.start.truncate_keyspace(keyspace);
         self.end = self.end.truncate_keyspace(keyspace);
@@ -146,6 +160,7 @@ impl TruncateKeyspace for Vec<Range<Key>> {
 }
 
 impl TruncateKeyspace for Vec<KvPair> {
+    // go: client-go apicodec.codecV2.decodePairs L3
     fn truncate_keyspace(mut self, keyspace: Keyspace) -> Self {
         if !matches!(keyspace, Keyspace::Enable { .. }) {
             return self;
@@ -169,6 +184,7 @@ fn is_unset_key(key: &[u8]) -> bool {
 }
 
 impl TruncateKeyspace for Vec<crate::proto::kvrpcpb::LockInfo> {
+    // go: client-go apicodec.codecV2.decodeLockInfos L3
     fn truncate_keyspace(mut self, keyspace: Keyspace) -> Self {
         if !matches!(keyspace, Keyspace::Enable { .. }) {
             return self;
@@ -187,6 +203,7 @@ impl TruncateKeyspace for Vec<crate::proto::kvrpcpb::LockInfo> {
             // hand `scan_locks` a physical key beside decoded member keys), while its
             // unset fields must be left alone — hence no wrapper special case, just the
             // per-field guard below.
+            // go: client-go apicodec.codecV2.decodeLockInfo L3
             if !is_unset_key(&lock.key) {
                 take_mut::take(&mut lock.key, |key| {
                     Key::from(key).truncate_keyspace(keyspace).into()
@@ -259,8 +276,10 @@ impl EncodeKeyspace for Vec<crate::proto::kvrpcpb::LockInfo> {
     }
 }
 
+// go: client-go apicodec.codecV2.GetKeyspace L2
 // go: client-go apicodec.NewCodecV2 L2
 fn keyspace_prefix(keyspace_id: u32, key_mode: KeyMode) -> [u8; KEYSPACE_PREFIX_LEN] {
+    // go: client-go apicodec.getIDByte L3
     let mut prefix = keyspace_id.to_be_bytes();
     prefix[0] = match key_mode {
         KeyMode::Raw => RAW_KEY_PREFIX,
@@ -275,7 +294,7 @@ fn keyspace_prefix(keyspace_id: u32, key_mode: KeyMode) -> [u8; KEYSPACE_PREFIX_
 /// Carrying across the full big-endian 4-byte prefix ensures max 24-bit `keyspace_id = 0x00ff_ffff`
 /// advances `[b'x', 0xff, 0xff, 0xff]` → `[b'y', 0x00, 0x00, 0x00]` (and `b'r'` → `b's'`) instead
 /// of wrapping back to keyspace `0`.
-// go: client-go apicodec.NewCodecV2 L1
+// go: client-go apicodec.NewCodecV2 L2
 pub(crate) fn keyspace_end_prefix(
     keyspace_id: u32,
     key_mode: KeyMode,

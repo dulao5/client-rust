@@ -78,6 +78,7 @@ pub enum Error {
     /// Errors caused by changes of region information
     #[error("Region error: {0:?}")]
     RegionError(Box<ProtoRegionError>),
+    // go: client-go error.ErrPDServerTimeout.Error L3
     /// A read's retry budget ([`Backoff::time_budget`](crate::Backoff::time_budget)) ran out.
     /// `kind` is the kind of error it slept on longest, which client-go turns into the error
     /// it returns (`longestSleepCfg`, config/retry/backoff.go:175-180; see
@@ -88,9 +89,15 @@ pub enum Error {
         kind: crate::metrics::BackoffType,
         last: Box<Error>,
     },
+    // go: client-go error.IsErrorUndetermined L2
     /// Whether the transaction is committed or not is undetermined
     #[error("Whether the transaction is committed or not is undetermined")]
     UndeterminedError(Box<Error>),
+    // go: client-go error.ErrAssertionFailed.Error L3
+    // go: client-go error.ErrDeadlock.Error L3
+    // go: client-go error.ErrKeyExist.Error L3
+    // go: client-go error.ErrRetryable.Error L3
+    // go: client-go error.ErrWriteConflict.Error L3
     // go: client-go txnlock.primaryMismatch.Error L2
     /// Wraps a per-key error returned by TiKV.
     #[error("{0:?}")]
@@ -146,6 +153,7 @@ pub enum Error {
     ProtocolViolation { message: String },
     #[error("{0}")]
     StringError(String),
+    // go: client-go error.NewErrPDServerTimeout L3
     /// A PD client transport, connection, or TSO failure (no source-location prefix).
     #[error("{0}")]
     PdClientError(String),

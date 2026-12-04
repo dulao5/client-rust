@@ -46,6 +46,7 @@ pub trait KvConnect: Sized + Send + Sync + 'static {
     }
 }
 
+// go: client-go tikv.NewRPCClient L3
 // go: client-go client.NewRPCClient L3
 #[derive(new, Clone)]
 pub struct TikvConnect {
@@ -85,6 +86,7 @@ pub enum StoreType {
 }
 
 impl StoreType {
+    // go: client-go tikv.GetStoreTypeByMeta L1
     // go: client-go tikvrpc.GetStoreTypeByMeta L1
     /// client-go `tikvrpc.GetStoreTypeByMeta` (tikvrpc/endpoint.go:81-91): by the store's
     /// `engine` label.

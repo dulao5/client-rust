@@ -40,6 +40,7 @@ pub struct Config {
     /// `PermitWithoutStream = false`. `client-rust` passes non-zero durations directly without
     /// clamping (useful for unit tests) and treats `Duration::ZERO` as disabled.
     pub grpc_keepalive_time: Duration,
+    // go: client-go config.TiKVClient.GetGrpcKeepAliveTimeout L2
     /// How long the client waits for an HTTP/2 keepalive ping acknowledgement before closing
     /// the connection (client-go's `grpc-keepalive-timeout`, default 3 s).
     pub grpc_keepalive_timeout: Duration,
@@ -56,6 +57,7 @@ pub struct Config {
     pub pd_init_retry_interval: Duration,
 }
 
+// go: client-go config.DefaultPDClient L2
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// No receive limit, as in client-go (`MaxRecvMsgSize = math.MaxInt64 - 1`,
 /// `internal/client/client.go:82`, applied per call at `:318`). tonic's own default is 4 MiB,
@@ -79,6 +81,8 @@ fn non_empty_path(path: PathBuf) -> Option<PathBuf> {
 }
 
 impl Default for Config {
+    // go: client-go config.DefaultConfig L3
+    // go: client-go config.DefaultTiKVClient L3
     fn default() -> Self {
         Config {
             ca_path: None,
@@ -98,6 +102,7 @@ impl Default for Config {
 }
 
 impl Config {
+    // go: client-go tikv.WithSecurity L2
     // go: client-go client.WithSecurity L2
     /// Set the certificate authority, certificate, and key locations for clients.
     ///
@@ -224,12 +229,14 @@ impl Config {
         self
     }
 
+    // go: client-go tikv.WithCodec L3
     // go: client-go client.WithCodec L3
     #[must_use]
     pub fn with_default_keyspace(self) -> Self {
         self.with_keyspace("DEFAULT")
     }
 
+    // go: client-go txnkv.WithKeyspace L2
     /// Set the use keyspace for the client.
     ///
     /// Server should enable `storage.api-version = 2` to use this feature.

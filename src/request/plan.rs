@@ -2301,7 +2301,7 @@ impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
     }
 }
 
-// go: client-go error.NewErrWriteConflictWithArgs L1
+// go: client-go error.NewErrWriteConflictWithArgs L3
 fn optimistic_prewrite_write_conflict(start_ts: u64, lock: &kvrpcpb::LockInfo) -> Error {
     Error::KeyError(Box::new(kvrpcpb::KeyError {
         conflict: Some(kvrpcpb::WriteConflict {
@@ -2522,6 +2522,7 @@ where
         let region = &self.store.as_ref().unwrap().region_with_leader;
         let mut has_more_batch = true;
 
+        // go: client-go tikv.scanLocksInOneRegionWithStartKey L3
         while has_more_batch {
             let mut scan_lock_resp = inner.execute().await?;
 
@@ -2566,6 +2567,7 @@ where
             debug!(locks = locks.len(); "CleanupLocks::execute meet locks");
 
             let lock_size = locks.len();
+            // go: client-go tikv.batchResolveLocksInOneRegion L3
             match lock_resolver
                 .cleanup_locks(
                     self.store.clone().unwrap(),

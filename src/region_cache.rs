@@ -1001,6 +1001,7 @@ impl<Client> Drop for RegionCache<Client> {
 }
 
 impl<C: RetryClientTrait + 'static> RegionCache<C> {
+    // go: client-go tikv.NewRegionCache L2
     pub fn new(inner_client: Arc<C>) -> RegionCache<C> {
         Self::with_config(inner_client, RegionCacheConfig::default())
     }

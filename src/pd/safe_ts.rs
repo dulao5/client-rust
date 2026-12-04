@@ -167,6 +167,7 @@ impl SafeTsCache {
             .unwrap_or(&0)
     }
 
+    // go: client-go tikv.KVStore.getSafeTS L2
     /// Return the latest recorded `safe_ts` for `store_id`, if any.
     pub fn safe_ts_for_store(&self, store_id: u64) -> Option<u64> {
         self.inner
@@ -203,6 +204,7 @@ impl SafeTsCache {
         self.inner.config_tx.borrow().enabled
     }
 
+    // go: client-go tikv.KVStore.safeTSUpdater L3
     /// Enable or disable periodic background `safe_ts` refreshing across stores.
     ///
     /// Periodic refreshing is **disabled by default** (zero background RPCs). Disabling promptly
@@ -352,6 +354,7 @@ impl Inner {
                             crate::metrics::min_safe_ts_gap_seconds(store_id, pre_safe_ts);
                             continue;
                         }
+                        // go: client-go tikv.KVStore.setSafeTS L2
                         if safe_ts == u64::MAX {
                             warn!(store_id = store_id; "skip setting safe-ts to max uint64");
                             continue;
@@ -388,6 +391,7 @@ impl Inner {
             } else {
                 for (scope, store_ids) in txn_scope_map {
                     let min_safe_ts = compute_min_safe_ts(&safe_ts_map, &store_ids);
+                    // go: client-go tikv.KVStore.setMinSafeTS L2
                     if min_safe_ts == u64::MAX {
                         warn!(txn_scope = scope.as_str(); "skip setting min-safe-ts to max uint64");
                         continue;
@@ -411,6 +415,7 @@ fn store_zone_label(store: &metapb::Store) -> Option<&str> {
         .map(|label| label.value.as_str())
 }
 
+// go: client-go tikv.KVStore.updateMinSafeTS L2
 /// Mirror client-go `updateMinSafeTS` (`tikv/kv.go:681-706`):
 /// - Empty store list -> `0`.
 /// - Missing store (`!ok`) -> forces `0` (store not initialized yet).

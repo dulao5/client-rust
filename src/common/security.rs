@@ -77,6 +77,7 @@ impl Default for SecurityManager {
 }
 
 impl SecurityManager {
+    // go: client-go config.NewSecurity L2
     /// Load TLS configuration from certificate files.
     ///
     /// If all three paths are empty, TLS is disabled (plaintext). If `ca_path` is non-empty and
@@ -306,6 +307,7 @@ impl SecurityManager {
         }
     }
 
+    // go: client-go config.Security.ToTLSConfig L2
     async fn tls_channel(&self, addr: &str) -> Result<Endpoint> {
         let materials = self.load_tls_materials().await?;
         let addr = "https://".to_string() + &SCHEME_REG.replace(addr, "");
