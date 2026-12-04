@@ -25,7 +25,6 @@ use crate::store::{HasRegionError, RegionStore};
 use crate::Backoff;
 use crate::BoundRange;
 use crate::ColumnFamily;
-use crate::Error::RegionError;
 use crate::Key;
 use crate::KvPair;
 use crate::Result;
@@ -901,42 +900,25 @@ impl<PdC: PdClient> Client<PdC> {
             match resp {
                 Ok(mut r) => {
                     if let Some(err) = r.region_error() {
-                        if let Some(enm) = err.epoch_not_match.as_ref() {
-                            if let Ok(store_id) = region.get_store_id() {
-                                crate::metrics::region_error(&err, store_id);
-                            }
-                            match plan::on_region_epoch_not_match(
-                                self.rpc.clone(),
-                                store.clone(),
-                                enm.clone(),
-                            )
-                            .await?
-                            {
-                                crate::region_cache::EpochNotMatchOutcome::Updated => {}
-                                crate::region_cache::EpochNotMatchOutcome::TikvBehind
-                                | crate::region_cache::EpochNotMatchOutcome::Invalidated => {
-                                    backoff_or_last(
-                                        &mut scan_args.backoff,
-                                        crate::metrics::BackoffType::RegionMiss,
-                                        RegionError(Box::new(err)),
-                                    )
-                                    .await?;
-                                }
-                            }
-                            attempt += 1;
-                            continue;
-                        }
-                        let kind = crate::metrics::backoff_type_for_region_error(&err);
-                        let status =
-                            plan::handle_region_error(self.rpc.clone(), &err, store.clone())
-                                .await?;
-                        if !status {
-                            backoff_or_last(
-                                &mut scan_args.backoff,
-                                kind,
-                                RegionError(Box::new(err)),
-                            )
-                            .await?;
+                        // Shared region-error retry policy (`plan::retry_on_region_error`): charges
+                        // `self.backoff` on every non-`EpochNotMatch::Updated` retry (skipping only
+                        // the sleep for resolved-in-place errors such as `NotLeader(Some(..))` /
+                        // `DataIsNotReady`), so persistent in-place errors cannot spin unbounded,
+                        // and terminal region errors return immediately.
+                        if let Err(exhausted_err) = plan::retry_on_region_error(
+                            self.rpc.clone(),
+                            &mut scan_args.backoff,
+                            err,
+                            store.clone(),
+                            false,
+                            || {},
+                        )
+                        .await
+                        {
+                            return Err(match exhausted_err {
+                                Error::BackoffExhausted { last, .. } => *last,
+                                other => other,
+                            });
                         }
                         attempt += 1;
                         continue;
@@ -1528,6 +1510,79 @@ mod tests {
         };
         assert!(term_client.scan(vec![1]..vec![5], 1).await.is_err());
         assert_eq!(term_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Resolved-in-place region errors (`DataIsNotReady`, `NotLeader { leader: Some(..) }`)
+        //    still charge `self.backoff` (skipping only the sleep), so persistent in-place errors
+        //    terminate once the client backoff exhausts instead of spinning in a 0 ms loop.
+        for (name, region_error) in [
+            (
+                "data-is-not-ready",
+                crate::proto::errorpb::Error {
+                    message: "data is not ready".to_owned(),
+                    data_is_not_ready: Some(crate::proto::errorpb::DataIsNotReady::default()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "not-leader-same-peer",
+                crate::proto::errorpb::Error {
+                    message: "not leader".to_owned(),
+                    not_leader: Some(crate::proto::errorpb::NotLeader {
+                        region_id: 1,
+                        leader: Some(crate::proto::metapb::Peer {
+                            id: 1,
+                            store_id: 41,
+                            ..Default::default()
+                        }),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            for (backoff, expected_calls) in [
+                (Backoff::no_backoff(), 1usize),
+                (Backoff::no_jitter_backoff(1, 5, 3), 4usize),
+            ] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let calls_hook = calls.clone();
+                let region_error = region_error.clone();
+                let pd = Arc::new(
+                    MockPdClient::new(MockKvClient::with_dispatch_hook(move |_: &dyn Any| {
+                        calls_hook.fetch_add(1, Ordering::SeqCst);
+                        Ok(Box::new(kvrpcpb::RawScanResponse {
+                            region_error: Some(region_error.clone()),
+                            ..Default::default()
+                        }) as Box<dyn Any>)
+                    }))
+                    // Leader hint names the same peer every time (stale hint / election ping-pong).
+                    .with_update_leader_hook(|_, _| Ok(())),
+                );
+                let client = Client {
+                    rpc: pd,
+                    cf: None,
+                    backoff,
+                    atomic: false,
+                    keyspace: Keyspace::Disable,
+                };
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.scan(vec![1]..vec![5], 1),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{name}: retryable_scan spun without exhausting backoff")
+                });
+                assert!(
+                    res.is_err(),
+                    "{name}: expected error after backoff exhaustion"
+                );
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    expected_calls,
+                    "{name}: unexpected attempt count"
+                );
+            }
+        }
     }
 
     #[tokio::test]
