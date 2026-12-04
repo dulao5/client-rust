@@ -123,6 +123,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
+    // go: client-go unionstore.NewUnionStore L3
     // go: client-go transaction.NewTiKVTxn L2
     pub(crate) fn new(
         timestamp: Timestamp,
@@ -188,6 +189,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.schema_validator = None;
     }
 
+    // go: client-go unionstore.KVUnionStore.Get L2
     // go: client-go transaction.KVTxn.Get L2
     /// Create a new 'get' request
     ///
@@ -524,6 +526,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .map(KvPair::into_key))
     }
 
+    // go: client-go unionstore.KVUnionStore.IterReverse L3
     // go: client-go transaction.KVTxn.IterReverse L3
     /// Create a 'scan_reverse' request.
     ///

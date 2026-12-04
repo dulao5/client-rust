@@ -23,6 +23,9 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    // go: client-go art.New L2
+    // go: client-go rbt.New L2
+    // go: client-go unionstore.newArtDBWithContext L3
     pub fn new(is_pessimistic: bool) -> Buffer {
         Buffer {
             primary_key: None,
@@ -42,6 +45,12 @@ impl Buffer {
         self.primary_key.get_or_insert_with(|| key.clone());
     }
 
+    // go: client-go art.ART.Get L2
+    // go: client-go rbt.RBT.Get L2
+    // go: client-go unionstore.artDBWithContext.Get L2
+    // go: client-go unionstore.artDBWithContext.GetLocal L3
+    // go: client-go unionstore.rbtDBWithContext.Get L2
+    // go: client-go unionstore.rbtDBWithContext.GetLocal L3
     /// Get a value from the buffer.
     /// If the returned value is None, it means the key doesn't exist in buffer yet.
     pub fn get(&self, key: &Key) -> Option<Value> {
@@ -68,6 +77,8 @@ impl Buffer {
         }
     }
 
+    // go: client-go unionstore.artDBWithContext.BatchGet L3
+    // go: client-go unionstore.rbtDBWithContext.BatchGet L3
     // go: client-go transaction.BufferBatchGetter.BatchGet L2
     /// Get multiple values from the buffer. If any are not present, run `f` to
     /// get the missing values.
@@ -115,6 +126,8 @@ impl Buffer {
         Ok(results)
     }
 
+    // go: client-go unionstore.artDBWithContext.IterReverse L3
+    // go: client-go unionstore.rbtDBWithContext.IterReverse L3
     /// Run `f` to fetch entries in `range` from TiKV. Combine them with mutations in local buffer. Returns the results.
     pub async fn scan_and_fetch<F, Fut>(
         &mut self,
@@ -187,6 +200,10 @@ impl Buffer {
         Ok(res.into_iter().take(limit as usize))
     }
 
+    // go: client-go art.ART.Iter L2
+    // go: client-go rbt.RBT.Iter L2
+    // go: client-go unionstore.artDBWithContext.Iter L2
+    // go: client-go unionstore.rbtDBWithContext.Iter L2
     /// Iterate over buffered mutations in `range` in key order.
     ///
     /// Cached reads and locks do not change the value visible through a scan,
@@ -226,6 +243,10 @@ impl Buffer {
         }
     }
 
+    // go: client-go art.ART.Set L3
+    // go: client-go rbt.RBT.Set L3
+    // go: client-go unionstore.artDBWithContext.Set L2
+    // go: client-go unionstore.rbtDBWithContext.Set L2
     /// Put a value into the buffer (does not write through).
     pub fn put(&mut self, key: Key, value: Value) {
         let mut entry = self.entry_map.entry(key.clone());
@@ -251,6 +272,8 @@ impl Buffer {
         }
     }
 
+    // go: client-go unionstore.artDBWithContext.Delete L2
+    // go: client-go unionstore.rbtDBWithContext.Delete L2
     /// Mark a value as deleted.
     pub fn delete(&mut self, key: Key) {
         let is_pessimistic = self.is_pessimistic;
@@ -285,6 +308,8 @@ impl Buffer {
             .collect()
     }
 
+    // go: client-go art.ART.Size L2
+    // go: client-go rbt.RBT.Size L2
     // go: client-go transaction.KVTxn.Size L2
     pub fn get_write_size(&self) -> usize {
         self.entry_map
@@ -328,6 +353,8 @@ impl Buffer {
         }
     }
 
+    // go: client-go unionstore.artDBWithContext.set L3
+    // go: client-go unionstore.rbtDBWithContext.set L3
     fn insert_entry(&mut self, key: impl Into<Key>, entry: BufferEntry) {
         let key = key.into();
         if !matches!(entry, BufferEntry::Cached(_) | BufferEntry::CheckNotExist) {
@@ -345,6 +372,14 @@ pub(super) struct MutationIterator<'a> {
 impl Iterator for MutationIterator<'_> {
     type Item = (Key, Option<Value>);
 
+    // go: client-go art.Iterator.Key L3
+    // go: client-go art.Iterator.Next L2
+    // go: client-go art.Iterator.Valid L3
+    // go: client-go art.Iterator.Value L3
+    // go: client-go rbt.RBTIterator.Key L3
+    // go: client-go rbt.RBTIterator.Next L2
+    // go: client-go rbt.RBTIterator.Valid L3
+    // go: client-go rbt.RBTIterator.Value L3
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.find_map(|(key, entry)| match entry {
             BufferEntry::Put(value) | BufferEntry::Insert(value) => {
