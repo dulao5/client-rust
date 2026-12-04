@@ -159,6 +159,7 @@ impl<PdC: PdClient> Clone for CopSender<PdC> {
     }
 }
 
+// go: client-go tikvrpc.GenRegionErrorResp L3
 /// `genRegionErrorResp`: the response the caller sees when the region is gone from the cache
 /// or all replicas in the selector round exhausted without a usable region error.
 fn epoch_not_match_resp() -> coprocessor::Response {

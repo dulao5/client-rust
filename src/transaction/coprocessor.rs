@@ -36,6 +36,7 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 /// Default per-RPC timeout of a coprocessor request (TiDB's `copr-req-timeout`).
 pub const DEFAULT_COPROCESSOR_TIMEOUT: Duration = Duration::from_secs(60);
 
+// go: client-go tikvrpc.Request.Cop L3
 /// The RPC wrapper: carries the coprocessor-specific timeout.
 #[derive(Clone)]
 pub(crate) struct CoprocessorRpc {

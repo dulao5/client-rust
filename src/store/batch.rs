@@ -109,11 +109,13 @@ struct Entry {
 }
 
 impl Entry {
+    // go: client-go client.batchCommandsEntry.isCanceled L2
     fn is_canceled(&self) -> bool {
         self.res.is_closed()
     }
 }
 
+// go: client-go client.batchConn.Close L2
 /// The batch transport to one store (client-go `batchConn`). Dropping the last handle stops
 /// its tasks and fails what is still in flight (client-go `batchConn.Close`).
 pub struct BatchConn {
@@ -122,6 +124,7 @@ pub struct BatchConn {
 }
 
 impl BatchConn {
+    // go: client-go client.newBatchConn L2
     /// Start the send loop over `clients` (one per connection to the store at `target`).
     pub(crate) fn start(target: &str, clients: &[TikvClient<Channel>], cfg: BatchConfig) -> Self {
         let (closed_tx, closed_rx) = watch::channel(());
@@ -161,6 +164,7 @@ impl BatchConn {
         }
     }
 
+    // go: client-go client.sendBatchRequest L2
     /// client-go `sendBatchRequest` (client_batch.go:1209-1282): wait at most `timeout` for
     /// the send loop to take the request and for its response.
     pub async fn send(&self, cmd: BatchCmd, timeout: Duration) -> Result<BatchRespCmd, Status> {
@@ -196,6 +200,7 @@ struct Builder {
 }
 
 impl Builder {
+    // go: client-go client.newBatchCommandsBuilder L2
     fn new(max_batch_size: usize) -> Self {
         Builder {
             id_alloc: 0,
@@ -204,10 +209,12 @@ impl Builder {
         }
     }
 
+    // go: client-go client.batchCommandsBuilder.len L1
     fn len(&self) -> usize {
         self.entries.len()
     }
 
+    // go: client-go client.batchCommandsBuilder.push L2
     fn push(&mut self, entry: Entry) {
         if self.latest_req_start.is_none_or(|t| entry.start > t) {
             self.latest_req_start = Some(entry.start);
@@ -215,11 +222,13 @@ impl Builder {
         self.entries.push_back(entry);
     }
 
+    // go: client-go client.batchCommandsBuilder.reset L2
     /// client-go `reset`: drop canceled entries, keep the rest for the next batch.
     fn reset(&mut self) {
         self.entries.retain(|e| !e.is_canceled());
     }
 
+    // go: client-go client.batchCommandsBuilder.buildWithLimit L2
     /// client-go `buildWithLimit`: take up to `limit` live entries, in arrival order, giving
     /// each the next request id; the rest stay for the next batch.
     fn build_with_limit(&mut self, limit: i64, mut collect: impl FnMut(u64, Entry)) {
@@ -237,9 +246,11 @@ impl Builder {
         }
     }
 
+    // go: client-go client.batchCommandsBuilder.cancel L2
     /// client-go `cancel`: fail every entry.
     fn cancel(&mut self, err: &Status) {
         for entry in self.entries.drain(..) {
+            // go: client-go client.batchCommandsEntry.error L2
             let _ = entry.res.send(Err(err.clone()));
         }
     }
@@ -292,6 +303,7 @@ struct TurboBatchTrigger {
 }
 
 impl TurboBatchTrigger {
+    // go: client-go client.newTurboBatchTriggerFromPolicy L2
     /// client-go `newTurboBatchTriggerFromPolicy`: `false` when the policy is invalid and the
     /// default one is used instead.
     fn from_policy(policy: &str) -> (TurboBatchTrigger, bool) {
@@ -323,14 +335,17 @@ impl TurboBatchTrigger {
         }
     }
 
+    // go: client-go client.turboBatchTrigger.turboWaitSeconds L1
     fn turbo_wait_seconds(&self) -> f64 {
         self.opts.t
     }
 
+    // go: client-go client.turboBatchTrigger.turboWaitTime L2
     fn turbo_wait_time(&self) -> Duration {
         Duration::from_secs_f64(self.opts.t.max(0.0))
     }
 
+    // go: client-go client.turboBatchTrigger.needFetchMore L1
     fn need_fetch_more(&mut self, req_arrival_interval: Duration) -> bool {
         match self.opts.v {
             TURBO_BATCH_TIME_BASED => {
@@ -363,6 +378,7 @@ impl TurboBatchTrigger {
         }
     }
 
+    // go: client-go client.turboBatchTrigger.preferredBatchWaitSize L1
     fn preferred_batch_wait_size(
         &self,
         avg_batch_wait_size: f64,
@@ -409,6 +425,7 @@ impl std::fmt::Display for RequestIdsDisplay<'_> {
 }
 
 impl SendLoop {
+    // go: client-go client.batchConn.batchSendLoop L2
     /// client-go `batchSendLoop` (client_batch.go:610-677). Ends when every [`BatchConn`]
     /// handle is dropped.
     async fn run(mut self) {
@@ -465,6 +482,7 @@ impl SendLoop {
         }
     }
 
+    // go: client-go client.batchConn.fetchAllPendingRequests L2
     /// client-go `fetchAllPendingRequests` (client_batch.go:389-431): wait for the first
     /// request, then take what else is already queued. `None` once every handle is dropped;
     /// otherwise the head request's arrival interval since the newest request of the previous
@@ -483,6 +501,7 @@ impl SendLoop {
         Some(interval)
     }
 
+    // go: client-go client.batchConn.fetchMorePendingRequests L2
     /// client-go `fetchMorePendingRequests` (client_batch.go:433-483): wait up to `max_wait`
     /// for `batch_wait_size` requests, then take what else is queued, yielding once.
     ///
@@ -533,6 +552,7 @@ impl SendLoop {
         }
     }
 
+    // go: client-go client.batchConn.getClientAndSend L2
     /// client-go `getClientAndSend` (client_batch.go:684-748).
     fn get_client_and_send(&mut self) {
         let clients = self.clients.clone();
@@ -545,6 +565,7 @@ impl SendLoop {
             if c.available() > 0 {
                 // client-go `tryLockForSend`: wait for the lock, fail if the stream is being
                 // recreated.
+                // go: client-go client.tryLock.tryLockForSend L2
                 let state = c.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if !state.recreating {
                     chosen = Some((c, state));
@@ -593,6 +614,7 @@ impl SendLoop {
         cli.sent
             .fetch_add(req.request_ids.len() as i64, Ordering::Relaxed);
         self.metrics.batch_size(req.request_ids.len());
+        // go: client-go client.tryLock.unlockForSend L2
         cli.send(&mut state, req);
     }
 }
@@ -671,6 +693,7 @@ struct BatchCommandsClient {
 }
 
 impl BatchCommandsClient {
+    // go: client-go client.batchCommandsClient.available L1
     /// client-go `available` (client_batch.go:869-880).
     fn available(&self) -> i64 {
         let sent = self.sent.load(Ordering::Relaxed);
@@ -683,13 +706,17 @@ impl BatchCommandsClient {
         self.limit
     }
 
+    // go: client-go client.batchCommandsClient.isStopped L1
     fn is_stopped(&self) -> bool {
         self.closed.has_changed().is_err()
     }
 
+    // go: client-go client.batchCommandsClient.send L2
     /// client-go `batchCommandsClient.send` (client_batch.go:882-911), with the stream created
     /// on first use (`initBatchClient`, :1172-1195).
     fn send(self: &Arc<Self>, state: &mut StreamState, req: BatchCommandsRequest) {
+        // go: client-go client.batchCommandsClient.initBatchClient L2
+        // go: client-go client.batchCommandsClient.newBatchStream L2
         if state.stream.is_none() {
             let (tx, rx) = stream_mpsc::unbounded();
             state.stream = Some(tx);
@@ -710,6 +737,7 @@ impl BatchCommandsClient {
         }
     }
 
+    // go: client-go client.batchCommandsClient.failPendingRequests L2
     /// client-go `failPendingRequests` (client_batch.go:924-934).
     fn fail_pending_requests(&self, err: &Status) {
         let pending: Vec<_> = self
@@ -718,12 +746,14 @@ impl BatchCommandsClient {
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
             .collect();
+        // go: client-go client.batchCommandsClient.failRequest L2
         self.sent.fetch_sub(pending.len() as i64, Ordering::Relaxed);
         for (_, res) in pending {
             let _ = res.send(Err(err.clone()));
         }
     }
 
+    // go: client-go client.batchCommandsClient.failRequestsByIDs L2
     /// client-go `failRequestsByIDs` (client_batch.go:950-958).
     fn fail_requests_by_ids(&self, err: &Status, ids: &[u64]) {
         let mut batched = self.batched.lock().unwrap_or_else(PoisonError::into_inner);
@@ -758,6 +788,7 @@ impl BatchCommandsClient {
             }
         }
         self.sent.fetch_sub(done.len() as i64, Ordering::Relaxed);
+        // go: client-go client.batchCommandsEntry.response L2
         for (res, resp) in done {
             if !res.is_closed() {
                 let result = resp
@@ -774,7 +805,7 @@ impl BatchCommandsClient {
     }
 
     /// Run one stream until it fails; `None` once the store's [`BatchConn`] is dropped.
-    // go: client-go internal/client.batchCommandsClient.batchRecvLoop L2
+    // go: client-go client.batchCommandsClient.batchRecvLoop L2
     async fn run_stream(
         &self,
         rx: stream_mpsc::UnboundedReceiver<BatchCommandsRequest>,
@@ -798,6 +829,8 @@ impl BatchCommandsClient {
         if let Some(status) = injected_open_err() {
             return Some(status);
         }
+        // go: client-go client.batchCommandsClient.recreateStreamingClientOnce L2
+        // go: client-go client.batchCommandsStream.recreate L2
         let mut grpc = self.grpc.clone();
         let call = grpc.batch_commands(rx);
         let resp = tokio::select! {
@@ -809,6 +842,7 @@ impl BatchCommandsClient {
             Err(status) => return Some(status),
         };
         loop {
+            // go: client-go client.batchCommandsStream.recv L2
             let msg = tokio::select! {
                 biased;
                 m = streaming.message() => m,
@@ -846,6 +880,7 @@ impl BatchCommandsClient {
         }
     }
 
+    // go: client-go client.batchCommandsClient.batchRecvLoop L2
     /// client-go `batchRecvLoop` (client_batch.go:1019-1100) with `recreateStreamingClient`
     /// (:1108-1162).
     async fn recv_loop(self: Arc<Self>, rx: stream_mpsc::UnboundedReceiver<BatchCommandsRequest>) {
@@ -866,6 +901,7 @@ impl BatchCommandsClient {
                 .run_stream(rx.take().expect("stream"), &mut healthy)
                 .await;
             let Some(err) = err else {
+                // go: client-go client.batchCommandsClient.failAsyncRequestsOnClose L2
                 self.fail_pending_requests(&Status::unavailable("batch client closed"));
                 return;
             };
@@ -879,8 +915,10 @@ impl BatchCommandsClient {
                 error:% = err;
                 "batchRecvLoop fails when receiving, needs to reconnect"
             );
+            // go: client-go client.batchCommandsClient.recreateStreamingClient L2
             let unavailable_since = Instant::now();
             {
+                // go: client-go client.tryLock.lockForRecreate L2
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.recreating = true;
                 state.stream = None;
@@ -910,6 +948,7 @@ impl BatchCommandsClient {
             let (tx, new_rx) = stream_mpsc::unbounded();
             rx = Some(new_rx);
             {
+                // go: client-go client.tryLock.unlockForRecreate L2
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.stream = Some(tx);
                 state.recreating = false;

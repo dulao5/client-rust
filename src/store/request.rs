@@ -50,6 +50,9 @@ pub trait Request: Any + Sync + Send + 'static {
     fn is_read_req(&self) -> bool {
         false
     }
+    // go: client-go tikvrpc.Request.SetReplicaReadType L2
+    // go: client-go tikvrpc.SetContext L2
+    // go: client-go tikvrpc.SetContextNoAttach L3
     /// Set the routing target (`Context.region_id`, `region_epoch`, `peer`, `replica_read`,
     /// `stale_read = false`) on this request.
     ///
@@ -85,6 +88,7 @@ pub trait Request: Any + Sync + Send + 'static {
     /// `internal/locate/region_request.go:937-939`, and `actionPrewrite.handleSingleBatch`,
     /// `txnkv/transaction/prewrite.go:286-288`). Requests without a `kvrpcpb::Context` ignore it.
     fn set_is_retry_request(&mut self, _is_retry: bool) {}
+    // go: client-go tikvrpc.Request.ToBatchCommandsRequest L2
     /// The request as a command of a `BatchCommands` stream, with its RPC timeout, or `None`
     /// if client-go sends it as a unary RPC (client-go `tikvrpc.Request.ToBatchCommandsRequest`,
     /// tikvrpc/tikvrpc.go:639-706). `timeout` is the default RPC timeout, as in
@@ -92,6 +96,7 @@ pub trait Request: Any + Sync + Send + 'static {
     fn batch_cmd(&self, _timeout: Duration) -> Option<(BatchCmd, Duration)> {
         None
     }
+    // go: client-go tikvrpc.FromBatchCommandsResponse L2
     /// The response of [`Request::batch_cmd`]'s command, recorded in the RPC metrics like a
     /// unary response (client-go `tikvrpc.FromBatchCommandsResponse`).
     fn batch_response(
@@ -107,6 +112,7 @@ pub trait Request: Any + Sync + Send + 'static {
     }
 }
 
+// go: client-go tikvrpc.AttachContext L3
 /// client-go `SendReqCtx` (internal/locate/region_request.go:1393-1397): a request without a
 /// deadline gets the RPC timeout as its `MaxExecutionDurationMs`, so TiKV gives up on what
 /// the client no longer waits for; a request with one (`tikv_client_read_timeout`) is sent
@@ -121,6 +127,7 @@ pub(crate) fn with_deadline(ctx: &mut Option<kvrpcpb::Context>, timeout: Duratio
     }
 }
 
+// go: client-go tikvrpc.Response.GetExecDetailsV2 L3
 /// TiKV's own handling time of a request (ExecDetailsV2 `total_rpc_wall_time_ns`), which
 /// client-go subtracts from the RPC time for `tidb_tikvclient_rpc_net_latency_seconds`; 0 if
 /// the response does not report it.
@@ -189,6 +196,7 @@ no_wall_time!(
     MvccGetByKeyResponse
 );
 
+// go: client-go tikvrpc.patchCmdCtx L3
 /// Write routing target fields onto `Context`, enforcing that `replica_read` is never
 /// enabled on non-read requests and always clearing `stale_read`.
 pub(crate) fn apply_target_to_context(
@@ -372,13 +380,16 @@ macro_rules! impl_request {
     };
 }
 
+// go: client-go tikvrpc.Request.RawGet L3
 impl_request!(RawGetRequest, RawGetResponse, raw_get, "raw_get", RawGet, batch RawGet);
+// go: client-go tikvrpc.Request.RawBatchGet L3
 impl_request!(
     RawBatchGetRequest,
     RawBatchGetResponse,
     raw_batch_get,
     "raw_batch_get",
     RawBatchGet, batch RawBatchGet);
+// go: client-go tikvrpc.Request.RawGetKeyTTL L3
 impl_request!(
     RawGetKeyTtlRequest,
     RawGetKeyTtlResponse,
@@ -386,25 +397,30 @@ impl_request!(
     "raw_get_key_ttl",
     RawGetKeyTtl
 );
+// go: client-go tikvrpc.Request.RawPut L3
 impl_request!(RawPutRequest, RawPutResponse, raw_put, "raw_put", RawPut, batch RawPut);
+// go: client-go tikvrpc.Request.RawBatchPut L3
 impl_request!(
     RawBatchPutRequest,
     RawBatchPutResponse,
     raw_batch_put,
     "raw_batch_put",
     RawBatchPut, batch RawBatchPut);
+// go: client-go tikvrpc.Request.RawDelete L3
 impl_request!(
     RawDeleteRequest,
     RawDeleteResponse,
     raw_delete,
     "raw_delete",
     RawDelete, batch RawDelete);
+// go: client-go tikvrpc.Request.RawBatchDelete L3
 impl_request!(
     RawBatchDeleteRequest,
     RawBatchDeleteResponse,
     raw_batch_delete,
     "raw_batch_delete",
     RawBatchDelete, batch RawBatchDelete);
+// go: client-go tikvrpc.Request.RawScan L3
 impl_request!(
     RawScanRequest,
     RawScanResponse,
@@ -418,12 +434,14 @@ impl_request!(
     "raw_batch_scan",
     RawBatchScan
 );
+// go: client-go tikvrpc.Request.RawDeleteRange L3
 impl_request!(
     RawDeleteRangeRequest,
     RawDeleteRangeResponse,
     raw_delete_range,
     "raw_delete_range",
     RawDeleteRange, batch RawDeleteRange);
+// go: client-go tikvrpc.Request.RawCompareAndSwap L3
 impl_request!(
     RawCasRequest,
     RawCasResponse,
@@ -439,14 +457,18 @@ impl_request!(
     RawCoprocessor
 );
 
+// go: client-go tikvrpc.Request.Get L3
 impl_request!(GetRequest, GetResponse, kv_get, "kv_get", Get, read, batch Get);
+// go: client-go tikvrpc.Request.Scan L3
 impl_request!(ScanRequest, ScanResponse, kv_scan, "kv_scan", Scan, read, batch Scan);
+// go: client-go tikvrpc.Request.Prewrite L3
 impl_request!(
     PrewriteRequest,
     PrewriteResponse,
     kv_prewrite,
     "kv_prewrite",
     Prewrite, batch Prewrite);
+// go: client-go tikvrpc.Request.Commit L3
 impl_request!(
     CommitRequest,
     CommitResponse,
@@ -454,66 +476,78 @@ impl_request!(
     "kv_commit",
     Commit, batch Commit);
 impl_request!(
+    // go: client-go tikvrpc.Request.BatchGet L3
     BatchGetRequest,
     BatchGetResponse,
     kv_batch_get,
     "kv_batch_get",
     BatchGet, read, batch BatchGet);
+// go: client-go tikvrpc.Request.BatchRollback L3
 impl_request!(
     BatchRollbackRequest,
     BatchRollbackResponse,
     kv_batch_rollback,
     "kv_batch_rollback",
     BatchRollback, batch BatchRollback);
+// go: client-go tikvrpc.Request.PessimisticRollback L3
 impl_request!(
     PessimisticRollbackRequest,
     PessimisticRollbackResponse,
     kv_pessimistic_rollback,
     "kv_pessimistic_rollback",
     PessimisticRollback, batch PessimisticRollback);
+// go: client-go tikvrpc.Request.ResolveLock L3
 impl_request!(
     ResolveLockRequest,
     ResolveLockResponse,
     kv_resolve_lock,
     "kv_resolve_lock",
     ResolveLock, batch ResolveLock);
+// go: client-go tikvrpc.Request.ScanLock L3
 impl_request!(
     ScanLockRequest,
     ScanLockResponse,
     kv_scan_lock,
     "kv_scan_lock",
     ScanLock, batch ScanLock);
+// go: client-go tikvrpc.Request.PessimisticLock L3
 impl_request!(
     PessimisticLockRequest,
     PessimisticLockResponse,
     kv_pessimistic_lock,
     "kv_pessimistic_lock",
     PessimisticLock, batch PessimisticLock);
+// go: client-go tikvrpc.Request.TxnHeartBeat L3
 impl_request!(
     TxnHeartBeatRequest,
     TxnHeartBeatResponse,
     kv_txn_heart_beat,
     "kv_txn_heart_beat",
     TxnHeartBeat, batch TxnHeartBeat);
+// go: client-go tikvrpc.Request.CheckTxnStatus L3
 impl_request!(
     CheckTxnStatusRequest,
     CheckTxnStatusResponse,
     kv_check_txn_status,
     "kv_check_txn_status",
     CheckTxnStatus, batch CheckTxnStatus);
+// go: client-go tikvrpc.Request.CheckSecondaryLocks L3
 impl_request!(
     CheckSecondaryLocksRequest,
     CheckSecondaryLocksResponse,
     kv_check_secondary_locks,
     "kv_check_secondary_locks_request",
     CheckSecondaryLocks, batch CheckSecondaryLocks);
+// go: client-go tikvrpc.Request.GC L3
 impl_request!(GcRequest, GcResponse, kv_gc, "kv_gc", Gc, batch Gc);
+// go: client-go tikvrpc.Request.DeleteRange L3
 impl_request!(
     DeleteRangeRequest,
     DeleteRangeResponse,
     kv_delete_range,
     "kv_delete_range",
     DeleteRange, batch DeleteRange);
+// go: client-go tikvrpc.Request.UnsafeDestroyRange L3
 impl_request!(
     UnsafeDestroyRangeRequest,
     UnsafeDestroyRangeResponse,
@@ -521,6 +555,7 @@ impl_request!(
     "unsafe_destroy_range",
     UnsafeDestroyRange
 );
+// go: client-go tikvrpc.Request.MvccGetByKey L3
 impl_request!(
     MvccGetByKeyRequest,
     MvccGetByKeyResponse,
@@ -529,6 +564,7 @@ impl_request!(
     MvccGetByKey
 );
 
+// go: client-go tikvrpc.Request.StoreSafeTS L2
 #[async_trait]
 impl Request for kvrpcpb::StoreSafeTsRequest {
     async fn dispatch(

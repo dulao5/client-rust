@@ -992,6 +992,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         self.region_cache.invalidate_region_cache(ver_id).await
     }
 
+    // go: client-go client.RPCClient.CloseAddr L3
     // go: client-go locate.baseReplicaSelector.invalidateReplicaStore L3
     async fn invalidate_store_cache(&self, store_id: StoreId) {
         let store = self.region_cache.invalidate_store_cache(store_id).await;
@@ -1239,6 +1240,9 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
     }
 }
 
+// go: client-go client.RPCClient.SendRequest L3
+// go: client-go client.RPCClient.createConnArray L3
+// go: client-go client.RPCClient.getConnArray L3
 async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
     kv_connect: &KvC,
     kv_client_cache: &RwLock<HashMap<String, Arc<KvC::KvClient>>>,

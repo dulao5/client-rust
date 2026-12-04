@@ -237,6 +237,7 @@ impl SecurityManager {
         self.connect_inner(addr, None, factory).await
     }
 
+    // go: client-go client.connArray.monitoredDial L3
     /// Connect with an explicit TCP connection timeout.
     pub(crate) async fn connect_with_timeout<Factory, Client>(
         &self,

@@ -87,6 +87,29 @@ Reference: `client-go` commit `c3b50791b9fb` (`internal/client/client.go`, `conf
 
 ---
 
+## 3.1 Group 3 Closed-Set Parity Audit (`dulao5/tidb-rs#598`: `internal/client`, `tikvrpc`, `tikvrpc/interceptor`)
+
+Line-by-line audit of all **242** functions across `internal/client` (129 funcs: 60 mapped [`6 L1 / 36 L2 / 18 L3`], 42 gap [`0 P0 / 9 P1 / 33 P2`], 27 X — **58.8%**), `tikvrpc` (96 funcs: 44 mapped [`1 L1 / 8 L2 / 35 L3`], 21 gap [`0 P0 / 4 P1 / 17 P2`], 31 X — **67.7%**), and `tikvrpc/interceptor` (17 funcs: 0 mapped, 10 gap [`0 P0 / 0 P1 / 10 P2`], 7 X — **0.0%**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv` (**0 P0 gaps**).
+
+### Filed P1 Issues & Key Discrepancies
+
+- **`#82` (P1, performance/availability — HTTP/2 windows, cold-miss dial race, `BatchCommands` timing)**:
+  - `connArray.Init` (`src/common/security.rs`, `src/store/client.rs`): omits 128 MiB HTTP/2 initial stream/conn flow-control windows (leaves tonic/hyper 64 KiB default), omits outbound `.send_compressed(Gzip)`, defaults `connection_count = 1` (vs Go `4`), uses `2 s` sequential dial timeout (vs Go `5 s`), and omits `cluster-verify-cn`.
+  - `createConnArray` (`src/pd/client.rs` `kv_client_of_type_with`): drops `kv_client_cache.read()` before `connect_store` without double-checked write locking, so concurrent cold misses dial duplicate connection pools and `BatchConn` tasks; lacks `ConnVer` generation guards (`CloseAddrVer`).
+  - `BatchCommands` (`src/store/batch.rs`): `fetch_more_pending` falls through to an extra `yield_once() + try_recv()` drain after deadline expiry (Go returns immediately on `fetchMoreTimer.C`); `recv_loop` clears `state.recreating = false`, installs `state.stream = Some(tx)`, and observes `batch_client_unavailable_seconds` before `grpc.batch_commands(rx)` opens.
+- **`#83` (P1, performance/ops — `RPCInterceptor` chain & Resource Manager RU throttling)**: `internal/client/client_interceptor.go` (`init`, `NewInterceptedClient`, `interceptedClient.SendRequest`, `getResourceControlInfo`) and `tikvrpc/interceptor` (10 production helpers) are unimplemented (`client-rust` currently sets only static `resource_group_name`).
+- **`#84` (P1, ops — `ExecDetailsV2` `spanInfo` & OpenTracing child spans)**: `buildSpanInfoFromResp` / `spanInfo.{calcDur,addTo}` are absent (`TikvWallTime` reads only `total_rpc_wall_time_ns` for `rpc_net_latency_seconds`, and KV plans discard full `ExecDetailsV2`).
+- **`#85` (P1, availability — `SplitRegion` RPC)**: `kvrpcpb::SplitRegionRequest` exists in generated protobufs with no `Request` impl or `split_regions` client API.
+- **Cross-referenced existing P1 issues**:
+  - **`#71`**: `batchCommandsClient.onHealthFeedback`, `RPCClient.SetEventListener`, and `Request.GetHealthFeedback` (`BatchCommandsResponse.health_feedback` is currently ignored in `src/store/batch.rs`).
+  - **`#79`**: `Request.EnableStaleWithMixedReplicaRead` and `Request.DisableStaleReadMeetLock` (`apply_target_to_context` forces `ctx.stale_read = false`).
+- **Additional `L2`/`L3` & `P2` notes**:
+  - `BatchCommands` (`src/store/batch.rs`): wraps stream errors as `Unavailable` (`stream_failed`), surfaces write/open errors asynchronously via `recv_loop`, uses RAII `Drop` teardown (no imperative `Close()` or 3 m idle reaper), uses FIFO `VecDeque` instead of `PriorityQueue` (`OverridePriority` / `hasHighPriorityTask`, `P2`), omits `forwardedHost` / `tikv-forwarded-host`, emits 2 of 10 `batchConnMetrics` (`L3`), and `.zip()` ignores trailing `request_ids` past `responses.len()`.
+  - `tikvrpc` (`src/store/request.rs`, `src/transaction/coprocessor.rs`, `src/metrics.rs`): `CoprocessorRpc` and `RawCoprocessorRequest` do not override `Request::set_max_execution_duration`; `Request::batch_cmd` covers 24 implemented RPCs (omitting 8 unimplemented Go batchable RPCs); `StoreSafeTsRequest` logs metrics with `store_id = 0`; `StoreMetrics` hardcodes `stale_read="false"`, `scope="false"`, keys by `store_id` (<1024 cached), and omits `TiKVSendReqBySourceSummary` and byte-size collectors (`metrics_collector.go`, `P2`); `Context.request_origin` (`SetDefaultRequestOrigin`) is unset (`P2`).
+  - `LockResolverState::collapse_resolve` (`src/transaction/lock.rs`): deduplicates region-wide (`!lite`) `ResolveLock` calls via `futures::future::Shared` (sharing only `bool` success under the leader caller's lifetime rather than a transport-level `reqCollapse` decorator).
+
+---
+
 ## 4. Traceability Matrix
 
 | Reference | Location | `client-rust` location | Fidelity | Notes |
@@ -96,7 +119,11 @@ Reference: `client-go` commit `c3b50791b9fb` (`internal/client/client.go`, `conf
 | `pd.pdServiceDiscovery.getMembers` | `servicediscovery/pd_service_discovery.go` | `src/pd/cluster.rs` `Connection::connect`, `try_connect_leader`, `reconnect` | L2 | Honors `timeout` on connect + `GetMembers` RPC; shares `Channel`; clean `Error::PdClientError` without source paths |
 | `pd.pdServiceDiscovery.ScheduleCheckMemberChanged` | `servicediscovery/pd_service_discovery.go` | `src/pd/retry.rs` `RetryClient::reconnect`, `retry!` | L2 | Drops cluster read lock before PD RPC `.await`; coalesces concurrent waiters behind both succeeded and failed in-flight reconnect probes |
 | `tikv.KVStore.getTimestampWithRetry` / `TsoMaxBackoff` | `tikv/kv.go:404,474,504-525`, `config/retry/backoff.go:87,108-109`, `txnkv/transaction/2pc.go:1619` | `src/pd/client.rs` `TSO_MAX_BACKOFF_MS`, `TSO_DEFAULT_BACKOFF_MS`, `get_timestamp_with_retry`, `PdRpcClient::get_timestamp` | L2 | `30_000 ms` effective `BackoffType::PdRpc` sleep budget (`15_000 * 2` default `BackOffWeight`) -> `Error::BackoffExhausted { kind: PdRpc }` |
-| `oracle.pdOracle.GetTimestampAsync` | `oracle/oracles/pd.go:236-250` | `src/pd/client.rs` `PdRpcClient::get_timestamp_silent` | L2 | Single PD TSO attempt without `TsoMaxBackoff` loop so TiDB's `txnFuture.wait` -> `store.Begin` fallback runs `getTimestampWithRetry` only once |
+| `oracles.pdOracle.GetTimestampAsync` | `oracle/oracles/pd.go:236-250` | `src/pd/client.rs` `PdRpcClient::get_timestamp_silent` | L3 | Single PD TSO attempt without `TsoMaxBackoff` loop so TiDB's `txnFuture.wait` -> `store.Begin` fallback runs `getTimestampWithRetry` only once |
 | `locate.RegionCache.loadRegion` / `loadRegionByID` | `internal/locate/region_cache.go:2137,2190` | `src/region_cache.rs` `RegionCache::{retry_pd_rpc,read_through_region_by_key,read_through_region_by_end_key,read_through_region_by_id}`, `src/request/plan.rs` `single_plan_handler`, `src/transaction/transaction/scanner.rs` `fetch_remote_page` | L2 | Retries `Error::is_pd_rpc_error()` region lookup failures under `BackoffType::PdRpc` (`DEFAULT_PD_RPC_BACKOFF_MS = 20_000 ms`) |
 | `locate.Store.initResolve` | `internal/locate/store_cache.go:472` | `src/region_cache.rs` `RegionCache::{read_through_store_by_id,read_through_all_stores}` | L2 | Foreground store loads retry under `BackoffType::PdRpc`; background 10 s refresh loop fails fast per tick |
 | `pd/client` `opt.maxInitClusterRetries` / `pdServiceDiscovery.{Init,initRetry,initClusterID}` | `opt/option.go:28`, `servicediscovery/pd_service_discovery.go:474-526,814-839` | `src/config.rs` `DEFAULT_PD_INIT_MAX_RETRIES`/`DEFAULT_PD_INIT_RETRY_INTERVAL`, `src/pd/cluster.rs` `init_retry`/`connect_cluster_with_retry`/`validate_endpoints` | L2 | Retries PD startup `GetMembers` + leader connect up to 100 times at 1 s ticker with `[pd] failed to get cluster id` WARN log |
+| `client.batchConn` / `batchCommandsClient` / `turboBatchTrigger` | `internal/client/client_batch.go` | `src/store/batch.rs` `BatchConn`, `SendLoop`, `Builder`, `TurboBatchTrigger`, `BatchCommandsClient` | L2 | Dynamic batching (`basic`/`standard`/`positive`/`custom`), overload wait, round-robin selection, `BoTiKVRPC` stream reconnect; see `#82` and `#71` |
+| `tikvrpc.CallRPC` / `ToBatchCommandsRequest` / `FromBatchCommandsResponse` | `tikvrpc/tikvrpc.go` | `src/store/client.rs` `KvRpcClient::dispatch`, `src/store/request.rs` `Request`, `src/transaction/coprocessor.rs` `CoprocessorRpc` | L2 | Typed `Request` trait across 31 implemented RPCs (24 batchable); see `#85` for `SplitRegion` |
+
+> Full function-level closed-set inventory for `internal/client` (129), `tikvrpc` (96), and `tikvrpc/interceptor` (17) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`.

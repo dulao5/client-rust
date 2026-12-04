@@ -98,6 +98,7 @@ impl Default for Config {
 }
 
 impl Config {
+    // go: client-go client.WithSecurity L2
     /// Set the certificate authority, certificate, and key locations for clients.
     ///
     /// By default, this client will use an insecure connection instead of one protected by
@@ -221,6 +222,7 @@ impl Config {
         self
     }
 
+    // go: client-go client.WithCodec L3
     #[must_use]
     pub fn with_default_keyspace(self) -> Self {
         self.with_keyspace("DEFAULT")

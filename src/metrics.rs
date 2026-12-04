@@ -66,6 +66,7 @@ fn counter_vec(ns: &str, sub: &str, name: &str, help: &str, labels: &[&str]) -> 
 // ---------------------------------------------------------------------------------------------
 // TiKV RPCs.
 
+// go: client-go tikvrpc.CmdType.String L2
 /// client-go `tikvrpc.CmdType`, as named in the `type` label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -179,6 +180,8 @@ struct StoreMetrics {
 }
 
 impl StoreMetrics {
+    // go: client-go client.deriveRPCMetrics L2
+    // go: client-go client.newStoreMetrics L3
     fn new(store_id: u64) -> StoreMetrics {
         let store = store_id.to_string();
         let m = StoreMetrics {
@@ -195,6 +198,7 @@ impl StoreMetrics {
         m
     }
 
+    // go: client-go client.rpcMetrics.get L3
     fn request(&self, cmd: CmdType) -> &Histogram {
         self.by_cmd[cmd as usize].get_or_init(|| {
             REQUEST_SECONDS.with_label_values(&[cmd.as_str(), &self.store, "false", "false"])
@@ -207,6 +211,8 @@ impl StoreMetrics {
 const CACHED_STORES: usize = 1024;
 static STORES: [OnceLock<StoreMetrics>; CACHED_STORES] = [const { OnceLock::new() }; CACHED_STORES];
 
+// go: client-go client.connArray.updateRPCMetrics L3
+// go: client-go client.storeMetrics.updateRPCMetrics L3
 /// One TiKV RPC finished after `elapsed` (client-go `RPCClient.sendRequest` →
 /// `storeMetrics.updateRPCMetrics`): `request_seconds`, and `rpc_net_latency_seconds` =
 /// `elapsed` minus TiKV's `total_rpc_wall_time_ns` when the response reports it.
@@ -314,6 +320,7 @@ pub(crate) struct BatchMetrics {
 }
 
 impl BatchMetrics {
+    // go: client-go client.batchConn.initMetrics L3
     pub(crate) fn new(target: &str) -> BatchMetrics {
         if !ENABLED {
             return BatchMetrics {
