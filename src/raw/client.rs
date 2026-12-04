@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use log::debug;
 
-use crate::backoff::{DEFAULT_REGION_BACKOFF, DEFAULT_STORE_BACKOFF};
+use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::common::Error;
 use crate::config::Config;
 use crate::pd::PdClient;
@@ -487,6 +487,10 @@ impl<PdC: PdClient> Client<PdC> {
         debug!("invoking raw delete_range request");
         self.assert_non_atomic()?;
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Raw);
+        let (start_key, end_key) = range.clone().into_keys();
+        if is_empty_range(&start_key, end_key.as_ref()) {
+            return Ok(());
+        }
         let request = new_raw_delete_range_request(range, self.cf.clone());
         let plan = crate::request::PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
             .retry_multi_region(self.backoff.clone())
@@ -783,17 +787,22 @@ impl<PdC: PdClient> Client<PdC> {
                 max_limit: MAX_RAW_KV_SCAN_LIMIT,
             });
         }
-        let backoff = DEFAULT_STORE_BACKOFF;
-        let mut range = range.into().encode_keyspace(self.keyspace, KeyMode::Raw);
+        let range = range.into().encode_keyspace(self.keyspace, KeyMode::Raw);
+        let (start_key, end_key) = range.into_keys();
+        if is_empty_range(&start_key, end_key.as_ref()) {
+            return Ok(Vec::new());
+        }
+
+        let backoff = self.backoff.clone();
         let mut result = Vec::new();
         let mut current_limit = limit;
-        let (start_key, end_key) = range.clone().into_keys();
-        let mut current_key: Key = start_key;
+        let mut current_start = start_key.clone();
+        let mut current_end = end_key.clone();
 
         while current_limit > 0 {
             let scan_args = ScanInnerArgs {
-                start_key: current_key.clone(),
-                end_key: end_key.clone(),
+                start_key: current_start.clone(),
+                end_key: current_end.clone(),
                 limit: current_limit,
                 key_only,
                 reverse,
@@ -806,17 +815,25 @@ impl<PdC: PdClient> Client<PdC> {
                 .unwrap_or(Vec::new());
 
             if !kvs.is_empty() {
-                current_limit -= kvs.len() as u32;
+                current_limit = current_limit.saturating_sub(kvs.len() as u32);
                 result.append(&mut kvs);
             }
             if next_key.is_empty() {
                 break;
             }
-            if end_key.clone().is_some_and(|ek| ek <= next_key) {
-                break;
+            if reverse {
+                if next_key <= start_key {
+                    break;
+                }
+                current_end = Some(next_key);
             } else {
-                current_key = next_key;
-                range = BoundRange::new(std::ops::Bound::Included(current_key.clone()), range.to);
+                if end_key
+                    .as_ref()
+                    .is_some_and(|ek| !ek.is_empty() && ek <= &next_key)
+                {
+                    break;
+                }
+                current_start = next_key;
             }
         }
 
@@ -829,49 +846,139 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(result)
     }
 
-    // go: client-go rawkv.Client.sendReq L3
+    // go: client-go rawkv.Client.sendReq L2
     async fn retryable_scan(
         &self,
         mut scan_args: ScanInnerArgs,
     ) -> Result<(Option<RawScanResponse>, Key)> {
         let start_key = scan_args.start_key;
         let end_key = scan_args.end_key;
+        let reverse = scan_args.reverse;
+        let mut attempt = 0usize;
         loop {
-            let region = self.rpc.clone().region_for_key(&start_key).await?;
-            let store = self.rpc.clone().map_region_to_store(region.clone()).await?;
-            let request = new_raw_scan_request(
+            let region = if reverse {
+                let empty = Key::EMPTY;
+                let lookup_end = end_key.as_ref().unwrap_or(&empty);
+                self.rpc.clone().region_for_end_key(lookup_end).await?
+            } else {
+                self.rpc.clone().region_for_key(&start_key).await?
+            };
+            let ver_id = region.ver_id();
+            let store = match self.rpc.clone().map_region_to_store(region.clone()).await {
+                Ok(store) => store,
+                Err(err) => {
+                    if let Ok(store_id) = region.get_store_id() {
+                        if plan::is_grpc_error(&err) {
+                            plan::check_store_liveness(&self.rpc, store_id).await;
+                        }
+                        self.rpc.invalidate_store_cache(store_id).await;
+                    }
+                    self.rpc.invalidate_region_cache(ver_id).await;
+                    let kind = if plan::is_grpc_error(&err) {
+                        crate::metrics::BackoffType::TikvRpc
+                    } else {
+                        crate::metrics::BackoffType::RegionMiss
+                    };
+                    backoff_or_last(&mut scan_args.backoff, kind, err).await?;
+                    attempt += 1;
+                    continue;
+                }
+            };
+            let mut request = new_raw_scan_request(
                 (start_key.clone(), end_key.clone()).into(),
                 scan_args.limit,
                 scan_args.key_only,
-                scan_args.reverse,
+                reverse,
                 self.cf.clone(),
             );
-            let resp = self.do_store_scan(store.clone(), request.clone()).await;
-            return match resp {
+            if attempt > 0 {
+                request
+                    .context
+                    .get_or_insert_with(Default::default)
+                    .is_retry_request = true;
+            }
+            let resp = self.do_store_scan(store.clone(), request).await;
+            match resp {
                 Ok(mut r) => {
                     if let Some(err) = r.region_error() {
+                        if let Some(enm) = err.epoch_not_match.as_ref() {
+                            if let Ok(store_id) = region.get_store_id() {
+                                crate::metrics::region_error(&err, store_id);
+                            }
+                            match plan::on_region_epoch_not_match(
+                                self.rpc.clone(),
+                                store.clone(),
+                                enm.clone(),
+                            )
+                            .await?
+                            {
+                                crate::region_cache::EpochNotMatchOutcome::Updated => {}
+                                crate::region_cache::EpochNotMatchOutcome::TikvBehind
+                                | crate::region_cache::EpochNotMatchOutcome::Invalidated => {
+                                    backoff_or_last(
+                                        &mut scan_args.backoff,
+                                        crate::metrics::BackoffType::RegionMiss,
+                                        RegionError(Box::new(err)),
+                                    )
+                                    .await?;
+                                }
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                        let kind = crate::metrics::backoff_type_for_region_error(&err);
                         let status =
                             plan::handle_region_error(self.rpc.clone(), &err, store.clone())
                                 .await?;
                         if !status {
-                            let region_err = RegionError(Box::new(err));
-                            if let Err(exhausted_err) = scan_args
-                                .backoff
-                                .backoff(crate::metrics::BackoffType::RegionMiss, region_err)
-                                .await
-                            {
-                                return Err(match exhausted_err {
-                                    Error::BackoffExhausted { last, .. } => *last,
-                                    other => other,
-                                });
-                            }
+                            backoff_or_last(
+                                &mut scan_args.backoff,
+                                kind,
+                                RegionError(Box::new(err)),
+                            )
+                            .await?;
                         }
+                        attempt += 1;
                         continue;
                     }
-                    Ok((Some(r), region.end_key()))
+                    let next_key = if reverse {
+                        region.start_key()
+                    } else {
+                        region.end_key()
+                    };
+                    return Ok((Some(r), next_key));
                 }
-                Err(err) => Err(err),
-            };
+                Err(err) if plan::is_grpc_error(&err) => {
+                    match plan::grpc_error_action(&err) {
+                        plan::GrpcErrorAction::TryNextPeerAndInvalidate => {
+                            if let Ok(store_id) = region.get_store_id() {
+                                plan::check_store_liveness(&self.rpc, store_id).await;
+                                self.rpc.invalidate_store_cache(store_id).await;
+                            }
+                            self.rpc.invalidate_region_cache(ver_id).await;
+                            backoff_or_last(
+                                &mut scan_args.backoff,
+                                crate::metrics::BackoffType::TikvRpc,
+                                err,
+                            )
+                            .await?;
+                        }
+                        plan::GrpcErrorAction::TryNextPeer => {
+                            self.rpc.invalidate_region_cache(ver_id).await;
+                            backoff_or_last(
+                                &mut scan_args.backoff,
+                                crate::metrics::BackoffType::TikvRpc,
+                                err,
+                            )
+                            .await?;
+                        }
+                        plan::GrpcErrorAction::Return => return Err(err),
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -934,6 +1041,24 @@ impl<PdC: PdClient> Client<PdC> {
     }
 }
 
+fn is_empty_range(start: &Key, end: Option<&Key>) -> bool {
+    end.is_some_and(|e| !e.is_empty() && start >= e)
+}
+
+async fn backoff_or_last(
+    backoff: &mut Backoff,
+    kind: crate::metrics::BackoffType,
+    err: Error,
+) -> Result<()> {
+    if let Err(exhausted_err) = backoff.backoff(kind, err).await {
+        return Err(match exhausted_err {
+            Error::BackoffExhausted { last, .. } => *last,
+            other => other,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ScanInnerArgs {
     start_key: Key,
@@ -971,6 +1096,7 @@ mod tests {
             .into();
         let mut final_region = MockPdClient::region3();
         Arc::make_mut(&mut final_region.region).start_key.clear();
+        let final_region_end = final_region.clone();
         let pd_client = Arc::new(
             MockPdClient::new(MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
                 let req = req.downcast_ref::<kvrpcpb::RawScanRequest>().unwrap();
@@ -996,7 +1122,8 @@ mod tests {
                     ..Default::default()
                 }) as Box<dyn Any>)
             }))
-            .with_region_for_key_hook(move |_| Ok(final_region.clone())),
+            .with_region_for_key_hook(move |_| Ok(final_region.clone()))
+            .with_region_for_end_key_hook(move |_| Ok(final_region_end.clone())),
         );
         let client = Client {
             rpc: pd_client,
@@ -1058,7 +1185,7 @@ mod tests {
         assert!(records.iter().any(|r| {
             r.level == log::Level::Warn
                 && r.message
-                    .starts_with("regionMiss backoffer.maxSleep 2ms is exceeded, errors:")
+                    .starts_with("regionScheduling backoffer.maxSleep 2ms is exceeded, errors:")
                 && r.message.contains("raw-scan-not-leader")
         }));
     }
@@ -1139,6 +1266,308 @@ mod tests {
                 "2:[Key(05)..Key(0F), Key(14)..Key()]".to_string(),
             ),]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_scan_reverse_multi_region_steps_backward_and_respects_limit() -> Result<()> {
+        use std::sync::Mutex;
+
+        // MockPdClient has 3 regions:
+        // R1: [0]..[10], R2: [10]..[250, 250], R3: [250, 250]..[]
+        let seen_regions = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_hook = seen_regions.clone();
+        let store_data: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (vec![2], b"v2".to_vec()),
+            (vec![8], b"v8".to_vec()),
+            (vec![15], b"v15".to_vec()),
+            (vec![20], b"v20".to_vec()),
+            (vec![250, 251], b"v251".to_vec()),
+            (vec![251], b"v251b".to_vec()),
+        ];
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let req = req.downcast_ref::<kvrpcpb::RawScanRequest>().unwrap();
+                assert!(req.reverse);
+                let region_id = req.context.as_ref().unwrap().region_id;
+                seen_hook.lock().unwrap().push(region_id);
+                let (r_start, r_end): (&[u8], &[u8]) = match region_id {
+                    1 => (&[], &[10]),
+                    2 => (&[10], &[250, 250]),
+                    3 => (&[250, 250], &[]),
+                    other => panic!("unexpected region_id {other}"),
+                };
+                // Reverse scan returns keys in [max(r_start, req.end_key), min(r_end, req.start_key))
+                // in descending order up to req.limit.
+                let lower = if req.end_key.as_slice() > r_start {
+                    req.end_key.as_slice()
+                } else {
+                    r_start
+                };
+                let upper = match (r_end.is_empty(), req.start_key.is_empty()) {
+                    (true, true) => None,
+                    (true, false) => Some(req.start_key.as_slice()),
+                    (false, true) => Some(r_end),
+                    (false, false) => Some(r_end.min(req.start_key.as_slice())),
+                };
+                let kvs: Vec<kvrpcpb::KvPair> = store_data
+                    .iter()
+                    .rev()
+                    .filter(|(k, _)| {
+                        k.as_slice() >= lower && upper.is_none_or(|u| k.as_slice() < u)
+                    })
+                    .take(req.limit as usize)
+                    .map(|(k, v)| kvrpcpb::KvPair {
+                        key: k.clone(),
+                        value: if req.key_only { vec![] } else { v.clone() },
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok(Box::new(kvrpcpb::RawScanResponse {
+                    kvs,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+
+        let client = Client {
+            rpc: pd_client,
+            cf: None,
+            backoff: DEFAULT_REGION_BACKOFF,
+            atomic: false,
+            keyspace: Keyspace::Disable,
+        };
+
+        // 1. Open-ended reverse scan across all 3 regions returns strictly descending global order.
+        let all = client.scan_reverse(vec![1].., 10).await?;
+        let keys: Vec<Vec<u8>> = all.into_iter().map(|p| p.0.into()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                vec![251],
+                vec![250, 251],
+                vec![20],
+                vec![15],
+                vec![8],
+                vec![2]
+            ]
+        );
+        assert_eq!(*seen_regions.lock().unwrap(), vec![3, 2, 1]);
+
+        // 2. Limit filling in R3 stops early without touching R2 or R1.
+        seen_regions.lock().unwrap().clear();
+        let top2 = client.scan_keys_reverse(vec![1].., 2).await?;
+        let top2_bytes: Vec<Vec<u8>> = top2.into_iter().map(Into::into).collect();
+        assert_eq!(top2_bytes, vec![vec![251], vec![250, 251]]);
+        assert_eq!(*seen_regions.lock().unwrap(), vec![3]);
+
+        // 3. Bounded reverse scan [15, 251) stops at R2 without touching R1.
+        seen_regions.lock().unwrap().clear();
+        let bounded = client.scan_keys_reverse(vec![15]..vec![251], 10).await?;
+        let bounded_bytes: Vec<Vec<u8>> = bounded.into_iter().map(Into::into).collect();
+        assert_eq!(bounded_bytes, vec![vec![250, 251], vec![20], vec![15]]);
+        assert_eq!(*seen_regions.lock().unwrap(), vec![3, 2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_scan_retries_grpc_error_uses_client_backoff_and_routes_region_backoff() {
+        use std::sync::Mutex;
+
+        // 1. Transient gRPC Unavailable triggers retry with is_retry_request = true and succeeds.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let retry_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let retry_hook = retry_flags.clone();
+        let pd_grpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let req = req.downcast_ref::<kvrpcpb::RawScanRequest>().unwrap();
+                retry_hook
+                    .lock()
+                    .unwrap()
+                    .push(req.context.as_ref().is_some_and(|c| c.is_retry_request));
+                if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(Error::GrpcAPI(tonic::Status::unavailable("store down")));
+                }
+                Ok(Box::new(kvrpcpb::RawScanResponse {
+                    kvs: vec![kvrpcpb::KvPair {
+                        key: vec![1],
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let client_retry = Client {
+            rpc: pd_grpc,
+            cf: None,
+            backoff: Backoff::no_jitter_backoff(1, 5, 3),
+            atomic: false,
+            keyspace: Keyspace::Disable,
+        };
+        let res = client_retry.scan(vec![1]..vec![5], 1).await.unwrap();
+        assert_eq!(res, vec![KvPair(vec![1].into(), b"ok".to_vec())]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(*retry_flags.lock().unwrap(), vec![false, true]);
+
+        // 2. `self.backoff` is honored (`Backoff::no_backoff()` aborts after 1 attempt instead of
+        //    silently using DEFAULT_STORE_BACKOFF).
+        let no_retry_calls = Arc::new(AtomicUsize::new(0));
+        let no_retry_hook = no_retry_calls.clone();
+        let pd_no_retry = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_: &dyn Any| {
+                no_retry_hook.fetch_add(1, Ordering::SeqCst);
+                Err(Error::GrpcAPI(tonic::Status::unavailable("down")))
+            },
+        )));
+        let client_no_retry = Client {
+            rpc: pd_no_retry,
+            cf: None,
+            backoff: Backoff::no_backoff(),
+            atomic: false,
+            keyspace: Keyspace::Disable,
+        };
+        assert!(client_no_retry.scan(vec![1]..vec![5], 1).await.is_err());
+        assert_eq!(no_retry_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Region-error backoff routing: `ReadIndexNotReady` charges `regionScheduling` (not
+        //    `regionMiss`), `ServerIsBusy` charges `serverBusy` (excluded from `time_budget(2)`),
+        //    and terminal `RaftEntryTooLarge` fails immediately with 0 retries.
+        let sched_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_: &dyn Any| {
+                Ok(Box::new(kvrpcpb::RawScanResponse {
+                    region_error: Some(crate::proto::errorpb::Error {
+                        message: "read-index-not-ready".to_owned(),
+                        read_index_not_ready: Some(
+                            crate::proto::errorpb::ReadIndexNotReady::default(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let sched_client = Client {
+            rpc: sched_pd,
+            cf: None,
+            backoff: Backoff::time_budget(2).start(),
+            atomic: false,
+            keyspace: Keyspace::Disable,
+        };
+        let log_start = crate::util::log::test_logger::checkpoint();
+        assert!(sched_client.scan(vec![1]..vec![5], 1).await.is_err());
+        let records = crate::util::log::test_logger::since(log_start);
+        assert!(
+            records
+                .iter()
+                .any(|r| r.message.starts_with("regionScheduling backoffer.maxSleep")),
+            "expected regionScheduling backoff log, got: {records:?}"
+        );
+
+        let busy_calls = Arc::new(AtomicUsize::new(0));
+        let busy_hook = busy_calls.clone();
+        let busy_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_: &dyn Any| {
+                if busy_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(Box::new(kvrpcpb::RawScanResponse {
+                        region_error: Some(crate::proto::errorpb::Error {
+                            message: "busy".to_owned(),
+                            server_is_busy: Some(crate::proto::errorpb::ServerIsBusy::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                Ok(Box::new(kvrpcpb::RawScanResponse {
+                    kvs: vec![kvrpcpb::KvPair {
+                        key: vec![1],
+                        value: b"after-busy".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let busy_client = Client {
+            rpc: busy_pd,
+            cf: None,
+            backoff: Backoff::time_budget(1).start(),
+            atomic: false,
+            keyspace: Keyspace::Disable,
+        };
+        assert_eq!(
+            busy_client.scan(vec![1]..vec![5], 1).await.unwrap(),
+            vec![KvPair(vec![1].into(), b"after-busy".to_vec())]
+        );
+        assert_eq!(busy_calls.load(Ordering::SeqCst), 2);
+
+        let term_calls = Arc::new(AtomicUsize::new(0));
+        let term_hook = term_calls.clone();
+        let term_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_: &dyn Any| {
+                term_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(kvrpcpb::RawScanResponse {
+                    region_error: Some(crate::proto::errorpb::Error {
+                        message: "too large".to_owned(),
+                        raft_entry_too_large: Some(
+                            crate::proto::errorpb::RaftEntryTooLarge::default(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let term_client = Client {
+            rpc: term_pd,
+            cf: None,
+            backoff: Backoff::no_jitter_backoff(1, 5, 5),
+            atomic: false,
+            keyspace: Keyspace::Disable,
+        };
+        assert!(term_client.scan(vec![1]..vec![5], 1).await.is_err());
+        assert_eq!(term_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn raw_scan_and_delete_range_skip_empty_or_inverted_bounds() -> Result<()> {
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = rpc_calls.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_: &dyn Any| {
+                calls_hook.fetch_add(1, Ordering::SeqCst);
+                panic!("must not dispatch RPC for empty or inverted range");
+            },
+        )));
+        for keyspace in [Keyspace::Disable, Keyspace::Enable { keyspace_id: 0 }] {
+            let client = Client {
+                rpc: pd.clone(),
+                cf: None,
+                backoff: DEFAULT_REGION_BACKOFF,
+                atomic: false,
+                keyspace,
+            };
+            assert!(client
+                .scan(b"b".to_vec()..b"a".to_vec(), 10)
+                .await?
+                .is_empty());
+            assert!(client
+                .scan(b"a".to_vec()..b"a".to_vec(), 10)
+                .await?
+                .is_empty());
+            assert!(client
+                .scan_reverse(b"b".to_vec()..b"a".to_vec(), 10)
+                .await?
+                .is_empty());
+            assert!(client
+                .scan_reverse(b"a".to_vec()..b"a".to_vec(), 10)
+                .await?
+                .is_empty());
+            client.delete_range(b"b".to_vec()..b"a".to_vec()).await?;
+            client.delete_range(b"a".to_vec()..b"a".to_vec()).await?;
+        }
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }
