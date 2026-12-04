@@ -74,6 +74,7 @@ impl TikvConnect {
     }
 }
 
+// go: client-go locate.Store.StoreType L1
 /// The engine of a store (client-go `tikvrpc.EndpointType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreType {
@@ -133,10 +134,12 @@ impl KvConnect for TikvConnect {
         Ok(client)
     }
 
+    // go: client-go locate.invokeKVStatusAPI L2
     /// client-go `invokeKVStatusAPI` (internal/locate/store_cache.go): a new connection (not
     /// the request pool) and one `grpc.health.v1.Health/Check` for the whole server.
     async fn check_liveness(&self, address: &str) -> Liveness {
         let timeout = liveness::STORE_LIVENESS_TIMEOUT;
+        // go: client-go locate.createKVHealthClient L2
         let mut grpc = match self
             .security_mgr
             .connect_with_timeout(address, timeout, tonic::client::Grpc::new)

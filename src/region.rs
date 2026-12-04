@@ -12,13 +12,19 @@ pub type RegionId = u64;
 /// The ID of a store
 pub type StoreId = u64;
 
+// go: client-go locate.NewRegionVerID L1
+// go: client-go locate.RegionVerID.Equals L1
+// go: client-go locate.RegionVerID.String L2
 /// The ID and version information of a region.
 #[derive(Eq, PartialEq, Hash, Clone, Default, Debug)]
 pub struct RegionVerId {
+    // go: client-go locate.RegionVerID.GetID L1
     /// The ID of the region
     pub id: RegionId,
+    // go: client-go locate.RegionVerID.GetConfVer L1
     /// Conf change version, auto increment when add or remove peer
     pub conf_ver: u64,
+    // go: client-go locate.RegionVerID.GetVer L1
     /// Region version, auto increment when split or merge
     pub ver: u64,
 }
@@ -32,7 +38,9 @@ pub struct RegionVerId {
 // go: client-go locate.Region L2
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct RegionWithLeader {
+    // go: client-go locate.Region.GetMeta L2
     pub region: Arc<metapb::Region>,
+    // go: client-go locate.Region.GetLeaderPeerID L2
     pub leader: Option<metapb::Peer>,
     has_down_peers: bool,
 }
@@ -67,12 +75,14 @@ impl RegionWithLeader {
         self.leader = leader;
     }
 
+    // go: client-go locate.KeyLocation.Contains L2
     /// Returns `true` if `key` falls in `[start_key, end_key)` without cloning key bytes.
     // go: client-go locate.Region.Contains L1
     pub fn contains(&self, key: &Key) -> bool {
         self.contains_bytes(key.into())
     }
 
+    // go: client-go locate.contains L1
     /// Returns `true` if `key` falls in `[start_key, end_key)` without cloning key bytes.
     // go: client-go locate.Region.Contains L1
     pub fn contains_bytes(&self, key: &[u8]) -> bool {
@@ -125,6 +135,7 @@ impl RegionWithLeader {
         (self.start_key(), self.end_key())
     }
 
+    // go: client-go locate.Region.VerID L1
     pub fn ver_id(&self) -> RegionVerId {
         let region = &self.region;
         let epoch = region.region_epoch.as_ref().unwrap();
@@ -135,10 +146,12 @@ impl RegionWithLeader {
         }
     }
 
+    // go: client-go locate.Region.GetID L1
     pub fn id(&self) -> RegionId {
         self.region.id
     }
 
+    // go: client-go locate.Region.GetLeaderStoreID L2
     pub fn get_store_id(&self) -> Result<StoreId> {
         self.leader
             .as_ref()

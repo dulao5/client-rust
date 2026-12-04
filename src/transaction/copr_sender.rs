@@ -86,6 +86,7 @@ use crate::Result;
 use crate::Timestamp;
 use crate::TimestampExt;
 
+// go: client-go locate.KeyLocation.String L3
 /// client-go `tikv.KeyLocation`, without buckets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegionLocation {
@@ -94,6 +95,7 @@ pub struct RegionLocation {
     pub end_key: Vec<u8>,
 }
 
+// go: client-go locate.RPCContext.String L3
 /// The part of client-go `tikv.RPCContext` a coprocessor caller reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CopRpcContext {
@@ -426,6 +428,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 store_id: target.peer.store_id,
                 peer: target.peer.clone(),
                 store_estimated_wait_time: Duration::ZERO,
+                // go: client-go locate.RegionRequestSender.GetStoreAddr L3
                 addr: region_store.store_address().to_owned(),
             });
 

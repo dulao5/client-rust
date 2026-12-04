@@ -191,6 +191,7 @@ pub trait PdClient: Send + Sync + 'static {
         None
     }
 
+    // go: client-go locate.RegionCache.GroupKeysByRegion L3
     fn group_keys_by_region<K, K2>(
         self: Arc<Self>,
         keys: impl Iterator<Item = K> + Send + Sync + 'static,
@@ -533,6 +534,7 @@ struct CodecRetryClient<C> {
 }
 
 impl<C> CodecRetryClient<C> {
+    // go: client-go locate.NewCodecPDClient L2
     fn new(inner: Arc<C>, enable_codec: bool) -> Self {
         Self {
             inner,
@@ -697,6 +699,7 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
 impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     type KvClient = KvC::KvClient;
 
+    // go: client-go locate.Region.WorkStorePeer L2
     // go: client-go locate.RegionCache.GetTiKVRPCContext L2
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
         let store_id = region.get_store_id()?;
@@ -982,10 +985,12 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         self.region_cache.update_leader(ver_id, leader).await
     }
 
+    // go: client-go locate.baseReplicaSelector.invalidateRegion L2
     async fn invalidate_region_cache(&self, ver_id: RegionVerId) {
         self.region_cache.invalidate_region_cache(ver_id).await
     }
 
+    // go: client-go locate.baseReplicaSelector.invalidateReplicaStore L3
     async fn invalidate_store_cache(&self, store_id: StoreId) {
         let store = self.region_cache.invalidate_store_cache(store_id).await;
         if let Some(store) = store {
@@ -1010,6 +1015,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         .await
     }
 
+    // go: client-go locate.GetKeyspaceMeta L2
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         self.pd.load_keyspace(keyspace).await
     }
@@ -1312,6 +1318,7 @@ fn encode_region_range(start: &[u8], end: &[u8], enable_codec: bool) -> (Vec<u8>
     (enc_start, enc_end)
 }
 
+// go: client-go locate.CodecPDClient.processRegionResult L2
 // go: client-go locate.CodecPDClient.decodeRegionKeyInPlace L2
 fn decode_region_with_codec(
     mut region: RegionWithLeader,

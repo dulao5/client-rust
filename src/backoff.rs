@@ -202,6 +202,7 @@ impl Backoff {
         self.log_retry_later(t, err);
     }
 
+    // go: client-go retry.Backoffer.Backoff L2
     /// client-go `Backoffer.Backoff(cfg, err)`: sleeps for the next delay of kind `t`, or
     /// returns `err` wrapped as this budget's exhaustion (`Error::BackoffExhausted`).
     pub async fn backoff(&mut self, t: BackoffType, err: crate::Error) -> crate::Result<()> {
@@ -214,6 +215,7 @@ impl Backoff {
         }
     }
 
+    // go: client-go retry.Backoffer.BackoffWithMaxSleepTxnLockFast L2
     /// client-go `Backoffer.BackoffWithMaxSleepTxnLockFast(maxSleepMs, err)`.
     pub async fn backoff_with_max_sleep_txn_lock_fast(
         &mut self,
@@ -244,6 +246,7 @@ impl Backoff {
         );
     }
 
+    // go: client-go retry.Backoffer.GetTotalSleep L1
     /// client-go `Backoffer.GetTotalSleep()` in ms: what a time budget has slept so far
     /// (0 for other backoffs or before any sleep).
     pub fn total_sleep_ms(&self) -> u64 {
@@ -294,6 +297,7 @@ impl Backoff {
         matches!(&self.kind, BackoffKind::TimeBudget(budget) if budget.state.is_none())
     }
 
+    // go: client-go retry.Backoffer.longestSleepCfg L2
     /// The kind of error this budget slept on longest, `serverBusy` aside (client-go
     /// `longestSleepCfg`, backoff.go:368-383); `None` for other backoffs or before any sleep.
     pub(crate) fn longest_sleep(&self) -> Option<BackoffType> {
@@ -396,6 +400,7 @@ impl Backoff {
         b
     }
 
+    // go: client-go retry.Backoffer.Clone L2
     /// A budget for one of several requests sent in parallel on behalf of this one
     /// (client-go's `Backoffer.Fork`, backoff.go:278): it keeps the sleep spent so far but
     /// counts on its own from now on, and every kind's curve starts again from its base. Any
@@ -423,6 +428,8 @@ impl Backoff {
         b
     }
 
+    // go: client-go retry.NewBackoffer L2
+    // go: client-go retry.NewBackofferWithVars L2
     /// client-go's `Backoffer` (config/retry/backoff.go), the budget of TiDB's reads:
     /// - each kind of error has its own exponential curve and attempt count
     ///   (config/retry/config.go:122-140, see [`go_curve`]);
@@ -466,6 +473,7 @@ impl Backoff {
         self.current_attempts
     }
 
+    // go: client-go retry.NewNoopBackoff L2
     /// Don't wait. Usually indicates that we should not retry a request.
     pub const fn no_backoff() -> Backoff {
         Backoff {
@@ -701,6 +709,8 @@ enum Jitter {
     Equal,
 }
 
+// go: client-go retry.Config.createBackoffFn L2
+// go: client-go retry.NewBackoffFnCfg L3
 /// client-go's curve for a kind of error: `(base ms, cap ms, jitter)`
 /// (config/retry/config.go:122-140).
 // go: client-go retry.newBackoffFn L2
@@ -766,6 +776,7 @@ impl TimeBudget {
         let (base, cap, jitter) = go_curve(t);
         let base = base.max(2);
         let attempt = state.attempts[t as usize];
+        // go: client-go retry.expo L1
         let v = base
             .checked_shl(attempt)
             .filter(|v| *v >> attempt == base)

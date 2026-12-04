@@ -43,6 +43,7 @@ pub trait Request: Any + Sync + Send + 'static {
     ) -> Result<Box<dyn Any>>;
     fn label(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
+    // go: client-go locate.isReadReq L1
     /// Whether this request is a transactional KV read eligible for `Context.replica_read`
     /// (client-go `isReadReq`, `internal/locate/replica_selector.go:599-607`:
     /// `Get`, `BatchGet`, `Scan`, `Cop` / `BatchCop` / `CopStream`).

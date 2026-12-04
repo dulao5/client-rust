@@ -62,6 +62,7 @@ impl RegionStore {
         self
     }
 
+    // go: client-go locate.Store.GetAddr L2
     pub fn store_address(&self) -> &str {
         self.store
             .as_deref()

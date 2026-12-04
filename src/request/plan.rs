@@ -186,6 +186,7 @@ impl ReadTimeout {
         active.then_some(self.duration)
     }
 
+    // go: client-go locate.isReadReqConfigurableTimeout L1
     /// Whether the last attempt was sent with this read timeout, and it is shorter than
     /// `ReadTimeoutShort`: client-go's `isReadReqConfigurableTimeout`
     /// (internal/locate/replica_selector.go:590-597; only reads carry a `ReadTimeout`).
@@ -315,6 +316,7 @@ pub(crate) fn is_grpc_error(e: &Error) -> bool {
     matches!(e, Error::GrpcAPI(_) | Error::Grpc(_))
 }
 
+// go: client-go locate.isCauseByDeadlineExceeded L1
 pub(crate) fn is_grpc_deadline_exceeded(e: &Error) -> bool {
     matches!(e, Error::GrpcAPI(status) if status.code() == Code::DeadlineExceeded)
 }
@@ -552,6 +554,7 @@ enum ShardStep<P, R> {
     },
 }
 
+// go: client-go locate.RegionRequestSender.onSendFail L2
 pub(crate) fn grpc_error_action(error: &Error) -> GrpcErrorAction {
     match error {
         // A transport setup error means this Store cannot currently be used.
@@ -592,6 +595,8 @@ pub(crate) fn grpc_error_action(error: &Error) -> GrpcErrorAction {
     }
 }
 
+// go: client-go locate.baseReplicaSelector.checkLiveness L2
+// go: client-go locate.replicaSelector.onSendFailure L2
 /// After a connection-level failure to a store, check its liveness (client-go `onSendFail` →
 /// `replicaSelector.onSendFailure` → `checkLiveness`, internal/locate/region_request.go:1663,
 /// replica_selector.go:616): an unreachable store is skipped by later rounds until its
@@ -665,6 +670,7 @@ where
     P::Result: HasKeyErrors + HasRegionError,
 {
     // A plan may involve multiple shards
+    // go: client-go locate.RegionRequestSender.SendReq L2
     #[async_recursion]
     // go: client-go locate.RegionCache.loadRegion L2
     async fn single_plan_handler(
@@ -802,6 +808,7 @@ where
         }
     }
 
+    // go: client-go locate.sendReqState.send L2
     async fn execute_candidate(
         pd_client: &Arc<PdC>,
         plan: &mut P,
@@ -862,6 +869,7 @@ where
                 replica_read,
                 sent_with_read_timeout,
             ))),
+            // go: client-go locate.RegionRequestSender.GetRPCError L3
             Err(error) if is_grpc_error(&error) => {
                 debug!(
                     fallback = is_fallback,
@@ -934,6 +942,7 @@ where
         result
     }
 
+    // go: client-go locate.sendReqState.next L2
     async fn execute_candidate_round_inner(
         pd_client: &Arc<PdC>,
         plan: &mut P,
@@ -1155,6 +1164,7 @@ where
                     continue;
                 }
                 CandidateAttempt::Response(response)
+                    // go: client-go locate.replicaSelector.canFastRetry L2
                     if response.is_fallback_server_busy()
                         || (selector.is_non_leader_mode()
                             && response
@@ -1172,6 +1182,7 @@ where
                     // rejected at the read-pool entrance. Keep trying other untried voters before
                     // backing off (client-go `onServerIsBusy` + `canFastRetry`,
                     // `replica_selector.go:534-578`).
+                    // go: client-go locate.baseReplicaSelector.addPendingBackoff L3
                     last_server_busy_response = Some(response);
                 }
                 CandidateAttempt::Response(response)
@@ -1257,6 +1268,7 @@ where
             };
         }
 
+        // go: client-go locate.baseReplicaSelector.backoffOnNoCandidate L2
         if let Some(response) = last_server_busy_response {
             CandidateRoundResult::Response(response)
         } else if let Some(error) = last_routing_error {
@@ -1302,6 +1314,7 @@ where
         }
     }
 
+    // go: client-go locate.replicaSelector.onSendSuccess L2
     async fn update_leader_after_fallback(
         pd_client: &Arc<PdC>,
         region_ver_id: &RegionVerId,
@@ -1578,6 +1591,7 @@ where
                 } else if selector.is_non_leader_mode() {
                     selector.reset_round();
                 }
+                // go: client-go locate.baseReplicaSelector.backoffOnRetry L3
                 return Self::backoff_same_region(
                     plan,
                     backoff,
@@ -8375,7 +8389,7 @@ mod test {
         );
     }
 
-    // go: client-go locate.isLeaderCandidate L1
+    // go: client-go locate.isLeaderCandidate L2
     // Verify `record_attempt_duration` is wired in both `RetryableMultiRegion` and `KVScanner`:
     // when each leader `StaleCommand` RPC takes 30 s, the 50 s `MAX_REPLICA_ATTEMPT_TIME` cap
     // exhausts the leader after 2 attempts (< MAX_REPLICA_ATTEMPT = 10) and fails over to the

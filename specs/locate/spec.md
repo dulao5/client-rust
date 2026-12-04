@@ -280,6 +280,29 @@ The following `client-go` parity gaps from `#44` (A2) and `#46` (A4) have been c
 3. **Store refresh scope (`#46` / A4, intentional minor difference)**: `RegionCacheCore::store_refresh_round` refreshes labels/state for all stores returned by `get_all_stores()` on each 10 s tick (whereas `client-go`'s `storeCacheUpdater.tick` inserts missing stores only and relies on `Store.reResolve` for existing store updates).
 4. **Region `DownPeers` `needExpireAfterTTL` & peer filtering (`#46` / A4) — CLOSED**: `build_region_with_leader` (`src/pd/retry.rs`) populates `RegionWithLeader::has_down_peers()` from PD `GetRegionResponse.down_peers`, `ScanRegions`, and `BatchScanRegions`, filters PD-reported down peers out of `region.peers` whenever at least one selectable voter remains (falling back to the first remaining selectable voter if the reported leader was down), and `CachedRegion::new` (`src/region_cache.rs`) seeds `NEED_EXPIRE_AFTER_TTL`, matching `client-go` `newRegion` (`region_cache.go:375, 392-428`). `RegionCacheMap::insert_region` bypasses its same-`ver_id` `refresh_ttl` fast path when `has_down_peers` or `peers` changed and never resurrects a filtered-out down leader via `preserved_leader`.
 
+### 9.1 Group 1 Closed-Set Parity Audit (`dulao5/tidb-rs#598`)
+
+Line-by-line audit of all **359** functions in `client-go/internal/locate` (319 TiDB-called; 187 mapped [31 L1 / 135 L2 / 21 L3], 76 gap [0 P0 / 16 P1 / 60 P2], 96 X; **71.1% parity**) is tracked in `dulao5/tidb-rs-tracker` `data/clientgo_funcs.tsv`. Newly identified P1 gaps and mapped-pair discrepancies are filed as:
+
+- **`#68` (P1, correctness)**: `RegionRequestSender.validateReadTS` is not invoked automatically on read dispatch (`src/transaction/copr_sender.rs`, `src/request/plan.rs`).
+- **`#70` (P1, availability)**: `ReplicaSelector` omits `replica.isEpochStale` (`StoreTrack::epoch` / `region.isValid()` mid-round check) and never increments `REPLICA_SELECTOR_FAILURE`.
+- **`#71` (P1, performance/availability)**: `StoreHealthStatus` / `SlowScoreStat` / `HealthFeedback` slow-store EWMA scoring (`FLAG_NOT_SLOW`) is not implemented.
+- **`#72` (P1, performance)**: `Store.updateServerLoadStats` / `EstimatedWaitTime` is not parsed from TiKV RPC responses (`store_estimated_wait_time` is hardcoded to `Duration::ZERO`).
+- **`#73` (P1, mapped-pair discrepancies)**:
+  1. Keyspace startup validation (`src/transaction/client.rs`, `src/raw/client.rs`): lacks `KeyspaceState::Enabled`, `id <= 0xFFFFFF`, and `"" -> "DEFAULT"` normalization; `decode_region_with_codec` omits `Buckets.Keys`.
+  2. `SafeTsCache` (`src/pd/safe_ts.rs`): calls `read_through_all_stores()` (PD `GetAllStores` RPC every 2 s) instead of reading local `store_cache` (and skips `get_all_stores` fallback on error).
+  3. `BucketVersionNotMatch` / unknown region error handling (`src/request/plan.rs`): falls through to `handle_region_error` and invalidates both region and store caches instead of ignoring/retrying conservatively.
+  4. Leader `NotLeader(hint)` backoff (`src/request/plan.rs`, `src/transaction/transaction/scanner.rs`): charges `BoRegionMiss` on leader hint update, and `CopSender` probes followers on Leader-mode `NotLeader(None)`.
+  5. `is_deadline_exceeded_server_is_busy` (`src/request/plan.rs`): checks only `server_is_busy.reason`, ignoring top-level `region_error.message` (`"Deadline is exceeded"`).
+  6. `onUpdateLeader` / `switch_to_leader_mode_with_hint` (`src/request/replica.rs`): refuses switching when `not_leader`/`deadline` flags are already set and allows `Liveness::Unknown` without liveness gate.
+  7. `RegionCache::get_region_by_key` (`src/region_cache.rs`): `Error::RegionForKeyNotFound` does not retry under `BoPDRPC`.
+  8. `RegionCacheMap::insert_region` (`src/region_cache.rs`): does not increment `InvalidateRegionFromCache` on evicted overlapping regions or return a stale `bool`.
+  9. `RegionCache::read_through_store_by_id` (`src/region_cache.rs`): lacks per-store singleflight and `is_store_not_found_error` -> `Tombstone` transition.
+- **Additional minor L2/L3 notes recorded in `data/clientgo_funcs.tsv`**:
+  - `StoreLiveness` (`src/store/liveness.rs`) uses a 1 s tick calling `get_store_by_id` (instead of 30 s forced `reResolve`), maps `ProbeOutcome::Invalid` separately, deduplicates by `store_id`, and omits `TiKVStoreLivenessGauge` / `StatusCount`.
+  - Three batch scan helpers (`batch_load_regions_with_key_range`, `load_regions_in_key_range`, `batch_load_regions_from_key`) are currently `#[cfg(test)]`-gated.
+  - `PdClient::group_keys_by_region` (`src/pd/client.rs`) streams contiguous same-region runs (requires sorted input keys, unlike Go's map-based `GroupKeysByRegion`).
+
 ---
 
 ## 10. Traceability Matrix (A1 + A2 + A3 + A4 + B3 + ReplicaSelector Touched Functions)
@@ -308,7 +331,7 @@ The following `client-go` parity gaps from `#44` (A2) and `#46` (A4) have been c
 | `locate.RegionCache.UpdateLeader` | `region_cache.go:1924-1953` | `src/region_cache.rs` `RegionCache::update_leader` | L2 | Updates cached leader under write lock and tracks new leader store |
 | `locate.RegionCache.OnRegionEpochNotMatch` | `region_cache.go:2636-2694` | `src/region_cache.rs`, `src/pd/client.rs` `on_region_epoch_not_match*` | L2 | Uses `leader_hint_store_id`; codec range validation |
 | `locate.Region.switchWorkLeaderToPeer` | `region_cache.go:3039-3063` | `src/region_cache.rs` `select_initial_leader_peer` | L2 | Skips witness/learner; prefers `leader_hint_store_id` |
-| `locate.isLeaderCandidate` / `maxReplicaAttemptTime` | `replica_selector.go:233-248`, `region_request.go:620-628,709-713` | `src/request/replica.rs` `ReplicaSelector::on_stale_command`, `record_attempt_duration` | L1 | `MAX_REPLICA_ATTEMPT = 10` and `MAX_REPLICA_ATTEMPT_TIME = 50 s` wired across `plan.rs`, `copr_sender.rs`, `scanner.rs` |
+| `locate.isLeaderCandidate` / `maxReplicaAttemptTime` | `replica_selector.go:233-248`, `region_request.go:620-628,709-713` | `src/request/replica.rs` `ReplicaSelector::on_stale_command`, `record_attempt_duration` | L2 | `MAX_REPLICA_ATTEMPT = 10` and `MAX_REPLICA_ATTEMPT_TIME = 50 s` wired across `plan.rs`, `copr_sender.rs`, `scanner.rs`; omits `isEpochStale()` (`#70`) and tries `Liveness::Unknown` leader after followers |
 | `locate.RegionRequestSender.onRegionError` | `region_request.go:1789-2070` | `src/transaction/copr_sender.rs` `handle_cop_region_error`, `src/request/plan.rs` `execute_candidate_round_inner`, `src/transaction/transaction/scanner.rs` `scan_round_inner` | L2 | `StaleCommand` and `DataIsNotReady` retried in place via `ReplicaSelector` with 0 ms backoff across all 3 senders |
 | `retry.BoPDRPC` | `config/retry/config.go:125`, `metrics/shortcuts.go:233` | `src/metrics.rs`, `src/backoff.rs` `BackoffType::PdRpc` | L1 | `"pdRPC"`, `500ms..3000ms` `EqualJitter` |
 | `pd.client.ScanRegions` | `pd/client/client.go:994-1042` | `src/pd/cluster.rs` `Cluster::scan_regions`, `src/pd/retry.rs` `RetryClient::scan_regions`, `regions_from_scan_response` | L2 | Supports modern `regions` and legacy `region_metas` + `leaders`; `pd_cmd` metric |

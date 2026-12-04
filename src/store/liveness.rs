@@ -78,6 +78,7 @@ pub struct StoreLiveness {
 pub(crate) struct LivenessChecker(Weak<Inner>);
 
 impl LivenessChecker {
+    // go: client-go locate.Store.getLivenessState L2
     pub(crate) fn get(&self, store_id: StoreId) -> Liveness {
         let Some(inner) = self.0.upgrade() else {
             return Liveness::Reachable;
@@ -204,6 +205,7 @@ impl StoreLiveness {
             .map_or(Liveness::Reachable, |entry| entry.state)
     }
 
+    // go: client-go locate.Store.requestLivenessAndStartHealthCheckLoopIfNeeded L2
     /// Check a store after a connection-level failure (client-go
     /// `requestLivenessAndStartHealthCheckLoopIfNeeded`): probe it, and if it is not
     /// reachable, mark it so and start its health-check loop. Concurrent checks share one
@@ -271,6 +273,7 @@ impl Inner {
         self.stores.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // go: client-go locate.requestLiveness L2
     /// One probe, bounded by the liveness timeout: a store that does not answer in time is
     /// unreachable (client-go's health check fails with its context's deadline).
     fn probe_once(&self, store_id: StoreId) -> impl std::future::Future<Output = ProbeOutcome> {
@@ -283,6 +286,7 @@ impl Inner {
         }
     }
 
+    // go: client-go locate.startHealthCheckLoop L2
     /// client-go `startHealthCheckLoop`: probe the store every `interval` until it is
     /// reachable again (or gone), then forget it. The loop holds the state weakly and
     /// observes `shutdown_tx` so it exits promptly on `shutdown()` or `Drop`.
