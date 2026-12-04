@@ -958,6 +958,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(stores)
     }
 
+    // go: client-go oracles.pdOracle.GetTimestamp L2
     // go: client-go tikv.KVStore.getTimestampWithRetry L2
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let ts = get_timestamp_with_retry(|| self.pd.clone().get_timestamp()).await?;
@@ -966,7 +967,8 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         Ok(ts)
     }
 
-    // go: client-go oracle.pdOracle.GetTimestampAsync L2
+    // go: client-go oracles.tsFuture.Wait L3
+    // go: client-go oracles.pdOracle.GetTimestampAsync L3
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
         // Matches `client-go` `oracle/oracles/pd.go:236-250`: `GetTimestampAsync().Wait()`
         // issues a single PD TSO attempt without `TsoMaxBackoff` `BoPDRPC` retries so TiDB's

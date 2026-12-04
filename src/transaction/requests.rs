@@ -55,6 +55,7 @@ use crate::Value;
 // where locks can be extracted from both the `pairs` and `error` fields
 macro_rules! pair_locks {
     ($response_type:ty) => {
+        // go: client-go txnsnapshot.collectBatchGetResponseData L3
         impl HasLocks for $response_type {
             fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
                 if self.pairs.is_empty() {
@@ -700,6 +701,7 @@ impl Process<kvrpcpb::CheckTxnStatusResponse> for DefaultProcessor {
 #[derive(Debug, Clone)]
 pub struct TransactionStatus {
     pub kind: TransactionStatusKind,
+    // go: client-go txnlock.TxnStatus.Action L2
     pub action: kvrpcpb::Action,
     pub is_expired: bool, // Available only when kind is Locked.
 }
@@ -716,8 +718,11 @@ impl From<kvrpcpb::CheckTxnStatusResponse> for TransactionStatus {
 
 #[derive(Debug, Clone)]
 pub enum TransactionStatusKind {
+    // go: client-go txnlock.TxnStatus.CommitTS L2
+    // go: client-go txnlock.TxnStatus.IsCommitted L2
     Committed(Timestamp),
     RolledBack,
+    // go: client-go txnlock.TxnStatus.TTL L2
     Locked(u64, kvrpcpb::LockInfo), // None of ttl means expired.
 }
 
@@ -737,6 +742,7 @@ impl TransactionStatus {
         }
     }
 
+    // go: client-go oracles.pdOracle.IsExpired L2
     pub fn check_ttl(&mut self, current: Timestamp) {
         if let TransactionStatusKind::Locked(ref ttl, ref lock_info) = self.kind {
             if current.physical - Timestamp::from_version(lock_info.lock_version).physical
@@ -747,6 +753,7 @@ impl TransactionStatus {
         }
     }
 
+    // go: client-go txnlock.TxnStatus.IsStatusDetermined L1
     /// Whether the transaction's fate is settled: it is committed, or a rollback record exists
     /// on its primary key. This is client-go's `TxnStatus.IsStatusDetermined`.
     ///
@@ -761,6 +768,7 @@ impl TransactionStatus {
     pub fn is_determined(&self) -> bool {
         match self.kind {
             TransactionStatusKind::Committed(..) => true,
+            // go: client-go txnlock.TxnStatus.IsRolledBack L1
             TransactionStatusKind::RolledBack => matches!(
                 self.action,
                 kvrpcpb::Action::NoAction
@@ -777,10 +785,12 @@ impl TransactionStatus {
     // is not final either: another lock of the same transaction, e.g. a prewrite lock naming
     // the real primary, must be checked afresh rather than rolled back on the strength of a
     // stale pessimistic lock.
+    // go: client-go txnlock.TxnStatus.StatusCacheable L1
     pub fn is_cacheable(&self) -> bool {
         self.is_determined()
     }
 
+    // go: client-go txnlock.TxnStatus.HasSameDeterminedStatus L1
     /// client-go `TxnStatus.HasSameDeterminedStatus` (txnlock/lock_resolver.go:178): both
     /// committed at the same timestamp, or both rolled back.
     pub fn has_same_determined_status(&self, other: &TransactionStatus) -> bool {
@@ -849,6 +859,7 @@ impl Merge<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>
 {
     type Out = SecondaryLocksStatus;
 
+    // go: client-go txnlock.asyncResolveData.addKeys L2
     fn merge(
         &self,
         input: Vec<Result<ResponseWithShard<kvrpcpb::CheckSecondaryLocksResponse, Vec<Vec<u8>>>>>,
@@ -917,6 +928,7 @@ pub struct SecondaryLocksStatus {
     pub commit_ts: Option<u64>,
     /// The maximum `min_commit_ts` across the locks that are still alive.
     pub min_commit_ts: u64,
+    // go: client-go txnlock.nonAsyncCommitLock.Error L3
     /// True when a surviving lock fell back from async commit to 2PC: the transaction's
     /// fate then belongs to its primary lock, not to the secondaries.
     pub fallback_2pc: bool,

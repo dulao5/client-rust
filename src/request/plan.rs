@@ -670,6 +670,7 @@ where
     P::Result: HasKeyErrors + HasRegionError,
 {
     // A plan may involve multiple shards
+    // go: client-go txnsnapshot.KVSnapshot.batchGetKeysByRegions L2
     // go: client-go locate.RegionRequestSender.SendReq L2
     #[async_recursion]
     // go: client-go locate.RegionCache.loadRegion L2
@@ -679,6 +680,7 @@ where
         mut backoff: Backoff,
         first_attempt: bool,
     ) -> Result<<Self as Plan>::Result> {
+        // go: client-go txnsnapshot.batchKeys.relocate L2
         let shards = loop {
             let shards = current_plan
                 .shards(&context.pd_client)
@@ -1520,6 +1522,7 @@ where
         Self::handle_candidate_response(context, plan, backoff, selector, response).await
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.handleBatchGetRegionError L2
     async fn handle_candidate_response(
         context: RetryContext<PdC>,
         plan: P,
@@ -2390,6 +2393,7 @@ where
             }
 
             let pd_client = self.pd_client.clone();
+            // go: client-go txnsnapshot.KVSnapshot.handleBatchGetLocks L2
             let found = match &self.read_hints {
                 // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
                 // ForRead, then `resolvedLocks.Put(IgnoreLocks)` / `committedLocks.Put(AccessLocks)`.

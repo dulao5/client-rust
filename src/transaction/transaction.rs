@@ -316,6 +316,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(self.get(key).await?.is_some())
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.BatchGetWithTier L3
     /// Create a new 'batch get' request.
     ///
     /// Once resolved this request will result in the fetching of the values associated with the
@@ -366,6 +367,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         // through the snapshot's `ClientHelper`.
         self.buffer
             .batch_get_or_else(keys, move |keys| async move {
+                // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
                 let mut request = new_batch_get_request(keys, timestamp.clone());
                 apply_read_context(&read_ctx, &mut request.context);
                 let plan = PlanBuilder::new(rpc, keyspace, request)
@@ -1305,6 +1307,7 @@ pub(super) fn apply_read_context(
     }
 }
 
+// go: client-go txnsnapshot.KVSnapshot.get L2
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_point_get<PdC: PdClient>(
     rpc: Arc<PdC>,
@@ -1612,6 +1615,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetKVReadTimeout L2
     /// TiDB's `tikv_client_read_timeout` for this transaction's point gets and BatchGets: the
     /// first attempt to each region is sent with `timeout` as its RPC timeout and as
     /// `Context.max_execution_duration_ms`, and retries use the default timeout, as client-go
@@ -1623,6 +1627,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetPriority L2
     /// Set TiKV `Context.priority` for this transaction's reads (`get`, `batch_get`, `scan`,
     /// `scanner`). `None` leaves the default priority (`Normal`, or `High` for `u64::MAX` gets).
     #[must_use]
@@ -1631,6 +1636,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetIsolationLevel L2
     /// Set TiKV `Context.isolation_level` for this transaction's reads (`get`, `batch_get`, `scan`,
     /// `scanner`). `None` leaves the default (`IsolationLevel::Si`).
     #[must_use]
@@ -1650,6 +1656,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetNotFillCache L2
     /// Set TiKV `Context.not_fill_cache` for this transaction's reads (`get`, `batch_get`, `scan`,
     /// `scanner`).
     #[must_use]
@@ -1658,6 +1665,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetTaskID L2
     /// Set TiKV `Context.task_id` for this transaction's reads (`get`, `batch_get`, `scan`,
     /// `scanner`).
     #[must_use]
@@ -1666,6 +1674,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetResourceGroupTag L2
     /// Set TiKV `Context.resource_group_tag` for this transaction's reads (`get`, `batch_get`,
     /// `scan`, `scanner`).
     #[must_use]
@@ -1674,6 +1683,7 @@ impl TransactionOptions {
         self
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetResourceGroupName L2
     /// Set TiKV `Context.resource_control_context.resource_group_name` for this transaction's
     /// reads (`get`, `batch_get`, `scan`, `scanner`).
     #[must_use]

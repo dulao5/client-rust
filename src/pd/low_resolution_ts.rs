@@ -96,6 +96,7 @@ impl Default for LowResolutionTs {
     }
 }
 
+// go: client-go oracles.pdOracle.Close L2
 impl Drop for LowResolutionTs {
     fn drop(&mut self) {
         // Cancel any background refresher once the last strong handle is dropped.
@@ -116,6 +117,7 @@ impl LowResolutionTs {
     /// Maximum allowed periodic refresh interval (`tidb_low_resolution_tso_update_interval` upper bound).
     pub const MAX_UPDATE_INTERVAL: Duration = Duration::from_millis(60_000);
 
+    // go: client-go oracles.NewPdOracle L3
     /// Construct a passive [`LowResolutionTs`] cache with periodic refresh disabled.
     pub fn new() -> Self {
         let (config_tx, _) = watch::channel(RefreshConfig::default());
@@ -151,11 +153,15 @@ impl LowResolutionTs {
         *self.inner.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
+    // go: client-go oracles.pdOracle.setLastTS L2
     /// Record a TSO the client fetched (client-go `setLastTS`: keeps the larger one).
     pub fn set_last_ts(&self, ts: &Timestamp) {
         self.inner.set_last_ts(ts);
     }
 
+    // go: client-go oracles.lowResolutionTsFuture.Wait L2
+    // go: client-go oracles.pdOracle.GetLowResolutionTimestampAsync L2
+    // go: client-go oracles.pdOracle.getLastTS L2
     /// The latest fetched TSO regardless of age, or `None` if no TSO has been recorded yet.
     pub fn last_ts(&self) -> Option<Timestamp> {
         self.inner
@@ -166,6 +172,7 @@ impl LowResolutionTs {
             .map(|(ts, _)| ts.clone())
     }
 
+    // go: client-go oracles.pdOracle.GetLowResolutionTimestamp L2
     /// The latest fetched TSO (client-go `GetLowResolutionTimestamp`, pd.go:577), or `None`
     /// if none was fetched within [`Self::MAX_AGE`].
     pub fn low_resolution_ts(&self) -> Option<Timestamp> {
@@ -185,6 +192,7 @@ impl LowResolutionTs {
         self.inner.config_tx.borrow().enabled
     }
 
+    // go: client-go oracles.pdOracle.SetLowResolutionTimestampUpdateInterval L2
     /// Set the periodic background refresh interval, rejecting zero intervals (matching Go
     /// `SetLowResolutionTimestampUpdateInterval`) and clamping positive intervals to
     /// `[MIN_UPDATE_INTERVAL, MAX_UPDATE_INTERVAL]` (`[10ms, 60_000ms]`).
@@ -261,6 +269,7 @@ impl LowResolutionTs {
         ));
     }
 
+    // go: client-go oracles.pdOracle.ValidateReadTS L2
     /// Validate that `read_ts` does not exceed the latest TSO allocated by PD
     /// (client-go `pdOracle.ValidateReadTS`, pd.go:667-714).
     ///
@@ -298,9 +307,11 @@ impl LowResolutionTs {
         Ok(())
     }
 
+    // go: client-go oracles.pdOracle.getStaleTimestamp L2
     /// Synchronously estimate the timestamp `prev_seconds` ago using only the cached `last_ts`
     /// and its monotonic elapsed duration since arrival (0 PD RPCs).
     pub fn cached_stale_ts(&self, prev_seconds: u64) -> Result<u64> {
+        // go: client-go oracles.pdOracle.getLastTSWithArrivalTS L2
         let cached = {
             let guard = self.inner.last.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -313,6 +324,7 @@ impl LowResolutionTs {
         compute_stale_ts(&ts, arrival, prev_seconds)
     }
 
+    // go: client-go oracles.pdOracle.GetStaleTimestamp L2
     /// Estimate the timestamp `prev_seconds` seconds ago matching client-go `GetStaleTimestamp`
     /// (pd.go:607-632) using the last observed physical TS plus local monotonic clock delta.
     ///
@@ -359,6 +371,7 @@ impl Inner {
             .or_else(|| tokio::runtime::Handle::try_current().ok())
     }
 
+    // go: client-go oracles.pdOracle.getCurrentTSForValidation L2
     async fn singleflight_fetch(self: &Arc<Self>) -> Result<Timestamp> {
         let shared = {
             let mut flight = self
@@ -439,6 +452,7 @@ impl Inner {
     }
 }
 
+// go: client-go oracles.pdOracle.getStaleTimestampWithLastTS L2
 fn compute_stale_ts(ts: &Timestamp, arrival: Instant, prev_seconds: u64) -> Result<u64> {
     let physical_ms = ts.physical;
     if physical_ms < 0 || (physical_ms as u64) / 1000 <= prev_seconds {
@@ -471,6 +485,7 @@ async fn wait_until_stopped(rx: &mut watch::Receiver<RefreshConfig>, generation:
     }
 }
 
+// go: client-go oracles.pdOracle.updateTS L3
 async fn run_refresh_loop(
     weak: Weak<Inner>,
     fetcher: TsFetcher,
@@ -778,7 +793,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    // go: client-go oracle.pdOracle.ValidateReadTS L2
+    // go: client-go oracles.pdOracle.ValidateReadTS L2
     // Replays all 31 differential oracle vectors (`tso_compose`, `validate_read_ts`, `stale_ts`)
     // in `tests/vectors/client_go_v2/oracle.jsonl` generated from pinned `client-go`
     // (`c3b50791b9fb`, `oracle/oracle.go` & `oracle/oracles/pd.go`).
