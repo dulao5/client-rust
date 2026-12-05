@@ -266,27 +266,28 @@ impl<PdC: PdClient> CopSender<PdC> {
     /// client-go `RegionCache.BatchLocateKeyRanges`: the regions `ranges` cover, in key order,
     /// each once. For each range: the region holding its start key, then the following ones
     /// until a region contains the end key by end (an empty end key: to the last region).
+    /// `ranges` are borrowed `(start, end)` pairs (e.g. `(&[u8], &[u8])` or `(Vec<u8>, Vec<u8>)`).
     // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
-    pub async fn locate_key_ranges(
+    pub async fn locate_key_ranges<K: AsRef<[u8]> + Sync>(
         &self,
         bo: &mut Backoff,
-        ranges: &[(Vec<u8>, Vec<u8>)],
+        ranges: &[(K, K)],
     ) -> Result<Vec<RegionLocation>> {
-        let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)>;
-        let query_ranges: &[(Vec<u8>, Vec<u8>)] =
-            if matches!(self.keyspace, Keyspace::Enable { .. }) {
-                encoded_ranges = ranges
-                    .iter()
-                    .map(|(start, end)| encode_range_bytes(start, end, self.keyspace, KeyMode::Txn))
-                    .collect();
-                &encoded_ranges
-            } else {
-                ranges
-            };
-        let regions = self
-            .pd_client
-            .batch_locate_key_ranges_with_backoff(bo, query_ranges)
-            .await?;
+        let regions = if matches!(self.keyspace, Keyspace::Enable { .. }) {
+            let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)> = ranges
+                .iter()
+                .map(|(start, end)| {
+                    encode_range_bytes(start.as_ref(), end.as_ref(), self.keyspace, KeyMode::Txn)
+                })
+                .collect();
+            self.pd_client
+                .batch_locate_key_ranges_with_backoff(bo, &encoded_ranges)
+                .await?
+        } else {
+            self.pd_client
+                .batch_locate_key_ranges_with_backoff(bo, ranges)
+                .await?
+        };
         regions
             .into_iter()
             .map(|region| {
@@ -1697,10 +1698,10 @@ mod tests {
                 .await
         }
 
-        async fn batch_locate_key_ranges_with_backoff(
+        async fn batch_locate_key_ranges_with_backoff<K: AsRef<[u8]> + Sync>(
             &self,
             bo: &mut Backoff,
-            ranges: &[(Vec<u8>, Vec<u8>)],
+            ranges: &[(K, K)],
         ) -> Result<Vec<crate::region::RegionWithLeader>> {
             self.cache
                 .batch_locate_key_ranges(
@@ -1869,9 +1870,10 @@ mod tests {
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(kv_calls.load(Ordering::SeqCst), 0);
 
-        // 5. Caller retries by re-locating key ranges and sending to the fresh merged region.
+        // 5. Caller retries by re-locating key ranges (borrowed this time) and sending to the
+        // fresh merged region.
         let fresh_locs = sender
-            .locate_key_ranges(&mut bo(), &[(vec![1], vec![20])])
+            .locate_key_ranges(&mut bo(), &[(&[1u8][..], &[20u8][..])])
             .await
             .unwrap();
         assert_eq!(fresh_locs.len(), 1);

@@ -2068,10 +2068,10 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// Locate all regions covering `ranges` in key order, using cached TTL-valid entries when
     /// available and batch-loading only missing sub-ranges from PD.
     // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
-    pub(crate) async fn batch_locate_key_ranges(
+    pub(crate) async fn batch_locate_key_ranges<K: AsRef<[u8]> + Sync>(
         &self,
         mut bo: Option<&mut Backoff>,
-        ranges: &[(Vec<u8>, Vec<u8>)],
+        ranges: &[(K, K)],
         opts: BatchLoadOptions,
     ) -> Result<Vec<RegionWithLeader>> {
         enum RangeCursor<'a> {
@@ -2097,10 +2097,11 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let mut last_region: Option<RegionWithLeader> = None;
 
         for (start, end) in ranges {
+            let (start, end) = (start.as_ref(), end.as_ref());
             if !end.is_empty() && start >= end {
                 continue;
             }
-            let mut cur_start = RangeCursor::Borrowed(start.as_slice());
+            let mut cur_start = RangeCursor::Borrowed(start);
 
             if let Some(ref last) = last_region {
                 if last.contains_by_end_bytes(end) {
@@ -2121,7 +2122,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 last_region = None;
                 uncached_ranges.push(pdpb::KeyRange {
                     start_key: cur_start.as_bytes().to_vec(),
-                    end_key: end.clone(),
+                    end_key: end.to_vec(),
                 });
                 continue;
             };
@@ -2165,7 +2166,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
             if !contains_all {
                 uncached_ranges.push(pdpb::KeyRange {
                     start_key: cur_start.as_bytes().to_vec(),
-                    end_key: end.clone(),
+                    end_key: end.to_vec(),
                 });
             }
         }
