@@ -345,12 +345,16 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// Backoff-aware variant of [`PdClient::batch_locate_key_ranges`].
-    async fn batch_locate_key_ranges_with_backoff(
+    async fn batch_locate_key_ranges_with_backoff<K: AsRef<[u8]> + Sync>(
         &self,
         _bo: &mut Backoff,
-        ranges: &[(Vec<u8>, Vec<u8>)],
+        ranges: &[(K, K)],
     ) -> Result<Vec<RegionWithLeader>> {
-        self.batch_locate_key_ranges(ranges).await
+        let ranges: Vec<(Vec<u8>, Vec<u8>)> = ranges
+            .iter()
+            .map(|(start, end)| (start.as_ref().to_vec(), end.as_ref().to_vec()))
+            .collect();
+        self.batch_locate_key_ranges(&ranges).await
     }
 
     /// Locate a batch of up to `limit` regions starting from `start_key` up to `end_key` (`None`
@@ -861,10 +865,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     }
 
     // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
-    async fn batch_locate_key_ranges_with_backoff(
+    async fn batch_locate_key_ranges_with_backoff<K: AsRef<[u8]> + Sync>(
         &self,
         bo: &mut Backoff,
-        ranges: &[(Vec<u8>, Vec<u8>)],
+        ranges: &[(K, K)],
     ) -> Result<Vec<RegionWithLeader>> {
         self.region_cache
             .batch_locate_key_ranges(Some(bo), ranges, BatchLoadOptions::default())

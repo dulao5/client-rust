@@ -266,27 +266,28 @@ impl<PdC: PdClient> CopSender<PdC> {
     /// client-go `RegionCache.BatchLocateKeyRanges`: the regions `ranges` cover, in key order,
     /// each once. For each range: the region holding its start key, then the following ones
     /// until a region contains the end key by end (an empty end key: to the last region).
+    /// `ranges` are borrowed `(start, end)` pairs (e.g. `(&[u8], &[u8])` or `(Vec<u8>, Vec<u8>)`).
     // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
-    pub async fn locate_key_ranges(
+    pub async fn locate_key_ranges<K: AsRef<[u8]> + Sync>(
         &self,
         bo: &mut Backoff,
-        ranges: &[(Vec<u8>, Vec<u8>)],
+        ranges: &[(K, K)],
     ) -> Result<Vec<RegionLocation>> {
-        let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)>;
-        let query_ranges: &[(Vec<u8>, Vec<u8>)] =
-            if matches!(self.keyspace, Keyspace::Enable { .. }) {
-                encoded_ranges = ranges
-                    .iter()
-                    .map(|(start, end)| encode_range_bytes(start, end, self.keyspace, KeyMode::Txn))
-                    .collect();
-                &encoded_ranges
-            } else {
-                ranges
-            };
-        let regions = self
-            .pd_client
-            .batch_locate_key_ranges_with_backoff(bo, query_ranges)
-            .await?;
+        let regions = if matches!(self.keyspace, Keyspace::Enable { .. }) {
+            let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)> = ranges
+                .iter()
+                .map(|(start, end)| {
+                    encode_range_bytes(start.as_ref(), end.as_ref(), self.keyspace, KeyMode::Txn)
+                })
+                .collect();
+            self.pd_client
+                .batch_locate_key_ranges_with_backoff(bo, &encoded_ranges)
+                .await?
+        } else {
+            self.pd_client
+                .batch_locate_key_ranges_with_backoff(bo, ranges)
+                .await?
+        };
         regions
             .into_iter()
             .map(|region| {
@@ -407,13 +408,17 @@ impl<PdC: PdClient> CopSender<PdC> {
         let mut selector = ReplicaSelector::new_with_mode(region, true, replica_read.clone());
         load_selector_store_labels(&*self.pd_client, &mut selector).await;
         let mut send_times = 0usize;
+        // Every attempt starts from the caller's context; the rest of `req` (the ranges, often
+        // thousands) moves into each attempt's RPC and back instead of being copied.
+        let base_ctx = req.context.clone();
 
         loop {
             match self
                 .execute_round(
                     bo,
                     ver_id,
-                    &req,
+                    &mut req,
+                    &base_ctx,
                     timeout,
                     short_read_timeout,
                     &replica_read,
@@ -436,7 +441,8 @@ impl<PdC: PdClient> CopSender<PdC> {
         &self,
         bo: &mut Backoff,
         ver_id: &RegionVerId,
-        req: &coprocessor::Request,
+        req: &mut coprocessor::Request,
+        base_ctx: &Option<kvrpcpb::Context>,
         timeout: Duration,
         short_read_timeout: bool,
         replica_read: &ReplicaRead,
@@ -487,10 +493,13 @@ impl<PdC: PdClient> CopSender<PdC> {
                 addr: region_store.store_address().to_owned(),
             });
 
+            // Same request as a fresh copy of the caller's: the context is the only part an
+            // attempt changes.
             let mut rpc = CoprocessorRpc {
-                inner: req.clone(),
+                inner: std::mem::take(req),
                 timeout,
             };
+            rpc.inner.context.clone_from(base_ctx);
             rpc.set_target(&region, &target.peer, target.replica_read);
             if *send_times > 0 {
                 // go: client-go locate.RegionRequestSender.SendReqCtx L2
@@ -503,13 +512,13 @@ impl<PdC: PdClient> CopSender<PdC> {
             }
             let stats = tikv_stats(rpc.label());
             let attempt_start = tokio::time::Instant::now();
-            let result: Result<coprocessor::Response> = stats
-                .done(region_store.client.dispatch(&rpc).await)
-                .map(|resp| {
-                    *resp
-                        .downcast()
-                        .expect("Downcast failed: request and response type mismatch")
-                });
+            let dispatched = region_store.client.dispatch(&rpc).await;
+            *req = rpc.inner;
+            let result: Result<coprocessor::Response> = stats.done(dispatched).map(|resp| {
+                *resp
+                    .downcast()
+                    .expect("Downcast failed: request and response type mismatch")
+            });
             selector.record_attempt_duration(attempt_start.elapsed());
 
             let mut resp = match result {
@@ -1689,10 +1698,10 @@ mod tests {
                 .await
         }
 
-        async fn batch_locate_key_ranges_with_backoff(
+        async fn batch_locate_key_ranges_with_backoff<K: AsRef<[u8]> + Sync>(
             &self,
             bo: &mut Backoff,
-            ranges: &[(Vec<u8>, Vec<u8>)],
+            ranges: &[(K, K)],
         ) -> Result<Vec<crate::region::RegionWithLeader>> {
             self.cache
                 .batch_locate_key_ranges(
@@ -1861,9 +1870,10 @@ mod tests {
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
         assert_eq!(kv_calls.load(Ordering::SeqCst), 0);
 
-        // 5. Caller retries by re-locating key ranges and sending to the fresh merged region.
+        // 5. Caller retries by re-locating key ranges (borrowed this time) and sending to the
+        // fresh merged region.
         let fresh_locs = sender
-            .locate_key_ranges(&mut bo(), &[(vec![1], vec![20])])
+            .locate_key_ranges(&mut bo(), &[(&[1u8][..], &[20u8][..])])
             .await
             .unwrap();
         assert_eq!(fresh_locs.len(), 1);
@@ -4435,6 +4445,63 @@ mod tests {
             .unwrap();
         assert_eq!(res.resp.data, b"done");
         assert_eq!(*flags.lock().unwrap(), vec![false, true]);
+    }
+
+    /// The request body moves from attempt to attempt instead of being copied: every attempt
+    /// still sends the caller's whole request, starting from the caller's context.
+    #[tokio::test]
+    async fn cop_sender_retry_resends_the_whole_request() {
+        let seen = Arc::new(Mutex::new(Vec::<coprocessor::Request>::new()));
+        let seen_hook = seen.clone();
+        let pd_client = pd(move |req| {
+            let mut seen = seen_hook.lock().unwrap();
+            seen.push(req.clone());
+            if seen.len() == 1 {
+                return region_err(errorpb::Error {
+                    stale_command: Some(errorpb::StaleCommand {}),
+                    ..Default::default()
+                });
+            }
+            ok("done")
+        });
+        let ver_id = pd_client
+            .region_for_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap()
+            .ver_id();
+        let cop = sender(pd_client);
+        let req = coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                priority: kvrpcpb::CommandPri::High.into(),
+                ..Default::default()
+            }),
+            tp: super::super::coprocessor::REQ_TYPE_DAG,
+            data: b"dag".to_vec(),
+            start_ts: 7,
+            ranges: (0u8..100)
+                .map(|i| coprocessor::KeyRange {
+                    start: vec![b'a', i],
+                    end: vec![b'a', i, 0],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let res = cop
+            .send(&mut bo(), &ver_id, req.clone(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"done");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for (attempt, sent) in seen.iter().enumerate() {
+            let ctx = sent.context.as_ref().unwrap();
+            assert_eq!(ctx.priority, i32::from(kvrpcpb::CommandPri::High));
+            assert_eq!(ctx.is_retry_request, attempt > 0);
+            assert!(ctx.peer.is_some());
+            let mut body = sent.clone();
+            body.context = req.context.clone();
+            assert_eq!(body, req, "attempt {attempt}");
+        }
     }
 
     // go: client-go locate.RegionRequestSender.onRegionError L2
