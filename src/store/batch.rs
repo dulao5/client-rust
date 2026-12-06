@@ -32,26 +32,136 @@ use futures::channel::mpsc as stream_mpsc;
 use log::debug;
 use log::info;
 use log::warn;
+use prost::Message;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
+use tonic::IntoStreamingRequest;
 use tonic::Status;
 
 use crate::backoff::Backoff;
 use crate::metrics::BackoffType;
 use crate::proto::tikvpb::batch_commands_request;
 use crate::proto::tikvpb::batch_commands_response;
-use crate::proto::tikvpb::tikv_client::TikvClient;
-use crate::proto::tikvpb::BatchCommandsRequest;
 use crate::proto::tikvpb::BatchCommandsResponse;
 
 /// The command of one request in a batch.
 pub type BatchCmd = batch_commands_request::request::Cmd;
 /// The command of one response in a batch.
 pub type BatchRespCmd = batch_commands_response::response::Cmd;
+
+// go: client-go client.encodedBatchCmd L2
+/// One request of a batch, encoded by its caller: the bytes of a
+/// `BatchCommandsRequest.Request` (client-go `encodedBatchCmd`, client_batch.go:74-96). The send
+/// loop copies them into the batch as they are.
+pub struct EncodedBatchCmd(Vec<u8>);
+
+impl EncodedBatchCmd {
+    // go: client-go client.encodeRequestCmd L2
+    /// client-go `encodeRequestCmd` (client_batch.go:106-128): encode a command once, before it
+    /// is queued (pooled buffers are Go's (reason: Go's GC; Rust frees the buffer when sent)).
+    pub fn encode(cmd: BatchCmd) -> Self {
+        EncodedBatchCmd(batch_commands_request::Request { cmd: Some(cmd) }.encode_to_vec())
+    }
+
+    /// The bytes of [`EncodedBatchCmd::encode`] of `BatchCmd::Coprocessor(req)` with
+    /// `req.context` replaced by `ctx`, without copying `req`.
+    pub(crate) fn coprocessor(
+        req: &crate::proto::coprocessor::Request,
+        ctx: &crate::proto::kvrpcpb::Context,
+    ) -> Self {
+        use prost::encoding::encode_key;
+        use prost::encoding::encode_varint;
+        use prost::encoding::encoded_len_varint;
+        use prost::encoding::key_len;
+        use prost::encoding::message;
+        use prost::encoding::WireType;
+        // `Cmd::Coprocessor` is field 22 of `BatchCommandsRequest.Request`'s `cmd` oneof;
+        // `context` is field 1 of `coprocessor.Request`, so it is encoded first.
+        const CMD_TAG: u32 = 22;
+        const CTX_TAG: u32 = 1;
+        let old_ctx_len = req
+            .context
+            .as_ref()
+            .map_or(0, |c| message::encoded_len(CTX_TAG, c));
+        let new_ctx_len = message::encoded_len(CTX_TAG, ctx);
+        let body_len = req.encoded_len() - old_ctx_len + new_ctx_len;
+        let head_len = key_len(CMD_TAG) + encoded_len_varint(body_len as u64) + new_ctx_len;
+        // Encode `req` so that its own context field ends where the new head ends, then write
+        // the head (command key, length, new context) over it.
+        let mut buf = Vec::with_capacity(head_len + body_len - new_ctx_len);
+        if head_len >= old_ctx_len {
+            buf.resize(head_len - old_ctx_len, 0);
+            req.encode_raw(&mut buf);
+        } else {
+            req.encode_raw(&mut buf);
+            buf.drain(..old_ctx_len - head_len);
+        }
+        let mut head = &mut buf[..head_len];
+        encode_key(CMD_TAG, WireType::LengthDelimited, &mut head);
+        encode_varint(body_len as u64, &mut head);
+        message::encode(CTX_TAG, ctx, &mut head);
+        debug_assert!(head.is_empty());
+        EncodedBatchCmd(buf)
+    }
+}
+
+/// The `BatchCommandsRequest` the send loop writes, its requests already encoded (client-go
+/// marshals an `encodedBatchCmd` by copying its bytes, client_batch.go:81-89): the same bytes
+/// as the `BatchCommandsRequest` of the decoded requests.
+#[derive(Debug, Default)]
+struct EncodedBatchCommandsRequest {
+    /// `requests` (field 1).
+    requests: Vec<Vec<u8>>,
+    /// `request_ids` (field 2, packed).
+    request_ids: Vec<u64>,
+    /// `client_send_time_ns` (field 3).
+    client_send_time_ns: u64,
+}
+
+impl Message for EncodedBatchCommandsRequest {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+        // A length-delimited field is written the same way whether it holds a message or bytes.
+        for r in &self.requests {
+            prost::encoding::bytes::encode(1, r, buf);
+        }
+        prost::encoding::uint64::encode_packed(2, &self.request_ids, buf);
+        if self.client_send_time_ns != 0 {
+            prost::encoding::uint64::encode(3, &self.client_send_time_ns, buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl prost::bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> std::result::Result<(), prost::DecodeError> {
+        // Only ever encoded.
+        prost::encoding::skip_field(wire_type, tag, buf, ctx)
+    }
+
+    fn encoded_len(&self) -> usize {
+        prost::encoding::bytes::encoded_len_repeated(1, &self.requests)
+            + prost::encoding::uint64::encoded_len_packed(2, &self.request_ids)
+            + if self.client_send_time_ns != 0 {
+                prost::encoding::uint64::encoded_len(3, &self.client_send_time_ns)
+            } else {
+                0
+            }
+    }
+
+    fn clear(&mut self) {
+        self.requests.clear();
+        self.request_ids.clear();
+        self.client_send_time_ns = 0;
+    }
+}
 
 /// client-go `config.BatchPolicyBasic` / `Standard` / `Positive` / `Custom`
 /// (config/client.go:55-62).
@@ -102,7 +212,7 @@ impl Default for BatchConfig {
 
 /// One request waiting to be sent (client-go `batchCommandsEntry`, client_batch.go:144-161).
 struct Entry {
-    cmd: BatchCmd,
+    cmd: EncodedBatchCmd,
     /// The caller's slot; closed once the caller stopped waiting (`entry.canceled`).
     res: oneshot::Sender<Result<BatchRespCmd, Status>>,
     start: Instant,
@@ -126,7 +236,7 @@ pub struct BatchConn {
 impl BatchConn {
     // go: client-go client.newBatchConn L2
     /// Start the send loop over `clients` (one per connection to the store at `target`).
-    pub(crate) fn start(target: &str, clients: &[TikvClient<Channel>], cfg: BatchConfig) -> Self {
+    pub(crate) fn start(target: &str, clients: &[BatchGrpc], cfg: BatchConfig) -> Self {
         let (closed_tx, closed_rx) = watch::channel(());
         let max_batch_size = cfg.max_batch_size.max(1);
         let (tx, rx) = mpsc::channel(max_batch_size);
@@ -167,7 +277,11 @@ impl BatchConn {
     // go: client-go client.sendBatchRequest L2
     /// client-go `sendBatchRequest` (client_batch.go:1209-1282): wait at most `timeout` for
     /// the send loop to take the request and for its response.
-    pub async fn send(&self, cmd: BatchCmd, timeout: Duration) -> Result<BatchRespCmd, Status> {
+    pub async fn send(
+        &self,
+        cmd: EncodedBatchCmd,
+        timeout: Duration,
+    ) -> Result<BatchRespCmd, Status> {
         let start = Instant::now();
         let deadline = tokio::time::Instant::from_std(start + timeout);
         let (res, rx) = oneshot::channel();
@@ -593,7 +707,7 @@ impl SendLoop {
         };
         let available = cli.available();
         let len = self.builder.len();
-        let mut req = BatchCommandsRequest {
+        let mut req = EncodedBatchCommandsRequest {
             requests: Vec::with_capacity(len),
             request_ids: Vec::with_capacity(len),
             client_send_time_ns: 0,
@@ -602,9 +716,7 @@ impl SendLoop {
             let mut batched = cli.batched.lock().unwrap_or_else(PoisonError::into_inner);
             self.builder.build_with_limit(available, |id, entry| {
                 req.request_ids.push(id);
-                req.requests.push(batch_commands_request::Request {
-                    cmd: Some(entry.cmd),
-                });
+                req.requests.push(entry.cmd.0);
                 batched.insert(id, entry.res);
             });
         }
@@ -671,15 +783,37 @@ fn yield_once() -> impl std::future::Future<Output = ()> {
 struct StreamState {
     /// Feeds the current `BatchCommands` stream; `None` before the first send and while the
     /// stream is being recreated.
-    stream: Option<stream_mpsc::UnboundedSender<BatchCommandsRequest>>,
+    stream: Option<stream_mpsc::UnboundedSender<EncodedBatchCommandsRequest>>,
     /// client-go `tryLock.reCreating`: the send loop skips this connection meanwhile.
     recreating: bool,
+}
+
+/// The gRPC client of one connection's `BatchCommands` streams: the store connection's
+/// `TikvClient` settings, with requests encoded by [`EncodedBatchCommandsRequest`].
+pub(crate) type BatchGrpc = tonic::client::Grpc<Channel>;
+
+/// `TikvClient::batch_commands` over [`BatchGrpc`], writing [`EncodedBatchCommandsRequest`]s
+/// (client-go's codec writes pre-encoded commands as they are, client_batch.go:81-89).
+async fn batch_commands(
+    grpc: &mut BatchGrpc,
+    rx: stream_mpsc::UnboundedReceiver<EncodedBatchCommandsRequest>,
+) -> Result<tonic::Response<tonic::codec::Streaming<BatchCommandsResponse>>, Status> {
+    grpc.ready()
+        .await
+        .map_err(|e| Status::new(tonic::Code::Unknown, format!("Service was not ready: {e}")))?;
+    let codec =
+        tonic::codec::ProstCodec::<EncodedBatchCommandsRequest, BatchCommandsResponse>::default();
+    let path = PathAndQuery::from_static("/tikvpb.Tikv/BatchCommands");
+    let mut req = rx.into_streaming_request();
+    req.extensions_mut()
+        .insert(tonic::GrpcMethod::new("tikvpb.Tikv", "BatchCommands"));
+    grpc.streaming(req, path, codec).await
 }
 
 /// client-go `batchCommandsClient` (client_batch.go:823-863), one per connection.
 struct BatchCommandsClient {
     target: String,
-    grpc: TikvClient<Channel>,
+    grpc: BatchGrpc,
     /// client-go `tryLock`: held by the send loop while it sends, and by the receive loop to
     /// mark the stream as being recreated.
     state: Mutex<StreamState>,
@@ -714,7 +848,7 @@ impl BatchCommandsClient {
     // go: client-go client.batchCommandsClient.send L2
     /// client-go `batchCommandsClient.send` (client_batch.go:882-911), with the stream created
     /// on first use (`initBatchClient`, :1172-1195).
-    fn send(self: &Arc<Self>, state: &mut StreamState, req: BatchCommandsRequest) {
+    fn send(self: &Arc<Self>, state: &mut StreamState, req: EncodedBatchCommandsRequest) {
         // go: client-go client.batchCommandsClient.initBatchClient L2
         // go: client-go client.batchCommandsClient.newBatchStream L2
         if state.stream.is_none() {
@@ -808,7 +942,7 @@ impl BatchCommandsClient {
     // go: client-go client.batchCommandsClient.batchRecvLoop L2
     async fn run_stream(
         &self,
-        rx: stream_mpsc::UnboundedReceiver<BatchCommandsRequest>,
+        rx: stream_mpsc::UnboundedReceiver<EncodedBatchCommandsRequest>,
         healthy: &mut bool,
     ) -> Option<Status> {
         let mut closed = self.closed.clone();
@@ -832,7 +966,7 @@ impl BatchCommandsClient {
         // go: client-go client.batchCommandsClient.recreateStreamingClientOnce L2
         // go: client-go client.batchCommandsStream.recreate L2
         let mut grpc = self.grpc.clone();
-        let call = grpc.batch_commands(rx);
+        let call = batch_commands(&mut grpc, rx);
         let resp = tokio::select! {
             r = call => r,
             _ = closed.changed() => return None,
@@ -883,7 +1017,10 @@ impl BatchCommandsClient {
     // go: client-go client.batchCommandsClient.batchRecvLoop L2
     /// client-go `batchRecvLoop` (client_batch.go:1019-1100) with `recreateStreamingClient`
     /// (:1108-1162).
-    async fn recv_loop(self: Arc<Self>, rx: stream_mpsc::UnboundedReceiver<BatchCommandsRequest>) {
+    async fn recv_loop(
+        self: Arc<Self>,
+        rx: stream_mpsc::UnboundedReceiver<EncodedBatchCommandsRequest>,
+    ) {
         // client-go restarts a panicked receive loop (client_batch.go:1020-1031). Here the
         // task ends; this guard fails what is still waiting on it at once (`Unavailable`, so
         // the retry switches replica and drops the store's client, which is rebuilt on next
@@ -966,12 +1103,138 @@ mod tests {
         let (res, rx) = oneshot::channel();
         (
             Entry {
-                cmd: BatchCmd::Get(Default::default()),
+                cmd: EncodedBatchCmd::encode(BatchCmd::Get(Default::default())),
                 res,
                 start,
             },
             rx,
         )
+    }
+
+    fn sample_cop_request() -> coprocessor::Request {
+        coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                region_id: 7,
+                max_execution_duration_ms: 60_000,
+                resource_group_tag: vec![1, 2, 3],
+                ..Default::default()
+            }),
+            tp: 103,
+            data: vec![9; 300],
+            start_ts: 1 << 60,
+            ranges: (0u8..200)
+                .map(|i| coprocessor::KeyRange {
+                    start: vec![b't', i, 0, 1],
+                    end: vec![b't', i, 0, 2, 0xff],
+                })
+                .collect(),
+            paging_size: 64,
+            connection_id: 42,
+            connection_alias: "alias".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// The pre-encoded batch is the same bytes as the `BatchCommandsRequest` of the decoded
+    /// commands (what the stream wrote before).
+    #[test]
+    fn encoded_batch_is_byte_identical() {
+        let cop = sample_cop_request();
+        let cmds = [
+            BatchCmd::Get(kvrpcpb::GetRequest {
+                key: b"k".to_vec(),
+                version: 5,
+                ..Default::default()
+            }),
+            BatchCmd::Coprocessor(cop.clone()),
+            BatchCmd::Coprocessor(Default::default()),
+        ];
+        for (ids, send_time) in [(vec![0u64, 1, 300], 0u64), (vec![1 << 40, 2, 3], 12345)] {
+            let plain = BatchCommandsRequest {
+                requests: cmds
+                    .iter()
+                    .map(|c| batch_commands_request::Request {
+                        cmd: Some(c.clone()),
+                    })
+                    .collect(),
+                request_ids: ids.clone(),
+                client_send_time_ns: send_time,
+            };
+            let encoded = EncodedBatchCommandsRequest {
+                requests: cmds
+                    .iter()
+                    .map(|c| EncodedBatchCmd::encode(c.clone()).0)
+                    .collect(),
+                request_ids: ids,
+                client_send_time_ns: send_time,
+            };
+            assert_eq!(encoded.encoded_len(), plain.encoded_len());
+            assert_eq!(encoded.encode_to_vec(), plain.encode_to_vec());
+        }
+        assert_eq!(
+            EncodedBatchCommandsRequest::default().encode_to_vec(),
+            BatchCommandsRequest::default().encode_to_vec()
+        );
+    }
+
+    /// A coprocessor request encoded in place, with another context, is the bytes of the
+    /// command of its copy with that context.
+    #[test]
+    fn coprocessor_encoded_in_place_matches_the_command() {
+        let small = kvrpcpb::Context::default();
+        let big = kvrpcpb::Context {
+            region_id: 9,
+            max_execution_duration_ms: 1_000,
+            resource_group_tag: vec![5; 400],
+            resolved_locks: (0..50).collect(),
+            ..Default::default()
+        };
+        let mut no_ctx = sample_cop_request();
+        no_ctx.context = None;
+        let mut big_ctx = sample_cop_request();
+        big_ctx.context = Some(big.clone());
+        for req in [
+            sample_cop_request(),
+            coprocessor::Request::default(),
+            no_ctx,
+            big_ctx,
+        ] {
+            for ctx in [&small, &big, req.context.as_ref().unwrap_or(&small)] {
+                let mut copy = req.clone();
+                copy.context = Some(ctx.clone());
+                assert_eq!(
+                    EncodedBatchCmd::coprocessor(&req, ctx).0,
+                    EncodedBatchCmd::encode(BatchCmd::Coprocessor(copy)).0
+                );
+            }
+        }
+    }
+
+    /// A coprocessor RPC encodes the same command with the same timeout as its copied batch
+    /// form.
+    #[test]
+    fn coprocessor_rpc_encodes_without_a_copy() {
+        use crate::store::Request;
+        use crate::transaction::coprocessor::CoprocessorRpc;
+        for ctx in [
+            None,
+            Some(kvrpcpb::Context::default()),
+            Some(kvrpcpb::Context {
+                max_execution_duration_ms: 2_500,
+                ..Default::default()
+            }),
+        ] {
+            let mut inner = sample_cop_request();
+            inner.context = ctx;
+            let rpc = CoprocessorRpc {
+                inner,
+                timeout: Duration::from_millis(60_000) + Duration::from_micros(7),
+            };
+            let (cmd, want_timeout) = rpc.batch_cmd(Duration::ZERO).unwrap();
+            let (got, got_timeout) = rpc.encoded_batch_cmd(Duration::ZERO).unwrap();
+            assert_eq!(got.0, EncodedBatchCmd::encode(cmd).0);
+            assert_eq!(got_timeout, want_timeout);
+        }
     }
 
     #[test]
@@ -1055,7 +1318,9 @@ mod tests {
     use tonic::transport::Server;
     use tonic::Code;
 
+    use crate::proto::coprocessor;
     use crate::proto::kvrpcpb;
+    use crate::proto::tikvpb::BatchCommandsRequest;
     use crate::store::KvClient;
     use crate::store::KvConnect;
     use crate::store::Request;
@@ -1467,7 +1732,7 @@ mod tests {
         let (_closed_tx, closed) = watch::channel(());
         let client = BatchCommandsClient {
             target: "nowhere".to_owned(),
-            grpc: TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
+            grpc: BatchGrpc::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
             state: Mutex::new(StreamState::default()),
             batched: Mutex::new(HashMap::new()),
             sent: AtomicI64::new(1),
@@ -1495,7 +1760,7 @@ mod tests {
         let (_closed_tx, closed) = watch::channel(());
         let client = Arc::new(BatchCommandsClient {
             target: "nowhere".to_owned(),
-            grpc: TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
+            grpc: BatchGrpc::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()),
             state: Mutex::new(StreamState::default()),
             batched: Mutex::new(HashMap::new()),
             sent: AtomicI64::new(1),

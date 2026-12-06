@@ -17,6 +17,7 @@ use super::liveness;
 use super::liveness::Liveness;
 use super::BatchConfig;
 use super::BatchConn;
+use super::BatchGrpc;
 use super::Request;
 use crate::proto::metapb;
 use crate::proto::tikvpb::tikv_client::TikvClient;
@@ -115,16 +116,23 @@ impl KvConnect for TikvConnect {
     // go: client-go client.newConnArray L3
     async fn connect_store(&self, address: &str, store_type: StoreType) -> Result<KvRpcClient> {
         let mut clients = Vec::with_capacity(self.connection_count);
+        let mut batch_grpcs = Vec::with_capacity(self.connection_count);
         for _ in 0..self.connection_count.max(1) {
-            let client = self
+            let (client, batch_grpc) = self
                 .security_mgr
                 .connect_with_timeout(address, self.timeout, move |channel| {
-                    TikvClient::new(channel)
+                    // The batch stream's client: the same connection and settings.
+                    let batch_grpc = BatchGrpc::new(channel.clone())
                         .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                        .accept_compressed(CompressionEncoding::Gzip)
+                        .accept_compressed(CompressionEncoding::Gzip);
+                    let client = TikvClient::new(channel)
+                        .max_decoding_message_size(self.grpc_max_decoding_message_size)
+                        .accept_compressed(CompressionEncoding::Gzip);
+                    (client, batch_grpc)
                 })
                 .await?;
             clients.push(client);
+            batch_grpcs.push(batch_grpc);
         }
         let mut client = KvRpcClient::with_clients(clients);
         // client-go `connArray.Init` (internal/client/client.go:309-311, :386-388): the batch
@@ -133,7 +141,7 @@ impl KvConnect for TikvConnect {
         if self.batch.max_batch_size > 0 && store_type == StoreType::TiKV {
             client.batch = Some(Arc::new(BatchConn::start(
                 address,
-                &client.rpc_clients,
+                &batch_grpcs,
                 self.batch.clone(),
             )));
         }
@@ -243,7 +251,7 @@ impl KvClient for KvRpcClient {
     // go: client-go client.RPCClient.sendRequest L3
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
         if let Some(batch) = &self.batch {
-            if let Some((cmd, timeout)) = request.batch_cmd(request.default_timeout()) {
+            if let Some((cmd, timeout)) = request.encoded_batch_cmd(request.default_timeout()) {
                 let start = std::time::Instant::now();
                 let result = batch.send(cmd, timeout).await;
                 return request.batch_response(result, start.elapsed());

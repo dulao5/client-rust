@@ -12,6 +12,7 @@ use crate::proto::metapb;
 use crate::proto::tikvpb::tikv_client::TikvClient;
 use crate::store::batch::BatchCmd;
 use crate::store::batch::BatchRespCmd;
+use crate::store::batch::EncodedBatchCmd;
 use crate::store::RegionWithLeader;
 use crate::Error;
 use crate::Result;
@@ -98,6 +99,12 @@ pub trait Request: Any + Sync + Send + 'static {
     /// [`Request::dispatch`].
     fn batch_cmd(&self, _timeout: Duration) -> Option<(BatchCmd, Duration)> {
         None
+    }
+    /// [`Request::batch_cmd`] encoded, as client-go's `sendBatchRequest` does before queueing
+    /// it (`encodeRequestCmd`, internal/client/client_batch.go:1218).
+    fn encoded_batch_cmd(&self, timeout: Duration) -> Option<(EncodedBatchCmd, Duration)> {
+        self.batch_cmd(timeout)
+            .map(|(cmd, timeout)| (EncodedBatchCmd::encode(cmd), timeout))
     }
     // go: client-go tikvrpc.FromBatchCommandsResponse L2
     /// The response of [`Request::batch_cmd`]'s command, recorded in the RPC metrics like a
