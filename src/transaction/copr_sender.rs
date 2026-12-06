@@ -37,9 +37,14 @@
 //! - the request's lock hints ([`ReadLockHints`]) are attached to every RPC, as
 //!   `NewClientHelper(store, &resolvedLocks, &committedLocks, false)` does.
 //!
-//! Differences kept (spec §3.1.4): no stale read, no learner or TiFlash batch cop, no region
-//! buckets (locations carry none), and the store's estimated wait time is always zero (no
-//! load-based selection).
+//! Region buckets follow client-go: [`CopSender::locate_key_ranges_with_options`] can ask PD for
+//! them (`WithNeedBuckets`), locations carry the cached buckets, a `BucketVersionNotMatch`
+//! region error replaces them (`OnBucketVersionNotMatch`) and is handed back, and
+//! [`CopSender::update_buckets_if_needed`] reloads them (`UpdateBucketsIfNeeded`). The caller
+//! sets `Context.buckets_version`; it is sent as given.
+//!
+//! Differences kept (spec §3.1.4): no stale read, no learner or TiFlash batch cop, and the
+//! store's estimated wait time is always zero (no load-based selection).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,8 +65,8 @@ use crate::region::RegionVerId;
 use crate::region::StoreId;
 use crate::region_cache::EpochNotMatchOutcome;
 use crate::request::keyspace::{
-    decode_cop_range, decode_lock_info_checked, decode_range_checked, decode_region_error_checked,
-    encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
+    decode_bucket_keys, decode_cop_range, decode_lock_info_checked, decode_range_checked,
+    decode_region_error_checked, encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
 };
 use crate::request::plan::check_store_liveness;
 use crate::request::plan::grpc_error_action;
@@ -92,13 +97,18 @@ use crate::Timestamp;
 use crate::TimestampExt;
 
 // go: client-go locate.KeyLocation.String L3
-/// client-go `tikv.KeyLocation`, without buckets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// client-go `tikv.KeyLocation`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RegionLocation {
     pub ver_id: RegionVerId,
     pub start_key: Vec<u8>,
     pub end_key: Vec<u8>,
+    /// `Buckets`: the region's cached buckets (`None` is Go's nil). Requested from PD only
+    /// with `need_buckets`; a region already cached carries whatever buckets it was cached with.
+    pub buckets: Option<Arc<metapb::Buckets>>,
 }
+
+impl Eq for RegionLocation {}
 
 // go: client-go locate.RPCContext.String L3
 /// The part of client-go `tikv.RPCContext` a coprocessor caller reads.
@@ -273,6 +283,18 @@ impl<PdC: PdClient> CopSender<PdC> {
         bo: &mut Backoff,
         ranges: &[(K, K)],
     ) -> Result<Vec<RegionLocation>> {
+        self.locate_key_ranges_with_options(bo, ranges, false).await
+    }
+
+    /// [`CopSender::locate_key_ranges`] with client-go's `WithNeedBuckets()` when
+    /// `need_buckets`: regions loaded from PD carry their buckets.
+    // go: client-go locate.WithNeedBuckets L2
+    pub async fn locate_key_ranges_with_options<K: AsRef<[u8]> + Sync>(
+        &self,
+        bo: &mut Backoff,
+        ranges: &[(K, K)],
+        need_buckets: bool,
+    ) -> Result<Vec<RegionLocation>> {
         let regions = if matches!(self.keyspace, Keyspace::Enable { .. }) {
             let encoded_ranges: Vec<(Vec<u8>, Vec<u8>)> = ranges
                 .iter()
@@ -281,29 +303,50 @@ impl<PdC: PdClient> CopSender<PdC> {
                 })
                 .collect();
             self.pd_client
-                .batch_locate_key_ranges_with_backoff(bo, &encoded_ranges)
+                .batch_locate_key_ranges_with_options(bo, &encoded_ranges, need_buckets)
                 .await?
         } else {
             self.pd_client
-                .batch_locate_key_ranges_with_backoff(bo, ranges)
+                .batch_locate_key_ranges_with_options(bo, ranges, need_buckets)
                 .await?
         };
         regions
             .into_iter()
-            .map(|region| {
+            .map(|mut region| {
+                let ver_id = region.ver_id();
                 let (start_key, end_key) = decode_range_checked(
                     &region.region.start_key,
                     &region.region.end_key,
                     self.keyspace,
                     KeyMode::Txn,
                 )?;
+                let buckets = match region.buckets.take() {
+                    Some(buckets) if matches!(self.keyspace, Keyspace::Enable { .. }) => {
+                        let mut decoded = (*buckets).clone();
+                        decoded.keys =
+                            decode_bucket_keys(&decoded.keys, self.keyspace, KeyMode::Txn);
+                        Some(Arc::new(decoded))
+                    }
+                    buckets => buckets,
+                };
                 Ok(RegionLocation {
-                    ver_id: region.ver_id(),
+                    ver_id,
                     start_key,
                     end_key,
+                    buckets,
                 })
             })
             .collect()
+    }
+
+    /// client-go `RegionCache.UpdateBucketsIfNeeded`: when TiKV's `latest_buckets_version`
+    /// is newer than the buckets cached for `ver_id`, reload the region from PD in the
+    /// background (TiDB `handleCopResponse`).
+    // go: client-go locate.RegionCache.UpdateBucketsIfNeeded L2
+    pub async fn update_buckets_if_needed(&self, ver_id: &RegionVerId, latest_buckets_ver: u64) {
+        self.pd_client
+            .update_buckets_if_needed(ver_id, latest_buckets_ver)
+            .await
     }
 
     /// client-go `RegionCache.GetTiKVRPCContext` (`internal/locate/region_cache.go:915-1001`) for
@@ -1179,6 +1222,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bucket_version_not_match_updates_buckets_and_is_returned() {
+        // TiDB sets `Context.buckets_version`; it is sent as given. TiKV answers with a newer
+        // version: client-go `OnBucketVersionNotMatch` replaces the cached buckets, keeps the
+        // region cached and hands the error back so the caller re-splits.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let invalidated = Arc::new(Mutex::new(Vec::new()));
+        let (c, sent2, updates2, invalidated2) = (
+            calls.clone(),
+            sent.clone(),
+            updates.clone(),
+            invalidated.clone(),
+        );
+        let pd = pd(move |r| {
+            c.fetch_add(1, Ordering::SeqCst);
+            sent2
+                .lock()
+                .unwrap()
+                .push(r.context.as_ref().unwrap().buckets_version);
+            region_err(errorpb::Error {
+                bucket_version_not_match: Some(errorpb::BucketVersionNotMatch {
+                    version: 9,
+                    keys: vec![vec![], vec![5], vec![]],
+                }),
+                ..Default::default()
+            })
+        })
+        .with_bucket_version_not_match_hook(move |ver, version, keys| {
+            updates2.lock().unwrap().push((ver, version, keys));
+        })
+        .with_invalidate_region_hook(move |ver| invalidated2.lock().unwrap().push(ver));
+        let s = sender(pd);
+        let region = MockPdClient::region1().ver_id();
+        let req = coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                buckets_version: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let res = s
+            .send(&mut bo(), &region, req, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let err = res.resp.region_error.unwrap();
+        assert_eq!(err.bucket_version_not_match.unwrap().version, 9);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no in-place retry");
+        assert_eq!(*sent.lock().unwrap(), vec![7]);
+        assert_eq!(
+            *updates.lock().unwrap(),
+            vec![(region, 9, vec![vec![], vec![5], vec![]])]
+        );
+        assert!(invalidated.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_server_busy_is_retried_in_place() {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -1500,7 +1600,7 @@ mod tests {
             ranges: Vec<crate::proto::pdpb::KeyRange>,
             limit: i32,
             _contain_all_key_range: bool,
-            _need_buckets: bool,
+            need_buckets: bool,
         ) -> Result<Vec<crate::region::RegionWithLeader>> {
             self.batch_scan_regions_calls.fetch_add(1, Ordering::SeqCst);
             self.last_batch_ranges.lock().unwrap().push(ranges.clone());
@@ -1521,7 +1621,13 @@ mod tests {
                 } else {
                     limit
                 };
-                for r in scan_mock_regions_in_range(&guard, &range.start_key, &range.end_key, rem) {
+                for mut r in
+                    scan_mock_regions_in_range(&guard, &range.start_key, &range.end_key, rem)
+                {
+                    // PD attaches buckets only when asked.
+                    if !need_buckets {
+                        r.buckets = None;
+                    }
                     if out.last().is_none_or(|prev| prev.ver_id() != r.ver_id()) {
                         out.push(r);
                     }
@@ -1712,6 +1818,24 @@ mod tests {
                     Some(bo),
                     ranges,
                     crate::region_cache::BatchLoadOptions::default(),
+                )
+                .await
+        }
+
+        async fn batch_locate_key_ranges_with_options<K: AsRef<[u8]> + Sync>(
+            &self,
+            bo: &mut Backoff,
+            ranges: &[(K, K)],
+            need_buckets: bool,
+        ) -> Result<Vec<crate::region::RegionWithLeader>> {
+            self.cache
+                .batch_locate_key_ranges(
+                    Some(bo),
+                    ranges,
+                    crate::region_cache::BatchLoadOptions {
+                        need_buckets,
+                        ..Default::default()
+                    },
                 )
                 .await
         }
@@ -4413,6 +4537,55 @@ mod tests {
         assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 3);
         assert_eq!(mock_pd.scan_regions_calls.load(Ordering::SeqCst), 2);
         assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_cop_locate_key_ranges_with_buckets_carries_pd_buckets() {
+        let buckets = |id: u64, version: u64, keys: Vec<Vec<u8>>| {
+            Some(metapb::Buckets {
+                region_id: id,
+                version,
+                keys,
+                ..Default::default()
+            })
+        };
+        let r1 = make_region(1, vec![], vec![10], 1, 41).with_buckets(buckets(
+            1,
+            3,
+            vec![vec![], vec![5], vec![10]],
+        ));
+        let r2 = make_region(2, vec![10], vec![], 1, 42);
+        let mock_pd = Arc::new(CachedMockPd::new(vec![r1.clone(), r2.clone()]));
+        let pd_client = Arc::new(RegionCachePdClient::new(
+            crate::region_cache::RegionCache::new(mock_pd.clone()),
+            MockKvClient::default(),
+        ));
+        let sender =
+            CopSender::new(pd_client.clone(), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        let locs = sender
+            .locate_key_ranges_with_options(&mut bo(), &[(vec![1], vec![15])], true)
+            .await
+            .unwrap();
+        assert_eq!(locs.len(), 2);
+        let b = locs[0].buckets.as_ref().expect("region 1 buckets");
+        assert_eq!(
+            (b.version, b.keys.clone()),
+            (3, vec![vec![], vec![5], vec![10]])
+        );
+        assert!(locs[1].buckets.is_none(), "region 2 has no buckets");
+
+        // Without `need_buckets` PD sends none; a fresh cache then locates without buckets.
+        let pd_client = Arc::new(RegionCachePdClient::new(
+            crate::region_cache::RegionCache::new(mock_pd.clone()),
+            MockKvClient::default(),
+        ));
+        let sender = CopSender::new(pd_client, Keyspace::Disable, Timestamp::default()).unwrap();
+        let locs = sender
+            .locate_key_ranges(&mut bo(), &[(vec![1], vec![15])])
+            .await
+            .unwrap();
+        assert!(locs.iter().all(|l| l.buckets.is_none()));
     }
 
     // go: client-go locate.RegionRequestSender.SendReqCtx L2

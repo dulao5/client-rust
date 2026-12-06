@@ -1904,6 +1904,23 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
                 .await?,
             EpochNotMatchOutcome::Updated
         ))
+    } else if let Some(bucket_version_not_match) = &e.bucket_version_not_match {
+        // client-go `region_request.go:1929-1939`: bucket version is not match, we should split
+        // this cop request again. Only the cached buckets change; the region error goes back
+        // to the caller.
+        debug!(
+            latest_bucket_version = bucket_version_not_match.version,
+            region:? = ver_id;
+            "tikv reports `BucketVersionNotMatch` retry later"
+        );
+        pd_client
+            .on_bucket_version_not_match(
+                &ver_id,
+                bucket_version_not_match.version,
+                bucket_version_not_match.keys.clone(),
+            )
+            .await;
+        Ok(false)
     } else if e.key_not_in_region.is_some() {
         // client-go `region_request.go:1910-1914`: log error, invalidate region cache only
         // (keep store cache and connection intact), and return `Ok(false)` so

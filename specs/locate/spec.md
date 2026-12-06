@@ -171,7 +171,7 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 2. **Codec translation boundary (`PdRpcClient` / `CodecRetryClient` vs `RegionCache`)**: Aligned with `client-go` (`CodecPDClient`): `CodecRetryClient` (`src/pd/client.rs`) encodes outgoing PD query keys/ranges and decodes incoming PD region bounds before storing decoded `Arc<metapb::Region>` entries in `RegionCache`, eliminating per-hit key encodings and region clones when `enable_codec = true` (`TransactionClient` / keyspace `RawClient`). See Section 7.
 3. **Protocol corruption guards & default internal range backoff**: `scan_regions` / `batch_scan_regions` match `client-go` by retrying gaps, empty results, all-leaderless responses (`need_leader = true`), and transient PD RPC errors under `BackoffType::PdRpc` until the caller's `Backoff` budget is exhausted. Non-monotonic bounds (`start >= end`, region after empty `+inf` tail, backwards `end_key`) or missing `region_epoch` immediately return an error without retrying, and `PdRpcClient` methods without an explicit caller `Backoff` (`regions_for_range`, `group_ranges_by_region` prewarm, `batch_locate_key_ranges`) use `DEFAULT_REGION_BACKOFF` (`2ms..500ms`, `10` attempts) instead of a multi-second `time_budget` so persistent failures in tests stay bounded.
 4. **Tail cached region preservation in `BatchLocateRangesMerger`**: `client-go` (`region_cache.go:1470, 1486`) compares `*m.lastEndKey >= m.cachedRegions[m.cachedIdx].EndKey()`, which treats an empty cached `EndKey` (`+inf`) as `<= lastEndKey` and drops the cached tail region. `client-rust`'s `BatchLocateRangesMerger` guards `!cached_end.is_empty()` so unbounded cached tail regions are preserved after earlier uncached sub-ranges.
-5. **Buckets metadata**: `BatchScanRegionsRequest::need_buckets` is plumbed end-to-end on the wire, while `RegionWithLeader` / `RegionLocation` do not yet store or expose region bucket boundaries.
+5. **Buckets metadata**: stored, exposed and refreshed since the region-bucket change; see Section 11.
 6. **`group_keys_by_region` unchanged**: Point-key batching (`BatchGet` / `Prewrite` / `Commit`) continues to use `region_for_key` (matching `client-go`'s `GroupKeysByRegion` / `LocateKey`); batch scan optimization targets multi-region range operations (`CopSender::locate_key_ranges`, `regions_for_range`, `group_ranges_by_region`).
 
 ---
@@ -289,9 +289,9 @@ Line-by-line audit of all **359** functions in `client-go/internal/locate` (319 
 - **`#71` (P1, performance/availability)**: `StoreHealthStatus` / `SlowScoreStat` / `HealthFeedback` slow-store EWMA scoring (`FLAG_NOT_SLOW`) is not implemented.
 - **`#72` (P1, performance)**: `Store.updateServerLoadStats` / `EstimatedWaitTime` is not parsed from TiKV RPC responses (`store_estimated_wait_time` is hardcoded to `Duration::ZERO`).
 - **`#73` (P1, mapped-pair discrepancies)**:
-  1. Keyspace startup validation (`src/transaction/client.rs`, `src/raw/client.rs`): lacks `KeyspaceState::Enabled`, `id <= 0xFFFFFF`, and `"" -> "DEFAULT"` normalization; `decode_region_with_codec` omits `Buckets.Keys`.
+  1. Keyspace startup validation (`src/transaction/client.rs`, `src/raw/client.rs`): lacks `KeyspaceState::Enabled`, `id <= 0xFFFFFF`, and `"" -> "DEFAULT"` normalization. (`decode_region_with_codec` now decodes `Buckets.Keys`, Section 11.)
   2. `SafeTsCache` (`src/pd/safe_ts.rs`): calls `read_through_all_stores()` (PD `GetAllStores` RPC every 2 s) instead of reading local `store_cache` (and skips `get_all_stores` fallback on error).
-  3. `BucketVersionNotMatch` / unknown region error handling (`src/request/plan.rs`): falls through to `handle_region_error` and invalidates both region and store caches instead of ignoring/retrying conservatively.
+  3. Unknown region error handling (`src/request/plan.rs`): falls through to `handle_region_error` and invalidates both region and store caches instead of ignoring/retrying conservatively. (`BucketVersionNotMatch` now follows client-go, Section 11.)
   4. Leader `NotLeader(hint)` backoff (`src/request/plan.rs`, `src/transaction/transaction/scanner.rs`): charges `BoRegionMiss` on leader hint update, and `CopSender` probes followers on Leader-mode `NotLeader(None)`.
   5. `is_deadline_exceeded_server_is_busy` (`src/request/plan.rs`): checks only `server_is_busy.reason`, ignoring top-level `region_error.message` (`"Deadline is exceeded"`).
   6. `onUpdateLeader` / `switch_to_leader_mode_with_hint` (`src/request/replica.rs`): refuses switching when `not_leader`/`deadline` flags are already set and allows `Liveness::Unknown` without liveness gate.
@@ -357,3 +357,34 @@ Line-by-line audit of all **359** functions in `client-go/internal/locate` (319 
 | `locate.newRegion` / `isSamePeer` | `region_cache.go:392-428, 3176-3178` | `src/pd/retry.rs` `build_region_with_leader`, `is_same_peer`; `src/region_cache.rs` `CachedRegion::new` | L2 | Filters PD-reported `down_peers` from `region.peers` when healthy peers remain and seeds `NEED_EXPIRE_AFTER_TTL` |
 | `locate.Region.{Contains,ContainsByEnd,StartKey,EndKey}` | `region_cache.go:494-525` | `src/region.rs` `contains_bytes`, `contains_by_end_bytes`, `start_key_bytes`, `end_key_bytes` | L1 | Zero-allocation slice comparisons on cached bounds |
 | `locate.CodecPDClient` | `pd_codec.go:52-204` | `src/pd/client.rs` `CodecRetryClient`, `decode_region_with_codec` | L2 | Encodes PD queries and decodes PD regions in place before `RegionCache` |
+| `locate.RegionCache.OnBucketVersionNotMatch` | `region_cache.go:2614-2632` | `src/region_cache.rs` `RegionCache::on_bucket_version_not_match`; `src/request/plan.rs` `handle_region_error` | L2 | See Section 11 |
+| `locate.RegionCache.UpdateBucketsIfNeeded` | `region_cache.go:2769-2799` | `src/region_cache.rs` `RegionCache::update_buckets_if_needed`; `src/transaction/copr_sender.rs` `CopSender::update_buckets_if_needed` | L2 | Tokio task instead of goroutine |
+| `locate.KeyLocation.{Buckets,GetBucketVersion}` | `region_cache.go:1165,1179-1186` | `src/transaction/copr_sender.rs` `RegionLocation::buckets`; `src/region.rs` `RegionWithLeader::{buckets,bucket_version}` | L1 | |
+| `apicodec.codecV1.DecodeBucketKeys`, `codecV2.DecodeBucketKeys` | `codec_v1.go:219-229`, `codec_v2.go:988-1015` | `src/pd/client.rs` `decode_bucket_keys_in_place`; `src/request/keyspace.rs` `decode_bucket_keys` | L2 | |
+
+---
+
+## 11. Region Buckets
+
+### 11.1 `client-go` behavior
+
+- `regionStore.buckets` (`internal/locate/region_cache.go:266-268`) holds PD's `metapb.Buckets`; `newRegion` keeps `router.Region.Buckets` (`:369`). `loadRegion` and `loadRegionByID` always ask PD for buckets (`opt.WithBuckets()`, `:2134`, `:2196`); `batchScanRegions` asks only with `WithNeedBuckets()` (`:2358-2360`), which TiDB's coprocessor passes when it splits by bucket (TiDB `store/copr/region_cache.go:185-187`). `scanRegions` never asks (`:2263-2335`).
+- `CodecPDClient.decodeRegionKeyInPlace` decodes bucket keys with the region bounds (`pd_codec.go:193-204`, `codecV1.DecodeBucketKeys` / `codecV2.DecodeBucketKeys`).
+- Every `KeyLocation` carries the cached region's buckets (`Buckets: r.getStore().buckets`), whether the region came from the cache or was just loaded (read after `insertRegionToCache`).
+- `insertRegionToCache` keeps the first intersected region's buckets when the new region has none or older ones (`:2011-2014`). `OnRegionEpochNotMatch` gives every new region the old region's buckets (`:2652-2667`).
+- `OnBucketVersionNotMatch` (`:2614-2632`) replaces the cached buckets with TiKV's `{version, keys}` when newer; `onRegionError` calls it and returns the error to the caller without retrying (`region_request.go:1929-1939`). The codecs do not decode these keys (`codecV1.decodeRegionError`, `codec_v1.go:181-201`).
+- `UpdateBucketsIfNeeded` (`:2769-2799`): when TiDB sees a `latest_buckets_version` newer than the task's (`store/copr/coprocessor.go:1545-1547`) and newer than the cached one, a goroutine reloads the region by ID (20 s backoff budget, no singleflight) and inserts it; failures are logged (`"failed to update buckets"`).
+- TiDB sets `kvrpcpb.Context.buckets_version` itself; client-go never sets it.
+
+### 11.2 `client-rust` implementation
+
+- `RegionWithLeader::buckets: Option<Arc<metapb::Buckets>>`, `with_buckets`, `bucket_version` (`src/region.rs`). `build_region_with_leader` callers attach `GetRegionResponse.buckets` / `pdpb.Region.buckets` (`src/pd/retry.rs`); `Cluster::{get_region, get_prev_region, get_region_by_id}` set `need_buckets = true` (`src/pd/cluster.rs`); `decode_region_with_codec` decodes bucket keys (`src/pd/client.rs`).
+- `RegionCacheMap::insert_region` inherits buckets from the intersecting region with the smallest start key at or after the new start key, skips the same-epoch TTL-refresh shortcut when the incoming buckets are newer, and returns the buckets the region was cached with; `insert_regions_batch` writes them back so batch-located regions carry them. `on_region_epoch_not_match` passes the old buckets to the new regions.
+- `PdClient::{batch_locate_key_ranges_with_options, on_bucket_version_not_match, update_buckets_if_needed}` (defaults: ignore buckets / no-op, for clients without a region cache); `PdRpcClient` forwards to `RegionCache`. `handle_region_error` handles `bucket_version_not_match` (both `CopSender` and plan paths), returning `Ok(false)`.
+- `CopSender::locate_key_ranges_with_options(bo, ranges, need_buckets)` returns `RegionLocation { buckets, .. }`; `CopSender::update_buckets_if_needed`. `Context.buckets_version` set by the caller is sent unchanged (`set_target` touches only routing fields).
+
+### 11.3 Known differences
+
+1. **Background task**: the bucket reload runs on the current Tokio runtime; outside a runtime it is skipped (client-go always has goroutines).
+2. **API v2 keyspace**: region bounds are decoded from the keyspace at `CopSender::locate_key_ranges_with_options`, so bucket keys are decoded there too (`decode_bucket_keys`), including keys stored from a `BucketVersionNotMatch` error, which client-go keeps raw. TiDB does not use keyspaces with this client; not observable there.
+3. **Inheritance source**: `RegionCacheMap::insert_region` also removes intersecting regions that start before the new start key; only those at or after it are candidates for inheritance, matching client-go's `AscendGreaterOrEqual` walk.

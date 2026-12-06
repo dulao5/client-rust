@@ -58,6 +58,9 @@ impl Cluster {
     ) -> Result<pdpb::GetRegionResponse> {
         let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
         req.region_key = key;
+        // client-go `loadRegion` always asks for buckets (`opt.WithBuckets()`,
+        // internal/locate/region_cache.go:2134).
+        req.need_buckets = true;
         let mut client = self.client.clone();
         req.send(&mut client, timeout).await
     }
@@ -69,6 +72,8 @@ impl Cluster {
     ) -> Result<pdpb::GetRegionResponse> {
         let mut req = pd_request!(self.id, pdpb::GetRegionRequest);
         req.region_key = key;
+        // client-go `loadRegion` (the `searchPrev` retry) also asks for buckets.
+        req.need_buckets = true;
         let mut client = self.client.clone();
         GetPrevRegionRequest(req).send(&mut client, timeout).await
     }
@@ -80,6 +85,9 @@ impl Cluster {
     ) -> Result<pdpb::GetRegionResponse> {
         let mut req = pd_request!(self.id, pdpb::GetRegionByIdRequest);
         req.region_id = id;
+        // client-go `loadRegionByID` always asks for buckets (`opt.WithBuckets()`,
+        // internal/locate/region_cache.go:2196).
+        req.need_buckets = true;
         let mut client = self.client.clone();
         req.send(&mut client, timeout).await
     }

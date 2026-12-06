@@ -187,6 +187,10 @@ pub struct MockPdClient {
     /// Optional observer for region cache invalidations.
     #[new(default)]
     invalidate_region_hook: Option<Arc<dyn Fn(RegionVerId) + Send + Sync + 'static>>,
+    /// Optional observer for `on_bucket_version_not_match` (`(region, version, keys)`).
+    #[new(default)]
+    bucket_version_not_match_hook:
+        Option<Arc<dyn Fn(RegionVerId, u64, Vec<Vec<u8>>) + Send + Sync + 'static>>,
     /// Optional store liveness state (default: every store reachable, never probed).
     #[new(default)]
     store_liveness: Option<StoreLiveness>,
@@ -365,6 +369,14 @@ impl MockPdClient {
         F: Fn(RegionVerId) + Send + Sync + 'static,
     {
         self.invalidate_region_hook = Some(Arc::new(hook));
+        self
+    }
+
+    pub fn with_bucket_version_not_match_hook<F>(mut self, hook: F) -> MockPdClient
+    where
+        F: Fn(RegionVerId, u64, Vec<Vec<u8>>) + Send + Sync + 'static,
+    {
+        self.bucket_version_not_match_hook = Some(Arc::new(hook));
         self
     }
 
@@ -585,6 +597,17 @@ impl PdClient for MockPdClient {
     }
 
     async fn invalidate_store_cache(&self, _store_id: crate::region::StoreId) {}
+
+    async fn on_bucket_version_not_match(
+        &self,
+        ver_id: &RegionVerId,
+        version: u64,
+        keys: Vec<Vec<u8>>,
+    ) {
+        if let Some(hook) = &self.bucket_version_not_match_hook {
+            hook(ver_id.clone(), version, keys);
+        }
+    }
 
     async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         unimplemented!()
