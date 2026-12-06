@@ -1842,6 +1842,10 @@ mod tests {
             Ok(safepoint)
         }
 
+        async fn get_external_timestamp(self: Arc<Self>) -> crate::Result<u64> {
+            Ok(0)
+        }
+
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
             unreachable!("scanner tests do not load keyspaces")
         }
@@ -2545,6 +2549,10 @@ mod tests {
             Ok(safepoint)
         }
 
+        async fn get_external_timestamp(self: Arc<Self>) -> crate::Result<u64> {
+            Ok(0)
+        }
+
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {
             unreachable!()
         }
@@ -2592,6 +2600,10 @@ mod tests {
 
         async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> crate::Result<u64> {
             Ok(safepoint)
+        }
+
+        async fn get_external_timestamp(self: Arc<Self>) -> crate::Result<u64> {
+            Ok(0)
         }
 
         async fn load_keyspace(&self, _keyspace: &str) -> crate::Result<keyspacepb::KeyspaceMeta> {

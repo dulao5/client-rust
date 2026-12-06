@@ -115,6 +115,10 @@ impl RetryClientTrait for RetryClient<MockCluster> {
         Err(Error::Unimplemented)
     }
 
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+        Err(Error::Unimplemented)
+    }
+
     async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         Err(Error::Unimplemented)
     }
@@ -556,6 +560,10 @@ impl PdClient for MockPdClient {
     }
 
     async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
+        unimplemented!()
+    }
+
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
         unimplemented!()
     }
 
