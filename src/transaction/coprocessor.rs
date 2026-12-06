@@ -22,6 +22,7 @@ use crate::proto::tikvpb::tikv_client::TikvClient;
 use crate::region::RegionWithLeader;
 use crate::store::BatchCmd;
 use crate::store::BatchRespCmd;
+use crate::store::EncodedBatchCmd;
 use crate::store::Request;
 use crate::Error;
 use crate::Result;
@@ -137,6 +138,16 @@ impl Request for CoprocessorRpc {
         let mut inner = self.inner.clone();
         let timeout = crate::store::with_deadline(&mut inner.context, self.timeout);
         Some((BatchCmd::Coprocessor(inner), timeout))
+    }
+
+    /// The bytes of [`Request::batch_cmd`]'s command without copying the request: client-go
+    /// encodes the request it was given (`ToBatchCommandsRequest` wraps the same
+    /// `coprocessor.Request`), with the deadline set on it.
+    fn encoded_batch_cmd(&self, _timeout: Duration) -> Option<(EncodedBatchCmd, Duration)> {
+        let mut ctx = self.inner.context.clone();
+        let timeout = crate::store::with_deadline(&mut ctx, self.timeout);
+        let ctx = ctx.expect("with_deadline sets the context");
+        Some((EncodedBatchCmd::coprocessor(&self.inner, &ctx), timeout))
     }
 
     fn batch_response(
