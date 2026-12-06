@@ -470,7 +470,9 @@ impl RetryClientTrait for RetryClient<Cluster> {
         )
     }
 
-    // go: pd/client pd.client.GetExternalTimestamp L2
+    // go: pd/client pd.client.GetExternalTimestamp L2 (Go sends one RPC and fails at once; this
+    // reconnects on PD errors like the other PD calls, so a persistent "not leader" or
+    // cluster-id mismatch surfaces only after the retry budget, about 5 s or more)
     async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
         // The Go PD client observes no `cmdDuration` for GetExternalTimestamp.
         retry_uncounted!(self, "get_external_timestamp", |cluster| async {
