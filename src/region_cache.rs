@@ -15,6 +15,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use log::debug;
+use log::error;
 use log::info;
 use log::warn;
 use rand::Rng;
@@ -369,10 +370,8 @@ impl RegionCacheMap {
         preserve_existing_leader: bool,
         ttl_ms: i64,
         store_tracks: &StoreTracksMap,
-    ) {
-        if region.region.region_epoch.is_none() {
-            return;
-        }
+    ) -> Option<Option<Arc<metapb::Buckets>>> {
+        region.region.region_epoch.as_ref()?;
         let new_ver = region.ver_id();
         let mut preserved_leader: Option<metapb::Peer> = None;
         if let Some(old_ver) = self.id_to_ver_id.get(&region.id()) {
@@ -383,7 +382,7 @@ impl RegionCacheMap {
                     incoming_ver:? = new_ver;
                     "skipping stale region insert for region id"
                 );
-                return;
+                return None;
             }
             if old_ver == &new_ver && (preserve_existing_leader || region.leader.is_none()) {
                 if let Some(existing) = self.ver_id_to_region.get(old_ver) {
@@ -398,9 +397,10 @@ impl RegionCacheMap {
                         if !existing.need_expire_after_ttl()
                             && !region.has_down_peers()
                             && !peer_set_changed
+                            && !replaces_buckets(&existing.region.buckets, &region.buckets)
                         {
                             existing.refresh_ttl(ttl_ms);
-                            return;
+                            return Some(existing.region.buckets.clone());
                         }
                         if region.leader.is_none() && existing_leader_in_incoming {
                             preserved_leader = Some(existing_leader.clone());
@@ -443,7 +443,7 @@ impl RegionCacheMap {
                         incoming_ver:? = new_ver;
                         "skipping stale region insert overlapping newer cached region"
                     );
-                    return;
+                    return None;
                 }
                 to_be_removed.insert(ver_id_in_cache.clone());
             } else {
@@ -459,10 +459,29 @@ impl RegionCacheMap {
                     incoming_ver:? = new_ver;
                     "skipping stale region insert at matching start key"
                 );
-                return;
+                return None;
             }
             to_be_removed.insert(ver_at_start.clone());
         }
+
+        // Inherit the buckets from the first intersected region (client-go walks the
+        // intersecting regions from the new start key in key order,
+        // `SortedRegions.removeIntersecting`, internal/locate/sorted_btree.go:108-133).
+        let first_intersected = to_be_removed
+            .iter()
+            .filter_map(|ver_id| self.ver_id_to_region.get(ver_id))
+            .filter(|entry| entry.region.start_key_bytes() >= region.start_key_bytes())
+            .min_by(|a, b| a.region.start_key_bytes().cmp(b.region.start_key_bytes()));
+        if let Some(old) = first_intersected {
+            // Keep the buckets information if needed.
+            if region.buckets.is_none()
+                || (old.region.buckets.is_some()
+                    && region.bucket_version() < old.region.bucket_version())
+            {
+                region.buckets = old.region.buckets.clone();
+            }
+        }
+        let buckets = region.buckets.clone();
 
         for ver_id in to_be_removed {
             self.remove_region_entry(&ver_id);
@@ -473,6 +492,33 @@ impl RegionCacheMap {
         self.id_to_ver_id.insert(region.id(), new_ver.clone());
         self.ver_id_to_region
             .insert(new_ver, CachedRegion::new(region, ttl_ms, store_tracks));
+        Some(buckets)
+    }
+}
+
+// The error log of client-go `UpdateBucketsIfNeeded`'s background reload
+// (internal/locate/region_cache.go:2789-2791).
+fn log_update_buckets_failed(ver_id: &RegionVerId, buckets_ver: u64, latest_ver: u64, err: &Error) {
+    error!(
+        region:? = ver_id,
+        bucketsVer = buckets_ver,
+        latestBucketsVer = latest_ver,
+        error:? = err;
+        "failed to update buckets"
+    );
+}
+
+/// Whether inserting `incoming` over a cached region of the same epoch must replace its
+/// buckets: client-go replaces the region (`insertRegionToCache`) and keeps the old buckets
+/// only when the new ones are nil or older (internal/locate/region_cache.go:2011-2014).
+fn replaces_buckets(
+    existing: &Option<Arc<metapb::Buckets>>,
+    incoming: &Option<Arc<metapb::Buckets>>,
+) -> bool {
+    match (existing, incoming) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => new.version > old.version,
     }
 }
 
@@ -1661,12 +1707,101 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
         let now_ms = self.core.now_ms();
         let mut cache = self.core.region_cache.write().await;
+        // TODO(youjiali1995): new regions inherit old region's buckets now. Maybe we should make
+        // EpochNotMatch error carry buckets information. Can it bring much overhead?
+        let buckets = cache
+            .ver_id_to_region
+            .get(&ver_id)
+            .and_then(|entry| entry.region.buckets.clone());
         cache.invalidate_region(&ver_id);
-        for region in new_regions {
+        for mut region in new_regions {
+            region.buckets = buckets.clone();
             let ttl_ms = self.core.next_ttl_ms(now_ms);
             cache.insert_region(region, true, ttl_ms, &self.core.store_tracks);
         }
         EpochNotMatchOutcome::Updated
+    }
+
+    /// OnBucketVersionNotMatch removes the old buckets meta if the version is stale.
+    ///
+    /// `keys` are stored as TiKV sent them: client-go's codecs do not decode
+    /// `BucketVersionNotMatch.keys` (`codecV1.decodeRegionError`,
+    /// internal/apicodec/codec_v1.go:181-201).
+    // go: client-go locate.RegionCache.OnBucketVersionNotMatch L2
+    pub(crate) async fn on_bucket_version_not_match(
+        &self,
+        ver_id: &RegionVerId,
+        version: u64,
+        keys: Vec<Vec<u8>>,
+    ) {
+        let mut cache = self.core.region_cache.write().await;
+        let Some(entry) = cache.ver_id_to_region.get_mut(ver_id) else {
+            return;
+        };
+        let buckets = &mut entry.region.buckets;
+        if buckets.as_ref().is_none_or(|b| b.version < version) {
+            *buckets = Some(Arc::new(metapb::Buckets {
+                version,
+                keys,
+                region_id: ver_id.id,
+                ..Default::default()
+            }));
+        }
+    }
+
+    /// UpdateBucketsIfNeeded queries PD to update the buckets of the region in the cache if
+    /// the latestBucketsVer is newer than the cached one.
+    ///
+    /// As in client-go the reload runs in the background (a task on the current Tokio runtime
+    /// in place of a goroutine) with its own 20 s backoff budget, and is not deduplicated.
+    // go: client-go locate.RegionCache.UpdateBucketsIfNeeded L2
+    pub(crate) async fn update_buckets_if_needed(&self, ver_id: &RegionVerId, latest_ver: u64)
+    where
+        C: 'static,
+    {
+        let buckets_ver = {
+            let cache = self.core.region_cache.read().await;
+            let Some(entry) = cache.ver_id_to_region.get(ver_id) else {
+                return;
+            };
+            entry.region.bucket_version()
+        };
+        if buckets_ver >= latest_ver {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // TODO(youjiali1995): use singleflight.
+        let core = Arc::clone(&self.core);
+        let client = Arc::clone(&self.inner_client);
+        let ver_id = ver_id.clone();
+        handle.spawn(async move {
+            let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+            let region = loop {
+                match timed_load(
+                    RegionCacheOp::GetRegionById,
+                    client.clone().get_region_by_id(ver_id.id),
+                )
+                .await
+                {
+                    Ok(region) => break region,
+                    Err(err) if err.is_pd_rpc_error() => {
+                        if let Err(err) = bo.backoff(BackoffType::PdRpc, err).await {
+                            log_update_buckets_failed(&ver_id, buckets_ver, latest_ver, &err);
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        log_update_buckets_failed(&ver_id, buckets_ver, latest_ver, &err);
+                        return;
+                    }
+                }
+            };
+            let ttl_ms = core.next_ttl_ms(core.now_ms());
+            let mut cache = core.region_cache.write().await;
+            cache.insert_region(region, false, ttl_ms, &core.store_tracks);
+        });
     }
 
     // go: client-go locate.storeCacheImpl.markStoreNeedCheck L3
@@ -1930,10 +2065,10 @@ impl<C: RetryClientTrait> RegionCache<C> {
         count: i32,
         need_leader: bool,
     ) -> Result<Vec<RegionWithLeader>> {
-        let regions = self
+        let mut regions = self
             .scan_regions(bo, start_key, end_key, count, need_leader)
             .await?;
-        self.insert_regions_batch(&regions).await;
+        self.insert_regions_batch(&mut regions).await;
         Ok(regions)
     }
 
@@ -1950,8 +2085,8 @@ impl<C: RetryClientTrait> RegionCache<C> {
         if key_ranges.is_empty() || count == 0 {
             return Ok(Vec::new());
         }
-        let regions = self.batch_scan_regions(bo, key_ranges, count, opts).await?;
-        self.insert_regions_batch(&regions).await;
+        let mut regions = self.batch_scan_regions(bo, key_ranges, count, opts).await?;
+        self.insert_regions_batch(&mut regions).await;
         Ok(regions)
     }
 
@@ -2222,8 +2357,11 @@ impl<C: RetryClientTrait> RegionCache<C> {
         Ok(merger.build())
     }
 
+    /// Inserts `regions` under one write lock. Each inserted region takes the buckets it was
+    /// cached with (possibly inherited from the region it replaced), as client-go's loaded
+    /// `*Region` does: its `KeyLocation.Buckets` is read after `insertRegionToCache`.
     // go: client-go locate.regionIndexMu.insertRegionToCache L2
-    async fn insert_regions_batch(&self, regions: &[RegionWithLeader]) {
+    async fn insert_regions_batch(&self, regions: &mut [RegionWithLeader]) {
         if regions.is_empty() {
             return;
         }
@@ -2231,7 +2369,11 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let mut cache = self.core.region_cache.write().await;
         for region in regions {
             let ttl_ms = self.core.next_ttl_ms(now_ms);
-            cache.insert_region(region.clone(), false, ttl_ms, &self.core.store_tracks);
+            if let Some(buckets) =
+                cache.insert_region(region.clone(), false, ttl_ms, &self.core.store_tracks)
+            {
+                region.buckets = buckets;
+            }
         }
     }
 }
@@ -5817,7 +5959,7 @@ mod test {
         //    must replace cached peers & freeze TTL instead of taking the refresh_ttl fast path.
         tokio::time::advance(Duration::from_secs(100)).await;
         let follower_down = make_region(vec![p1.clone(), p2.clone()], Some(p1.clone()), true);
-        cache.insert_regions_batch(&[follower_down]).await;
+        cache.insert_regions_batch(&mut [follower_down]).await;
         let cached = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
         assert!(cached.has_down_peers());
         assert_eq!(cached.leader, Some(p1.clone()));
@@ -5930,5 +6072,305 @@ mod test {
             *invalidated.lock().unwrap(),
             vec!["10.0.0.41:20160".to_owned()]
         );
+    }
+
+    fn bucketed_region(
+        id: RegionId,
+        ver: u64,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        buckets: Option<(u64, Vec<Vec<u8>>)>,
+    ) -> RegionWithLeader {
+        let mut r = region(id, start_key, end_key);
+        Arc::make_mut(&mut r.region).region_epoch = Some(RegionEpoch {
+            conf_ver: 1,
+            version: ver,
+        });
+        r.with_buckets(buckets.map(|(version, keys)| metapb::Buckets {
+            region_id: id,
+            version,
+            keys,
+            ..Default::default()
+        }))
+    }
+
+    fn bucket_keys(r: &RegionWithLeader) -> Option<(u64, Vec<Vec<u8>>)> {
+        r.buckets.as_ref().map(|b| (b.version, b.keys.clone()))
+    }
+
+    #[tokio::test]
+    async fn batch_locate_asks_pd_for_buckets_and_caches_them() {
+        let pd = Arc::new(MockRetryClient::default());
+        let loaded = bucketed_region(
+            1,
+            5,
+            vec![],
+            vec![],
+            Some((3, vec![vec![], vec![5], vec![]])),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let loaded = loaded.clone();
+            let seen = seen.clone();
+            *pd.batch_scan_hook.lock().await = Some(Box::new(move |_, _, _, _, need_buckets| {
+                seen.lock().unwrap().push(need_buckets);
+                // PD attaches buckets only when asked (`BatchScanRegionsRequest.need_buckets`).
+                let mut r = loaded.clone();
+                if !need_buckets {
+                    r.buckets = None;
+                }
+                Ok(vec![r])
+            }));
+        }
+        let cache = RegionCache::new(pd.clone());
+        let opts = BatchLoadOptions {
+            need_buckets: true,
+            ..Default::default()
+        };
+        let locs = cache
+            .batch_locate_key_ranges(None, &[(vec![1], vec![9])], opts)
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![true]);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(
+            bucket_keys(&locs[0]),
+            Some((3, vec![vec![], vec![5], vec![]]))
+        );
+        assert_eq!(locs[0].bucket_version(), 3);
+
+        // A cache hit returns the cached buckets without asking PD again, with or without
+        // `need_buckets` (client-go reads `regionStore.buckets` of the cached region).
+        let again = cache
+            .batch_locate_key_ranges(None, &[(vec![1], vec![9])], BatchLoadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            bucket_keys(&again[0]),
+            Some((3, vec![vec![], vec![5], vec![]]))
+        );
+        let cached = cache
+            .get_cached_region_by_ver_id(&loaded.ver_id())
+            .await
+            .unwrap();
+        assert_eq!(cached.bucket_version(), 3);
+    }
+
+    #[tokio::test]
+    async fn inserted_region_keeps_newer_buckets_of_the_region_it_replaces() {
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(pd);
+        let v1 = bucketed_region(
+            1,
+            1,
+            vec![],
+            vec![],
+            Some((4, vec![vec![], vec![5], vec![]])),
+        );
+        cache.add_region(v1.clone()).await;
+
+        // A newer epoch without buckets inherits the old buckets.
+        let v2 = bucketed_region(1, 2, vec![], vec![], None);
+        cache.add_region(v2.clone()).await;
+        let got = cache
+            .get_cached_region_by_ver_id(&v2.ver_id())
+            .await
+            .unwrap();
+        assert_eq!(bucket_keys(&got), Some((4, vec![vec![], vec![5], vec![]])));
+
+        // Older buckets do not replace newer ones.
+        let v3 = bucketed_region(
+            1,
+            3,
+            vec![],
+            vec![],
+            Some((2, vec![vec![], vec![7], vec![]])),
+        );
+        cache.add_region(v3.clone()).await;
+        let got = cache
+            .get_cached_region_by_ver_id(&v3.ver_id())
+            .await
+            .unwrap();
+        assert_eq!(got.bucket_version(), 4);
+
+        // Newer buckets replace them, also for the same epoch (no TTL-refresh shortcut).
+        let v3_newer = bucketed_region(
+            1,
+            3,
+            vec![],
+            vec![],
+            Some((6, vec![vec![], vec![8], vec![]])),
+        );
+        cache.add_region(v3_newer.clone()).await;
+        let got = cache
+            .get_cached_region_by_ver_id(&v3.ver_id())
+            .await
+            .unwrap();
+        assert_eq!(bucket_keys(&got), Some((6, vec![vec![], vec![8], vec![]])));
+
+        // A batch-loaded region is returned with the buckets it was cached with.
+        let mut batch = vec![bucketed_region(1, 4, vec![], vec![], None)];
+        cache.insert_regions_batch(&mut batch).await;
+        assert_eq!(batch[0].bucket_version(), 6);
+    }
+
+    #[tokio::test]
+    async fn bucket_version_not_match_replaces_only_stale_buckets() {
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(pd);
+        let r = bucketed_region(
+            7,
+            1,
+            vec![],
+            vec![],
+            Some((3, vec![vec![], vec![5], vec![]])),
+        );
+        let ver_id = r.ver_id();
+        cache.add_region(r).await;
+
+        // Not newer: kept.
+        cache
+            .on_bucket_version_not_match(&ver_id, 3, vec![vec![], vec![9], vec![]])
+            .await;
+        let got = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+        assert_eq!(bucket_keys(&got), Some((3, vec![vec![], vec![5], vec![]])));
+
+        // Newer: replaced by TiKV's keys, region ID filled in.
+        cache
+            .on_bucket_version_not_match(&ver_id, 4, vec![vec![], vec![9], vec![]])
+            .await;
+        let got = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+        assert_eq!(bucket_keys(&got), Some((4, vec![vec![], vec![9], vec![]])));
+        assert_eq!(got.buckets.as_ref().unwrap().region_id, 7);
+
+        // A region without buckets takes them; an uncached epoch is ignored.
+        let bare = bucketed_region(8, 1, vec![], vec![], None);
+        let bare_ver = bare.ver_id();
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(pd);
+        cache.add_region(bare).await;
+        cache
+            .on_bucket_version_not_match(&bare_ver, 1, vec![vec![]])
+            .await;
+        let mut other = bare_ver.clone();
+        other.ver += 1;
+        cache
+            .on_bucket_version_not_match(&other, 9, vec![vec![]])
+            .await;
+        let got = cache.get_cached_region_by_ver_id(&bare_ver).await.unwrap();
+        assert_eq!(got.bucket_version(), 1);
+    }
+
+    #[tokio::test]
+    async fn epoch_not_match_regions_inherit_the_old_buckets() {
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(pd);
+        let old = bucketed_region(
+            1,
+            1,
+            vec![],
+            vec![],
+            Some((5, vec![vec![], vec![5], vec![]])),
+        );
+        let leader = metapb::Peer {
+            id: 11,
+            store_id: 1,
+            ..Default::default()
+        };
+        let mut old = old;
+        Arc::make_mut(&mut old.region).peers = vec![leader.clone()];
+        old.leader = Some(leader.clone());
+        cache.add_region(old.clone()).await;
+
+        let left = metapb::Region {
+            id: 1,
+            end_key: vec![5],
+            region_epoch: Some(RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![leader.clone()],
+            ..Default::default()
+        };
+        let right = metapb::Region {
+            id: 2,
+            start_key: vec![5],
+            region_epoch: Some(RegionEpoch {
+                conf_ver: 1,
+                version: 2,
+            }),
+            peers: vec![metapb::Peer {
+                id: 21,
+                store_id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let outcome = cache
+            .on_region_epoch_not_match(old.ver_id(), Some(1), vec![left.clone(), right.clone()])
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+        for id in [1, 2] {
+            let r = cache.get_region_by_id(id).await.unwrap();
+            assert_eq!(r.bucket_version(), 5, "region {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_buckets_if_needed_reloads_the_region_from_pd_in_the_background() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Duration;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cached = bucketed_region(
+            3,
+            1,
+            vec![],
+            vec![],
+            Some((1, vec![vec![], vec![5], vec![]])),
+        );
+        let ver_id = cached.ver_id();
+        let mut fresh = bucketed_region(
+            3,
+            1,
+            vec![],
+            vec![],
+            Some((2, vec![vec![], vec![3], vec![6], vec![]])),
+        );
+        fresh.leader = Some(metapb::Peer {
+            id: 31,
+            store_id: 1,
+            ..Default::default()
+        });
+        pd.regions.lock().await.insert(3, fresh);
+        let cache = RegionCache::new(pd.clone());
+        cache.add_region(cached).await;
+
+        // Not newer than the cached version: no PD call.
+        cache.update_buckets_if_needed(&ver_id, 1).await;
+        // Uncached epoch: no PD call.
+        let mut other = ver_id.clone();
+        other.ver = 9;
+        cache.update_buckets_if_needed(&other, 5).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pd.get_region_count.load(SeqCst), 0);
+
+        cache.update_buckets_if_needed(&ver_id, 2).await;
+        let mut got = None;
+        for _ in 0..200 {
+            let r = cache.get_cached_region_by_ver_id(&ver_id).await.unwrap();
+            if r.bucket_version() == 2 {
+                got = Some(r);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let got = got.expect("buckets reloaded from PD");
+        assert_eq!(
+            bucket_keys(&got),
+            Some((2, vec![vec![], vec![3], vec![6], vec![]]))
+        );
+        assert_eq!(pd.get_region_count.load(SeqCst), 1);
     }
 }

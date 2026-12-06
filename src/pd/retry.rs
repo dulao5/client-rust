@@ -588,7 +588,7 @@ fn regions_from_pb_regions(regions: Vec<pdpb::Region>) -> Vec<RegionWithLeader> 
         .into_iter()
         .filter_map(|r| {
             let region = r.region?;
-            Some(build_region_with_leader(region, r.leader, &r.down_peers))
+            Some(build_region_with_leader(region, r.leader, &r.down_peers).with_buckets(r.buckets))
         })
         .collect()
 }
@@ -616,11 +616,10 @@ fn region_from_response(
     err: impl FnOnce() -> Error,
 ) -> Result<RegionWithLeader> {
     let region = resp.region.take().ok_or_else(err)?;
-    Ok(build_region_with_leader(
-        region,
-        resp.leader.take(),
-        &resp.down_peers,
-    ))
+    Ok(
+        build_region_with_leader(region, resp.leader.take(), &resp.down_peers)
+            .with_buckets(resp.buckets.take()),
+    )
 }
 
 // A node-like thing that can be connected to.
@@ -1176,6 +1175,12 @@ mod test {
                                                     store_id: 41,
                                                     ..Default::default()
                                                 }),
+                                                buckets: Some(metapb::Buckets {
+                                                    region_id: 10,
+                                                    version: 7,
+                                                    keys: vec![vec![1], vec![3], vec![5]],
+                                                    ..Default::default()
+                                                }),
                                                 ..Default::default()
                                             },
                                             pdpb::Region {
@@ -1283,6 +1288,13 @@ mod test {
         assert_eq!(batched[0].leader.as_ref().unwrap().id, 100);
         assert_eq!(batched[1].id(), 11);
         assert!(batched[1].leader.is_none());
+        // `pdpb.Region.buckets` is kept on the region (client-go `router.Region.Buckets`).
+        let b = batched[0].buckets.as_ref().expect("region 10 buckets");
+        assert_eq!(
+            (b.version, b.keys.clone()),
+            (7, vec![vec![1], vec![3], vec![5]])
+        );
+        assert!(batched[1].buckets.is_none());
         let sent_batch = state.last_batch_req.lock().unwrap().clone().unwrap();
         assert_eq!(sent_batch.ranges, ranges);
         assert_eq!(sent_batch.limit, 128);

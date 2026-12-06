@@ -433,6 +433,37 @@ fn decode_region_range_inner(
     decode_range_inner(&start, &end, keyspace, key_mode)
 }
 
+/// client-go `codecV2.DecodeBucketKeys` (`internal/apicodec/codec_v2.go:988-1015`) on keys
+/// the PD codec already memcomparable-decoded: an out-of-keyspace first or last key becomes
+/// empty (the region's open bound), the keyspace prefix is stripped from the others, and keys of
+/// other keyspaces are dropped.
+// go: client-go apicodec.codecV2.DecodeBucketKeys L2
+pub(crate) fn decode_bucket_keys(
+    keys: &[Vec<u8>],
+    keyspace: Keyspace,
+    key_mode: KeyMode,
+) -> Vec<Vec<u8>> {
+    let Keyspace::Enable { keyspace_id } = keyspace else {
+        return keys.to_vec();
+    };
+    let prefix = keyspace_prefix(keyspace_id, key_mode);
+    let end_key = keyspace_end_prefix(keyspace_id, key_mode);
+    let mut ks: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+    for (i, k) in keys.iter().enumerate() {
+        let before_keyspace = i == 0 && k.as_slice() < &prefix[..];
+        let after_keyspace = i == keys.len() - 1 && (k.is_empty() || k.as_slice() >= &end_key[..]);
+        if before_keyspace || after_keyspace {
+            ks.push(Vec::new());
+        } else if let Some(raw) = k.strip_prefix(&prefix[..]) {
+            if raw.is_empty() && ks.first().is_some_and(|first| first.is_empty()) {
+                continue;
+            }
+            ks.push(raw.to_vec());
+        }
+    }
+    ks
+}
+
 // go: client-go apicodec.codecV2.encodeCopRange L2
 pub(crate) fn encode_cop_range(
     range: &mut coprocessor::KeyRange,
@@ -574,6 +605,43 @@ fn pretruncate_bytes<const N: usize>(vec: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_bucket_keys_strips_the_keyspace_like_codec_v2() {
+        let ks = Keyspace::Enable { keyspace_id: 4 };
+        let prefix = keyspace_prefix(4, KeyMode::Txn).to_vec();
+        let end = keyspace_end_prefix(4, KeyMode::Txn).to_vec();
+        let with_prefix = |k: &[u8]| [prefix.as_slice(), k].concat();
+        // First key before the keyspace and last key after it become the open bounds.
+        let keys = vec![
+            vec![b'x', 0, 0, 1],
+            with_prefix(b"a"),
+            with_prefix(b"m"),
+            end.clone(),
+        ];
+        assert_eq!(
+            decode_bucket_keys(&keys, ks, KeyMode::Txn),
+            vec![vec![], b"a".to_vec(), b"m".to_vec(), vec![]]
+        );
+        // The keyspace's own start key right after an open first bound is dropped, keys of
+        // another keyspace in the middle are dropped, and an empty last key stays empty.
+        let keys = vec![
+            vec![],
+            prefix.clone(),
+            vec![b'x', 0, 0, 9, b'z'],
+            with_prefix(b"q"),
+            vec![],
+        ];
+        assert_eq!(
+            decode_bucket_keys(&keys, ks, KeyMode::Txn),
+            vec![vec![], b"q".to_vec(), vec![]]
+        );
+        // Without a keyspace the keys are unchanged.
+        assert_eq!(
+            decode_bucket_keys(&keys, Keyspace::Disable, KeyMode::Txn),
+            keys
+        );
+    }
 
     #[test]
     fn test_keyspace_prefix() {

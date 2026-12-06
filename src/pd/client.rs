@@ -359,6 +359,36 @@ pub trait PdClient: Send + Sync + 'static {
         self.batch_locate_key_ranges(&ranges).await
     }
 
+    /// [`PdClient::batch_locate_key_ranges_with_backoff`] with client-go's
+    /// `WithNeedBuckets()` when `need_buckets`: regions loaded from PD carry their buckets.
+    /// Clients without a region cache ignore `need_buckets`.
+    // go: client-go locate.WithNeedBuckets L2
+    async fn batch_locate_key_ranges_with_options<K: AsRef<[u8]> + Sync>(
+        &self,
+        bo: &mut Backoff,
+        ranges: &[(K, K)],
+        _need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        self.batch_locate_key_ranges_with_backoff(bo, ranges).await
+    }
+
+    /// client-go `RegionCache.OnBucketVersionNotMatch`: replace the cached buckets of `ver_id`
+    /// when `version` is newer. Clients without a region cache do nothing.
+    // go: client-go locate.RegionCache.OnBucketVersionNotMatch L2
+    async fn on_bucket_version_not_match(
+        &self,
+        _ver_id: &RegionVerId,
+        _version: u64,
+        _keys: Vec<Vec<u8>>,
+    ) {
+    }
+
+    /// client-go `RegionCache.UpdateBucketsIfNeeded`: reload `ver_id` from PD in the
+    /// background when TiKV reports a newer bucket version than the cached one. Clients without
+    /// a region cache do nothing.
+    // go: client-go locate.RegionCache.UpdateBucketsIfNeeded L2
+    async fn update_buckets_if_needed(&self, _ver_id: &RegionVerId, _latest_buckets_ver: u64) {}
+
     /// Locate a batch of up to `limit` regions starting from `start_key` up to `end_key` (`None`
     /// = `+inf`), used by [`PdClient::regions_for_range`] for lazy batched range pagination.
     async fn locate_regions_in_range_batch(
@@ -882,6 +912,41 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
             .await
     }
 
+    // go: client-go locate.RegionCache.BatchLocateKeyRanges L2
+    async fn batch_locate_key_ranges_with_options<K: AsRef<[u8]> + Sync>(
+        &self,
+        bo: &mut Backoff,
+        ranges: &[(K, K)],
+        need_buckets: bool,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let opts = BatchLoadOptions {
+            need_buckets,
+            ..Default::default()
+        };
+        self.region_cache
+            .batch_locate_key_ranges(Some(bo), ranges, opts)
+            .await
+    }
+
+    // go: client-go locate.RegionCache.OnBucketVersionNotMatch L2
+    async fn on_bucket_version_not_match(
+        &self,
+        ver_id: &RegionVerId,
+        version: u64,
+        keys: Vec<Vec<u8>>,
+    ) {
+        self.region_cache
+            .on_bucket_version_not_match(ver_id, version, keys)
+            .await
+    }
+
+    // go: client-go locate.RegionCache.UpdateBucketsIfNeeded L2
+    async fn update_buckets_if_needed(&self, ver_id: &RegionVerId, latest_buckets_ver: u64) {
+        self.region_cache
+            .update_buckets_if_needed(ver_id, latest_buckets_ver)
+            .await
+    }
+
     // go: client-go locate.RegionCache.LocateKeyRange L2
     async fn locate_regions_in_range_batch(
         &self,
@@ -1391,8 +1456,23 @@ fn decode_region_with_codec(
         let meta = Arc::make_mut(&mut region.region);
         codec::decode_bytes_in_place(&mut meta.start_key, false)?;
         codec::decode_bytes_in_place(&mut meta.end_key, false)?;
+        if let Some(buckets) = region.buckets.as_mut() {
+            decode_bucket_keys_in_place(&mut Arc::make_mut(buckets).keys)?;
+        }
     }
     Ok(region)
+}
+
+/// client-go `codecV1.DecodeBucketKeys` (`internal/apicodec/codec_v1.go:219-229`): each key
+/// through `DecodeRegionKey`, which keeps an empty key empty (`codec_v1.go:155-160`).
+// go: client-go apicodec.codecV1.DecodeBucketKeys L2
+fn decode_bucket_keys_in_place(keys: &mut [Vec<u8>]) -> Result<()> {
+    for key in keys {
+        if !key.is_empty() {
+            codec::decode_bytes_in_place(key, false)?;
+        }
+    }
+    Ok(())
 }
 
 fn end_key_lt(a: &[u8], b: &[u8]) -> bool {
@@ -1773,6 +1853,36 @@ pub mod test {
         assert!(!client2.set_liveness_runtime(tokio::runtime::Handle::current()));
     }
 
+    #[test]
+    fn decode_region_with_codec_decodes_bucket_keys_like_codec_v1() {
+        let enc = |k: &[u8]| encode_region_key(k, true);
+        let region = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: enc(b"a"),
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch::default()),
+                ..Default::default()
+            },
+            None,
+        )
+        .with_buckets(Some(metapb::Buckets {
+            region_id: 1,
+            version: 2,
+            keys: vec![enc(b"a"), enc(b"tabc123456"), vec![]],
+            ..Default::default()
+        }));
+        let decoded = decode_region_with_codec(region.clone(), true).unwrap();
+        assert_eq!(decoded.region.start_key, b"a".to_vec());
+        assert_eq!(
+            decoded.buckets.as_ref().unwrap().keys,
+            vec![b"a".to_vec(), b"tabc123456".to_vec(), vec![]]
+        );
+        // Without the codec the bucket keys are kept as PD sent them.
+        let raw = decode_region_with_codec(region.clone(), false).unwrap();
+        assert_eq!(raw.buckets, region.buckets);
+    }
+
     #[tokio::test]
     async fn test_on_region_epoch_not_match_with_codec_validation_and_decode() {
         #[derive(Default)]
@@ -2115,6 +2225,7 @@ pub mod test {
             scan_calls: Arc<AtomicUsize>,
             batch_scan_calls: Arc<AtomicUsize>,
             seen_batch_reqs: Arc<std::sync::Mutex<Vec<pdpb::BatchScanRegionsRequest>>>,
+            seen_get_region_need_buckets: Arc<std::sync::Mutex<Vec<bool>>>,
         }
 
         impl NamedService for RangePdServer {
@@ -2257,17 +2368,34 @@ pub mod test {
                             let svc = FnUnary(
                                 move |r: tonic::Request<pdpb::GetRegionRequest>| {
                                     state.get_region_calls.fetch_add(1, Ordering::SeqCst);
-                                    let key = r.into_inner().region_key;
+                                    let inner = r.into_inner();
+                                    state
+                                        .seen_get_region_need_buckets
+                                        .lock()
+                                        .unwrap()
+                                        .push(inner.need_buckets);
+                                    let key = inner.region_key;
                                     let matched = all_regions.iter().find(|reg| {
                                         let m = reg.region.as_ref().unwrap();
                                         key.as_slice() >= m.start_key.as_slice()
                                             && (m.end_key.is_empty()
                                                 || key.as_slice() < m.end_key.as_slice())
                                     });
+                                    // One bucket per region, keyed by its (encoded) bounds.
+                                    let buckets = matched
+                                        .filter(|_| inner.need_buckets)
+                                        .and_then(|m| m.region.as_ref())
+                                        .map(|m| metapb::Buckets {
+                                            region_id: m.id,
+                                            version: 1,
+                                            keys: vec![m.start_key.clone(), m.end_key.clone()],
+                                            ..Default::default()
+                                        });
                                     Ok(tonic::Response::new(pdpb::GetRegionResponse {
                                         header: hdr(),
                                         region: matched.and_then(|m| m.region.clone()),
                                         leader: matched.and_then(|m| m.leader.clone()),
+                                        buckets,
                                         ..Default::default()
                                     }))
                                 },
@@ -2366,6 +2494,7 @@ pub mod test {
                 scan_calls: Arc::new(AtomicUsize::new(0)),
                 batch_scan_calls: Arc::new(AtomicUsize::new(0)),
                 seen_batch_reqs: Arc::new(std::sync::Mutex::new(Vec::new())),
+                seen_get_region_need_buckets: Arc::new(std::sync::Mutex::new(Vec::new())),
             };
             let server = tokio::spawn(
                 Server::builder()
@@ -2473,6 +2602,36 @@ pub mod test {
             assert_eq!(
                 direct.iter().map(|r| r.id()).collect::<Vec<_>>(),
                 vec![2, 3]
+            );
+
+            // 4. A single-key load asks PD for buckets (client-go `loadRegion` always passes
+            // `opt.WithBuckets()`) and keeps them, decoded like the region bounds.
+            let client3 = Arc::new(
+                PdRpcClient::connect(
+                    std::slice::from_ref(&endpoint),
+                    Config::default(),
+                    enable_codec,
+                )
+                .await
+                .unwrap(),
+            );
+            let get_before = state.get_region_calls.load(Ordering::SeqCst);
+            let r2 = client3
+                .region_for_key(&b"k15".to_vec().into())
+                .await
+                .unwrap();
+            assert_eq!(
+                state.get_region_calls.load(Ordering::SeqCst),
+                get_before + 1
+            );
+            assert_eq!(
+                state.seen_get_region_need_buckets.lock().unwrap().last(),
+                Some(&true)
+            );
+            assert_eq!(r2.id(), 2);
+            assert_eq!(
+                r2.buckets.as_ref().unwrap().keys,
+                vec![b"k1".to_vec(), b"k2".to_vec()]
             );
 
             server.abort();

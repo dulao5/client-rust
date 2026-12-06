@@ -44,6 +44,10 @@ pub struct RegionWithLeader {
     // go: client-go locate.Region.GetLeaderPeerID L2
     pub leader: Option<metapb::Peer>,
     has_down_peers: bool,
+    /// The region's bucket metadata (`regionStore.buckets`), shared via [`Arc`]. As in
+    /// client-go it is not accurate: it can change even if the region is not changed, it can be
+    /// stale, and its keys can be out of the region range.
+    pub buckets: Option<Arc<metapb::Buckets>>,
 }
 
 impl Eq for RegionWithLeader {}
@@ -55,7 +59,22 @@ impl RegionWithLeader {
             region: region.into(),
             leader,
             has_down_peers: false,
+            buckets: None,
         }
+    }
+
+    /// Attach PD's bucket metadata for this region (`router.Region.Buckets`, kept by
+    /// client-go `newRegion` in `regionStore.buckets`, `internal/locate/region_cache.go:369`).
+    pub fn with_buckets(mut self, buckets: Option<metapb::Buckets>) -> Self {
+        self.buckets = buckets.map(Arc::new);
+        self
+    }
+
+    /// The version of the region's buckets, or 0 when it has none (client-go
+    /// `KeyLocation.GetBucketVersion`, `internal/locate/region_cache.go:1181-1186`).
+    // go: client-go locate.KeyLocation.GetBucketVersion L1
+    pub fn bucket_version(&self) -> u64 {
+        self.buckets.as_ref().map_or(0, |b| b.version)
     }
 
     /// Record whether PD reported any `down_peers` for this region
