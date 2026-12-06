@@ -520,6 +520,10 @@ mod test {
                 unimplemented!()
             }
 
+            async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+                unimplemented!()
+            }
+
             async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
                 unimplemented!()
             }
@@ -805,6 +809,10 @@ mod test {
             }
 
             async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
+                unimplemented!()
+            }
+
+            async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
                 unimplemented!()
             }
 

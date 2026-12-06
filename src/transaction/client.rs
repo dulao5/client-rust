@@ -303,6 +303,28 @@ impl Client {
         self.pd.clone().get_timestamp_silent().await
     }
 
+    // go: client-go oracles.pdOracle.GetExternalTimestamp L2
+    // go: pd/client pd.client.GetExternalTimestamp L2
+    /// Retrieve the cluster's external timestamp from the PD leader.
+    ///
+    /// Mirrors `client-go`'s `pdOracle.GetExternalTimestamp`, which TiDB reads for
+    /// `@@global.tidb_external_ts`. PD returns `0` when no external timestamp has been set;
+    /// a PD response header error is returned as [`Error::PdClientError`](crate::Error::PdClientError).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use tikv_client::{Config, TransactionClient};
+    /// # use futures::prelude::*;
+    /// # futures::executor::block_on(async {
+    /// let client = TransactionClient::new(vec!["192.168.0.100"]).await.unwrap();
+    /// let external_ts = client.get_external_timestamp().await.unwrap();
+    /// # });
+    /// ```
+    pub async fn get_external_timestamp(&self) -> Result<u64> {
+        self.pd.clone().get_external_timestamp().await
+    }
+
     // go: client-go tikv.KVStore.GetClusterID L1
     // go: client-go transaction.KVTxn.GetClusterID L3
     /// Return the PD cluster ID captured during handshake (0 extra RPCs).

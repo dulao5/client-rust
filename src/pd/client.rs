@@ -113,6 +113,8 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64>;
 
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64>;
+
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 
     /// In transactional API, `key` is in raw format
@@ -655,6 +657,11 @@ impl<C: RetryClientTrait + 'static> RetryClientTrait for CodecRetryClient<C> {
         self.inner.clone().update_safepoint(safepoint).await
     }
 
+    // go: pd/client pd.client.GetExternalTimestamp L2
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+        self.inner.clone().get_external_timestamp().await
+    }
+
     // go: pd/client pd.client.LoadKeyspace L2
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         self.inner.load_keyspace(keyspace).await
@@ -1013,6 +1020,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
         self.pd.clone().update_safepoint(safepoint).await
+    }
+
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+        self.pd.clone().get_external_timestamp().await
     }
 
     async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()> {
@@ -1805,6 +1816,10 @@ pub mod test {
 
             async fn update_safepoint(self: Arc<Self>, _safepoint: u64) -> Result<u64> {
                 unreachable!("unexpected PD update_safepoint call")
+            }
+
+            async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+                unreachable!("unexpected PD get_external_timestamp call")
             }
 
             async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {

@@ -78,6 +78,8 @@ pub trait RetryClientTrait: Send + Sync {
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64>;
 
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64>;
+
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 }
 struct ReconnectState {
@@ -136,12 +138,11 @@ fn retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(10u64 << attempt.min(10)).min(Duration::from_secs(RECONNECT_INTERVAL_SEC))
 }
 
-macro_rules! retry_core {
-    ($self: ident, $tag: literal, $cmd: expr, $call: expr) => {{
+// The leader-change retry loop shared by `retry_core!` and `retry_uncounted!`.
+macro_rules! retry_loop {
+    ($self: ident, $tag: literal, $call: expr) => {{
         let stats = pd_stats($tag);
-        // PD client's `cmdDuration` / `cmdFailedDuration`: the whole call, retries included.
-        let start = Instant::now();
-        let result = async {
+        async {
             let mut last_err = Ok(());
             for attempt in 0..LEADER_CHANGE_RETRY {
                 let res = $call;
@@ -172,7 +173,15 @@ macro_rules! retry_core {
             last_err?;
             unreachable!();
         }
-        .await;
+        .await
+    }};
+}
+
+macro_rules! retry_core {
+    ($self: ident, $tag: literal, $cmd: expr, $call: expr) => {{
+        // PD client's `cmdDuration` / `cmdFailedDuration`: the whole call, retries included.
+        let start = Instant::now();
+        let result = retry_loop!($self, $tag, $call);
         metrics::pd_cmd($cmd, start.elapsed(), result.is_ok());
         result
     }};
@@ -183,6 +192,16 @@ macro_rules! retry {
         retry_core!($self, $tag, $cmd, {
             // Clone `Arc<Cl>` and drop the read guard before `.await` so in-flight PD RPCs
             // never block concurrent RPCs or `reconnect()`.
+            let $cluster = Arc::clone(&*$self.cluster.read().await);
+            $call.await
+        })
+    }};
+}
+
+// `retry!` for PD commands the Go PD client records no `cmdDuration` for.
+macro_rules! retry_uncounted {
+    ($self: ident, $tag: literal, |$cluster: ident| $call: expr) => {{
+        retry_loop!($self, $tag, {
             let $cluster = Arc::clone(&*$self.cluster.read().await);
             $call.await
         })
@@ -449,6 +468,19 @@ impl RetryClientTrait for RetryClient<Cluster> {
                     .map(|resp| resp.new_safe_point)
             }
         )
+    }
+
+    // go: pd/client pd.client.GetExternalTimestamp L2 (Go sends one RPC and fails at once; this
+    // reconnects on PD errors like the other PD calls, so a persistent "not leader" or
+    // cluster-id mismatch surfaces only after the retry budget, about 5 s or more)
+    async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+        // The Go PD client observes no `cmdDuration` for GetExternalTimestamp.
+        retry_uncounted!(self, "get_external_timestamp", |cluster| async {
+            cluster
+                .get_external_timestamp(self.timeout)
+                .await
+                .map(|resp| resp.timestamp)
+        })
     }
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
@@ -1878,6 +1910,7 @@ mod test {
             addr: String,
             get_store_calls: Arc<AtomicUsize>,
             safepoint: Arc<std::sync::atomic::AtomicU64>,
+            ext_ts_calls: Arc<AtomicUsize>,
         }
 
         impl NamedService for TestPd {
@@ -2042,6 +2075,42 @@ mod test {
             }
         }
 
+        struct GetExternalTimestampSvc(Arc<AtomicUsize>);
+        impl UnaryService<pdpb::GetExternalTimestampRequest> for GetExternalTimestampSvc {
+            type Response = pdpb::GetExternalTimestampResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(
+                &mut self,
+                _req: tonic::Request<pdpb::GetExternalTimestampRequest>,
+            ) -> Self::Future {
+                // The first call succeeds; later calls get a PD header error.
+                let resp = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    pdpb::GetExternalTimestampResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 77,
+                            ..Default::default()
+                        }),
+                        timestamp: 4242,
+                    }
+                } else {
+                    pdpb::GetExternalTimestampResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 77,
+                            error: Some(pdpb::Error {
+                                r#type: pdpb::ErrorType::Unknown as i32,
+                                message: "external timestamp unavailable".to_owned(),
+                            }),
+                        }),
+                        timestamp: 0,
+                    }
+                };
+                futures::future::ready(Ok(tonic::Response::new(resp)))
+            }
+        }
+
         impl<B> Service<http::Request<B>> for TestPd
         where
             B: Body + Send + 'static,
@@ -2062,6 +2131,7 @@ mod test {
                 let addr = self.addr.clone();
                 let get_store_calls = self.get_store_calls.clone();
                 let safepoint = self.safepoint.clone();
+                let ext_ts_calls = self.ext_ts_calls.clone();
                 match req.uri().path() {
                     "/pdpb.PD/GetMembers" => Box::pin(async move {
                         let mut grpc =
@@ -2088,6 +2158,11 @@ mod test {
                             tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
                         Ok(grpc.unary(UpdateSafePointSvc(safepoint), req).await)
                     }),
+                    "/pdpb.PD/GetExternalTimestamp" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(GetExternalTimestampSvc(ext_ts_calls), req).await)
+                    }),
                     _ => Box::pin(async {
                         Ok(tonic::Status::unimplemented("unhandled").into_http())
                     }),
@@ -2103,6 +2178,7 @@ mod test {
             addr: endpoint.clone(),
             get_store_calls: get_store_calls.clone(),
             safepoint,
+            ext_ts_calls: Arc::new(AtomicUsize::new(0)),
         };
         let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
         let server = tokio::spawn(async move {
@@ -2189,6 +2265,18 @@ mod test {
         assert_eq!(client.clone().update_safepoint(500).await.unwrap(), 1000);
         assert_eq!(client.clone().update_safepoint(2500).await.unwrap(), 2500);
         assert_eq!(client.clone().update_safepoint(0).await.unwrap(), 2500);
+
+        // 5. GetExternalTimestamp returns PD's u64 timestamp; a header error maps to
+        // Error::PdClientError.
+        assert_eq!(client.clone().get_external_timestamp().await.unwrap(), 4242);
+        let ext_ts_err = small_limit_cluster
+            .get_external_timestamp(Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ext_ts_err, Error::PdClientError(ref msg) if msg == "external timestamp unavailable"),
+            "expected PdClientError(\"external timestamp unavailable\"), got {ext_ts_err:?}"
+        );
 
         server.abort();
     }

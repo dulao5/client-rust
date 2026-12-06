@@ -150,6 +150,16 @@ impl Cluster {
         req.send(&mut client, timeout).await
     }
 
+    // go: pd/client pd.client.GetExternalTimestamp L2
+    pub async fn get_external_timestamp(
+        &self,
+        timeout: Duration,
+    ) -> Result<pdpb::GetExternalTimestampResponse> {
+        let req = pd_request!(self.id, pdpb::GetExternalTimestampRequest);
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
+    }
+
     pub async fn load_keyspace(
         &self,
         keyspace: &str,
@@ -615,6 +625,16 @@ impl PdMessage for pdpb::UpdateGcSafePointRequest {
 }
 
 #[async_trait]
+impl PdMessage for pdpb::GetExternalTimestampRequest {
+    type Client = pdpb::pd_client::PdClient<Channel>;
+    type Response = pdpb::GetExternalTimestampResponse;
+
+    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
+        Ok(client.get_external_timestamp(req).await?.into_inner())
+    }
+}
+
+#[async_trait]
 impl PdMessage for keyspacepb::LoadKeyspaceRequest {
     type Client = keyspacepb::keyspace_client::KeyspaceClient<Channel>;
     type Response = keyspacepb::LoadKeyspaceResponse;
@@ -659,6 +679,12 @@ impl PdResponse for pdpb::GetAllStoresResponse {
 }
 
 impl PdResponse for pdpb::UpdateGcSafePointResponse {
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
+    }
+}
+
+impl PdResponse for pdpb::GetExternalTimestampResponse {
     fn header(&self) -> Option<&pdpb::ResponseHeader> {
         self.header.as_ref()
     }

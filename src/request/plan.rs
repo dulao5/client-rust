@@ -3770,6 +3770,10 @@ mod test {
             Ok(safepoint)
         }
 
+        async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+            Ok(0)
+        }
+
         async fn load_keyspace(
             &self,
             _keyspace: &str,
@@ -3854,6 +3858,10 @@ mod test {
 
         async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<u64> {
             Ok(safepoint)
+        }
+
+        async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
+            Ok(0)
         }
 
         async fn load_keyspace(
