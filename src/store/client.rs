@@ -250,6 +250,7 @@ impl KvRpcClient {
 impl KvClient for KvRpcClient {
     // go: client-go client.RPCClient.sendRequest L3
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
+        let _kv_wait = crate::util::exec_details::KvWaitGuard::new();
         if let Some(batch) = &self.batch {
             if let Some((cmd, timeout)) = request.encoded_batch_cmd(request.default_timeout()) {
                 let start = std::time::Instant::now();
@@ -774,5 +775,25 @@ mod tests {
         let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         drop(listener);
         assert_eq!(connect.check_liveness(&addr).await, Liveness::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn dispatch_records_wait_kv_resp_duration_in_exec_details() {
+        let addr = start_big_get_tikv(64).await;
+        let details = Arc::new(crate::ExecDetails::default());
+        let resp =
+            crate::with_exec_details(Arc::clone(&details), kv_get(&Config::default(), &addr))
+                .await
+                .unwrap();
+        assert_eq!(resp.value.len(), 64);
+
+        let snap = details.snapshot();
+        assert!(
+            snap.wait_kv_resp_duration > 0,
+            "expected positive wait_kv_resp_duration, got {snap:?}"
+        );
+        assert_eq!(snap.wait_pd_resp_duration, 0);
+        assert_eq!(snap.backoff_count, 0);
+        assert_eq!(snap.backoff_duration, 0);
     }
 }

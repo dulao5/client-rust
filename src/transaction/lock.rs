@@ -408,6 +408,7 @@ impl LockBackoff {
             self.backoff.record_error(&err);
             metrics::backoff(BackoffType::TikvLockFast, wait.sleep);
             sleep(wait.sleep).await;
+            crate::util::exec_details::record_backoff(wait.sleep);
             self.backoff
                 .log_retry_later(BackoffType::TikvLockFast, &err);
         }

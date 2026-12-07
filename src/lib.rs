@@ -208,3 +208,11 @@ pub use crate::transaction::SyncTransactionClient;
 pub use crate::transaction::Transaction;
 #[doc(inline)]
 pub use crate::transaction::TransactionOptions;
+#[doc(inline)]
+pub use crate::util::exec_details::current_exec_details;
+#[doc(inline)]
+pub use crate::util::exec_details::with_exec_details;
+#[doc(inline)]
+pub use crate::util::exec_details::ExecDetails;
+#[doc(inline)]
+pub use crate::util::exec_details::ExecDetailsSnapshot;

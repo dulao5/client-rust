@@ -277,7 +277,9 @@ impl RetryClient<Cluster> {
 impl RetryClientTrait for RetryClient<Cluster> {
     // These get_* functions will try multiple times to make a request, reconnecting as necessary.
     // It does not know about encoding. Caller should take care of it.
+    // go: client-go util.InterceptedPDClient.GetRegion L2
     async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         retry!(self, "get_region", PdCmd::GetRegion, |cluster| {
             let key = key.clone();
             async {
@@ -291,7 +293,9 @@ impl RetryClientTrait for RetryClient<Cluster> {
         })
     }
 
+    // go: client-go util.InterceptedPDClient.GetPrevRegion L2
     async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         retry!(self, "get_prev_region", PdCmd::GetPrevRegion, |cluster| {
             let key = key.clone();
             async {
@@ -305,7 +309,9 @@ impl RetryClientTrait for RetryClient<Cluster> {
         })
     }
 
+    // go: client-go util.InterceptedPDClient.GetRegionByID L2
     async fn get_region_by_id(self: Arc<Self>, region_id: RegionId) -> Result<RegionWithLeader> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         // PD returning an empty `region` field is a valid answer that the region ID no longer
         // exists (e.g. merged away), not a PD transport/leader failure. Do not retry or
         // reconnect PD on it, matching client-go `RegionCache.loadRegionByID`
@@ -320,12 +326,14 @@ impl RetryClientTrait for RetryClient<Cluster> {
     }
 
     // go: pd/client pd.client.ScanRegions L2
+    // go: client-go util.InterceptedPDClient.ScanRegions L2
     async fn scan_regions(
         self: Arc<Self>,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: i32,
     ) -> Result<Vec<RegionWithLeader>> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         let timeout = self.timeout;
         let resp = retry!(self, "scan_regions", PdCmd::ScanRegions, |cluster| {
             let start_key = start_key.clone();
@@ -347,6 +355,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         contain_all_key_range: bool,
         need_buckets: bool,
     ) -> Result<Vec<RegionWithLeader>> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         let stats = pd_stats("batch_scan_regions");
         let start = Instant::now();
         let result = async {
@@ -392,7 +401,9 @@ impl RetryClientTrait for RetryClient<Cluster> {
         result.map(regions_from_batch_scan_response)
     }
 
+    // go: client-go util.InterceptedPDClient.GetStore L2
     async fn get_store(self: Arc<Self>, id: StoreId) -> Result<Option<metapb::Store>> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         let stats = pd_stats("get_store");
         let start = Instant::now();
         let result = async {
@@ -446,12 +457,16 @@ impl RetryClientTrait for RetryClient<Cluster> {
         )
     }
 
+    // go: client-go util.InterceptedPDClient.GetTS L2
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         retry!(self, "get_timestamp", PdCmd::Tso, |cluster| cluster
             .get_timestamp())
     }
 
+    // go: client-go util.InterceptedPDClient.GetTSAsync L2
     async fn get_timestamp_silent(self: Arc<Self>) -> Result<Timestamp> {
+        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
         retry!(self, "get_timestamp", PdCmd::Tso, |cluster| cluster
             .get_timestamp_silent())
     }
@@ -2289,6 +2304,33 @@ mod test {
             matches!(ext_ts_err, Error::PdClientError(ref msg) if msg == "external timestamp unavailable"),
             "expected PdClientError(\"external timestamp unavailable\"), got {ext_ts_err:?}"
         );
+
+        // 6. Intercepted PD RPCs (get_store, scan_regions) record WaitPDRespDuration in the
+        // scoped ExecDetails, while non-intercepted calls (update_safepoint) do not.
+        let pd_details = Arc::new(crate::ExecDetails::default());
+        crate::with_exec_details(Arc::clone(&pd_details), async {
+            assert_eq!(client.clone().get_store(1).await.unwrap().unwrap().id, 1);
+            let regions = client
+                .clone()
+                .scan_regions(Vec::new(), Vec::new(), 10)
+                .await
+                .unwrap();
+            assert!(!regions.is_empty());
+        })
+        .await;
+        let pd_snap = pd_details.snapshot();
+        assert!(
+            pd_snap.wait_pd_resp_duration > 0,
+            "expected positive wait_pd_resp_duration, got {pd_snap:?}"
+        );
+        assert_eq!(pd_snap.wait_kv_resp_duration, 0);
+
+        let non_intercepted = Arc::new(crate::ExecDetails::default());
+        crate::with_exec_details(Arc::clone(&non_intercepted), async {
+            assert_eq!(client.clone().update_safepoint(0).await.unwrap(), 2500);
+        })
+        .await;
+        assert_eq!(non_intercepted.snapshot().wait_pd_resp_duration, 0);
 
         server.abort();
     }

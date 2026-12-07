@@ -748,6 +748,7 @@ where
             .await;
             return Self::merge_shard_results(&context, vec![result]);
         }
+        let exec_details = crate::util::exec_details::current_exec_details();
         let mut join_set = JoinSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = match shard {
@@ -773,19 +774,23 @@ where
             }
             let is_read_req = clone.is_read_req();
             let replica_read = clone.replica_read();
+            let shard_exec_details = exec_details.clone();
             // go: client-go transaction.batchExecutor.startWorker L3
-            join_set.spawn(async move {
-                (
-                    idx,
-                    Self::single_shard_handler(
-                        shard_context,
-                        clone,
-                        ReplicaSelector::new_with_mode(region, is_read_req, replica_read),
-                        backoff,
+            join_set.spawn(crate::util::exec_details::scope_optional(
+                shard_exec_details,
+                async move {
+                    (
+                        idx,
+                        Self::single_shard_handler(
+                            shard_context,
+                            clone,
+                            ReplicaSelector::new_with_mode(region, is_read_req, replica_read),
+                            backoff,
+                        )
+                        .await,
                     )
-                    .await,
-                )
-            });
+                },
+            ));
         }
 
         // go: client-go transaction.batchExecutor.process L3
@@ -2094,18 +2099,23 @@ where
         let concurrency_permits = Arc::new(Semaphore::new(MULTI_STORES_CONCURRENCY));
         let stores = self.pd_client.clone().all_stores().await?;
         let stores_len = stores.len();
+        let exec_details = crate::util::exec_details::current_exec_details();
         let mut join_set = JoinSet::new();
         for (idx, store) in stores.into_iter().enumerate() {
             let mut clone = self.inner.clone();
             clone.apply_store(&store);
             let backoff = self.backoff.clone();
             let concurrency_permits = concurrency_permits.clone();
-            join_set.spawn(async move {
-                (
-                    idx,
-                    Self::single_store_handler(clone, backoff, concurrency_permits).await,
-                )
-            });
+            let store_exec_details = exec_details.clone();
+            join_set.spawn(crate::util::exec_details::scope_optional(
+                store_exec_details,
+                async move {
+                    (
+                        idx,
+                        Self::single_store_handler(clone, backoff, concurrency_permits).await,
+                    )
+                },
+            ));
         }
 
         let results =
@@ -8607,6 +8617,67 @@ mod test {
             *scan_stores.lock().unwrap(),
             vec![41, 41, 42],
             "scanner must abandon leader 41 after 2 × 30 s (>= 50 s) instead of 10 attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_region_join_set_propagates_exec_details() {
+        #[derive(Clone)]
+        struct ExecDetailsCheckingKvClient {
+            seen_scopes: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl KvClient for ExecDetailsCheckingKvClient {
+            async fn dispatch(
+                &self,
+                _req: &dyn crate::store::Request,
+            ) -> Result<Box<dyn std::any::Any>> {
+                let _guard = crate::util::exec_details::KvWaitGuard::new();
+                if crate::current_exec_details().is_some() {
+                    self.seen_scopes.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(Box::new(kvrpcpb::BatchGetResponse::default()) as Box<dyn std::any::Any>)
+            }
+        }
+
+        let seen_scopes = Arc::new(AtomicUsize::new(0));
+        let pd = PlanCachePdClient::with_kv(
+            vec![
+                multi_peer_region(1, vec![], b"m".to_vec(), 1, &[41]),
+                multi_peer_region(2, b"m".to_vec(), vec![], 1, &[42]),
+            ],
+            ExecDetailsCheckingKvClient {
+                seen_scopes: Arc::clone(&seen_scopes),
+            },
+        );
+        let req = kvrpcpb::BatchGetRequest {
+            keys: vec![b"a".to_vec(), b"z".to_vec()],
+            version: 100,
+            ..Default::default()
+        };
+        let details = Arc::new(crate::ExecDetails::default());
+        crate::with_exec_details(Arc::clone(&details), async {
+            crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+                .retry_multi_region(Backoff::no_backoff())
+                .merge(Collect)
+                .plan()
+                .execute()
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert_eq!(
+            seen_scopes.load(Ordering::SeqCst),
+            2,
+            "both spawned multi-region shards must inherit task-local ExecDetails"
+        );
+        assert!(
+            details.snapshot().wait_kv_resp_duration >= 8_000_000,
+            "expected >= 8ms total wait across 2 x 5ms shards, got {:?}",
+            details.snapshot()
         );
     }
 }

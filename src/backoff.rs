@@ -194,12 +194,13 @@ impl Backoff {
     }
 
     /// Complete a reserved step: log `"backoff"`, record the error, observe metrics, sleep,
-    /// and log `"retry later"`.
+    /// record `ExecDetails` backoff accounting, and log `"retry later"`.
     pub(crate) async fn finish_step(&self, t: BackoffType, step: BackoffStep, err: &crate::Error) {
         Self::log_backoff_step(&step);
         self.record_error(err);
         crate::metrics::backoff(t, step.delay);
         tokio::time::sleep(step.delay).await;
+        crate::util::exec_details::record_backoff(step.delay);
         self.log_retry_later(t, err);
     }
 
@@ -1516,5 +1517,32 @@ mod test {
             }
         }
         assert_eq!(replayed, 165, "expected all 165 backoff vectors to replay");
+    }
+
+    #[tokio::test]
+    async fn test_backoff_records_exec_details() {
+        let details = std::sync::Arc::new(crate::ExecDetails::default());
+        let total_ms = crate::with_exec_details(std::sync::Arc::clone(&details), async {
+            let mut bo = Backoff::time_budget(200).start();
+            bo.backoff(
+                BackoffType::RegionMiss,
+                crate::Error::StringError("miss".to_owned()),
+            )
+            .await
+            .unwrap();
+            bo.backoff_with_max_sleep_txn_lock_fast(
+                5,
+                crate::Error::StringError("lock".to_owned()),
+            )
+            .await
+            .unwrap();
+            bo.total_sleep_ms()
+        })
+        .await;
+
+        let snap = details.snapshot();
+        assert_eq!(snap.backoff_count, 2);
+        assert_eq!(snap.backoff_duration, (total_ms as i64) * 1_000_000);
+        assert!(snap.backoff_duration > 0);
     }
 }

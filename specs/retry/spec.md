@@ -86,7 +86,7 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
    - **Missing backoff configs (`#73`, P1)**: `BoTxnLock` (100 ms base, `"txnLock"`, `NoJitter`), `BoTiFlashRPC`, `BoTiFlashServerBusy`, and `BoCommitTSLag` are not present in `BackoffType`.
    - **`TikvLockFast` hardcoded base (`#73`)**: `go_curve(BackoffType::TikvLockFast)` hardcodes `base = 10 ms` instead of reading `vars.BackoffLockFast`.
    - **`Backoff::clone` vs `Backoff::fork`**: `#[derive(Clone)]` on `Backoff` shares `Arc<Mutex<BudgetState>>` with the parent; callers needing `client-go` `Backoffer.Clone` / `Backoffer.Fork` snapshot isolation must call `Backoff::fork()`.
-   - **Tie-break & jitter details**: `longest_sleep()` breaks ties deterministically (last-wins in `BackoffType::ALL` order vs Go map iteration); `TimeBudget::next_step` uses integer `checked_shl` (vs Go `math.Pow`) and supports `NoJitter` / `EqualJitter` only (no `FullJitter` / `DecorrJitter`); `Backoff` omits `MismatchClusterID` fatal handling, `ExecDetails` tracking, opentracing spans, and local-timezone timestamps.
+   - **Tie-break & jitter details**: `longest_sleep()` breaks ties deterministically (last-wins in `BackoffType::ALL` order vs Go map iteration); `TimeBudget::next_step` uses integer `checked_shl` (vs Go `math.Pow`) and supports `NoJitter` / `EqualJitter` only (no `FullJitter` / `DecorrJitter`); `Backoff::finish_step` and `LockBackoff::wait_or_exhausted` record `BackoffDuration` and `BackoffCount` into task-local `ExecDetails` (`src/util/exec_details.rs`, matching `config/retry/backoff.go:213-218`); `Backoff` omits `MismatchClusterID` fatal handling, opentracing spans, and local-timezone timestamps.
 
 ---
 
