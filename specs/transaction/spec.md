@@ -89,7 +89,7 @@ Line-by-line audit of all **88** functions in `client-go/txnkv/txnsnapshot` (71 
   - Empty values: `GetResponse` (`!not_found && value.is_empty()`) returns `Ok(Some(vec![]))` and `BatchGetResponse` keeps empty values (`tidb-rs` filters empty values to `NotExist`).
   - `get_at_max_ts` defaults unset `priority` to `CommandPri::High` (Go uses `PriorityNormal`); `execute_point_get` omits the `before-send-point-get` failpoint.
   - `ReadTimeout` (`src/request/plan.rs:150-154`) is consumed after round 1 rather than staying active across round-1 internal retries, and `per_region = true` re-arms `read_timeout` on `BatchGet` re-shard.
-  - `KVScanner` is lazy on construction, returns `Option<KvPair>` instead of stateful `Key()`/`Value()`, allocates separate `for_read()` budgets per remote page and per `resolve_current_lock` (vs Go sharing one `20 s` `Next()` `Backoffer`), attaches `ReadLockHints` and `match_labels` to `ScanRequest`, and omits `SnapshotRuntimeStats` / `ExecDetailsV2` / `RPCInterceptor` / `ResourceGroupTagger` (`P2`).
+  - `KVScanner` is lazy on construction, returns `Option<KvPair>` instead of stateful `Key()`/`Value()`, allocates separate `for_read()` budgets per remote page and per `resolve_current_lock` (vs Go sharing one `20 s` `Next()` `Backoffer`), attaches `ReadLockHints` and `match_labels` to `ScanRequest`, and omits `SnapshotRuntimeStats` `ScanDetail` / `RPCInterceptor` / `ResourceGroupTagger` (`P2`; per-snapshot opt-in `SnapshotRuntimeStats` `TimeDetail` for `Get` and `BatchGet` is wired via `Snapshot::set_runtime_stats`).
   - Most snapshot context options (except `set_replica_read` and `ScanOptions`) are immutable via `TransactionOptions` rather than mutable `Snapshot` setters.
 
 ---

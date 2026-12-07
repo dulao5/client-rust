@@ -130,6 +130,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             lock_hints: self.lock_hints.clone(),
             read_timeout: self.read_timeout.as_ref().map(ReadTimeout::for_region),
             replica_read: self.replica_read.clone(),
+            snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
         }
     }
 

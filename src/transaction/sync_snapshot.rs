@@ -79,6 +79,20 @@ impl SyncSnapshot {
     pub fn replica_read(&self) -> &ReplicaRead {
         self.inner.replica_read()
     }
+
+    /// Attach or clear an opt-in per-snapshot [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
+    /// sink for subsequent `get` and `batch_get` operations.
+    pub fn set_runtime_stats(
+        &mut self,
+        stats: Option<std::sync::Arc<crate::SnapshotRuntimeStats>>,
+    ) {
+        self.inner.set_runtime_stats(stats);
+    }
+
+    /// Return the currently attached [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats), if any.
+    pub fn runtime_stats(&self) -> Option<&std::sync::Arc<crate::SnapshotRuntimeStats>> {
+        self.inner.runtime_stats()
+    }
 }
 
 #[cfg(test)]

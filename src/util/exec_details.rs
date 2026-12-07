@@ -2,14 +2,20 @@
 
 //! Per-statement execution timing details (`client-go` `util.ExecDetails`,
 //! `util/execdetails.go:365-368`, `util/pd_interceptor.go:54-139`,
-//! `internal/client/client.go:598-610`, `config/retry/backoff.go:213-218`).
+//! `internal/client/client.go:598-610`, `config/retry/backoff.go:213-218`) and per-snapshot
+//! opt-in runtime stats (`client-go` `txnsnapshot.SnapshotRuntimeStats` / `util.TimeDetail`,
+//! `util/execdetails.go:640-729`, `txnkv/txnsnapshot/snapshot.go:404-450, 858-885, 938-946,
+//! 1274-1382`).
 
+use std::any::Any;
 use std::future::Future;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+
+use crate::proto::kvrpcpb;
 
 /// Atomic counters matching `client-go` `util.ExecDetails` (`util/execdetails.go:365-368`).
 ///
@@ -61,8 +67,149 @@ impl ExecDetails {
     }
 }
 
+/// Plain snapshot of TiKV server-side `TimeDetail` counters accumulated from snapshot
+/// `GetResponse` and `BatchGetResponse` `ExecDetailsV2` payloads
+/// (`client-go` `util.TimeDetail`, `util/execdetails.go:640-729`).
+///
+/// All durations are in nanoseconds (`i64`, matching Go `time.Duration`).
+// go: client-go util.TimeDetail L1
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeDetailSnapshot {
+    pub process_time: i64,
+    pub suspend_time: i64,
+    pub wait_time: i64,
+    pub kv_read_wall_time: i64,
+    pub total_rpc_wall_time: i64,
+}
+
+/// Per-snapshot opt-in runtime stats accumulator (`client-go` `txnsnapshot.SnapshotRuntimeStats`,
+/// `txnkv/txnsnapshot/snapshot.go:1274-1382`).
+///
+/// Attached to a [`Snapshot`](crate::Snapshot) or [`Transaction`](crate::Transaction) via
+/// `set_runtime_stats(Some(Arc::clone(&stats)))` (mirroring `KVSnapshot.SetRuntimeStats`).
+/// When unset (`None`), snapshot reads record nothing.
+// go: client-go txnsnapshot.SnapshotRuntimeStats L2
+#[derive(Debug, Default)]
+pub struct SnapshotRuntimeStats {
+    process_time: AtomicI64,
+    suspend_time: AtomicI64,
+    wait_time: AtomicI64,
+    kv_read_wall_time: AtomicI64,
+    total_rpc_wall_time: AtomicI64,
+}
+
+impl SnapshotRuntimeStats {
+    /// Creates an empty [`SnapshotRuntimeStats`] accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a point-in-time snapshot of the accumulated TiKV `TimeDetail` counters
+    /// (`client-go` `SnapshotRuntimeStats.GetTimeDetail`, `txnkv/txnsnapshot/snapshot.go:1371`).
+    // go: client-go txnsnapshot.SnapshotRuntimeStats.GetTimeDetail L2
+    pub fn time_detail(&self) -> TimeDetailSnapshot {
+        TimeDetailSnapshot {
+            process_time: self.process_time.load(Ordering::Relaxed),
+            suspend_time: self.suspend_time.load(Ordering::Relaxed),
+            wait_time: self.wait_time.load(Ordering::Relaxed),
+            kv_read_wall_time: self.kv_read_wall_time.load(Ordering::Relaxed),
+            total_rpc_wall_time: self.total_rpc_wall_time.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Merges TiKV's `TimeDetailV2` (preferred) or `TimeDetail` (fallback) into the atomic
+    /// `TimeDetail` counters (`client-go` `util.TimeDetail.MergeFromTimeDetail`,
+    /// `util/execdetails.go:716-729`).
+    // go: client-go util.TimeDetail.MergeFromTimeDetail L1
+    pub(crate) fn add_time_detail_from_pb(
+        &self,
+        time_detail_v2: Option<&kvrpcpb::TimeDetailV2>,
+        time_detail: Option<&kvrpcpb::TimeDetail>,
+    ) {
+        if let Some(v2) = time_detail_v2 {
+            self.wait_time
+                .fetch_add(u64_to_i64(v2.wait_wall_time_ns), Ordering::Relaxed);
+            self.process_time
+                .fetch_add(u64_to_i64(v2.process_wall_time_ns), Ordering::Relaxed);
+            self.suspend_time.fetch_add(
+                u64_to_i64(v2.process_suspend_wall_time_ns),
+                Ordering::Relaxed,
+            );
+            self.kv_read_wall_time
+                .fetch_add(u64_to_i64(v2.kv_read_wall_time_ns), Ordering::Relaxed);
+            self.total_rpc_wall_time
+                .fetch_add(u64_to_i64(v2.total_rpc_wall_time_ns), Ordering::Relaxed);
+        } else if let Some(v1) = time_detail {
+            self.wait_time.fetch_add(
+                u64_to_i64(v1.wait_wall_time_ms.saturating_mul(1_000_000)),
+                Ordering::Relaxed,
+            );
+            self.process_time.fetch_add(
+                u64_to_i64(v1.process_wall_time_ms.saturating_mul(1_000_000)),
+                Ordering::Relaxed,
+            );
+            self.kv_read_wall_time.fetch_add(
+                u64_to_i64(v1.kv_read_wall_time_ms.saturating_mul(1_000_000)),
+                Ordering::Relaxed,
+            );
+            self.total_rpc_wall_time
+                .fetch_add(u64_to_i64(v1.total_rpc_wall_time_ns), Ordering::Relaxed);
+        }
+    }
+
+    /// Records TiKV `ExecDetailsV2` `TimeDetail` into `self` for snapshot `GetResponse` and
+    /// `BatchGetResponse` payloads, matching `client-go` `KVSnapshot.get`
+    /// (`txnkv/txnsnapshot/snapshot.go:858-885`), `collectBatchGetResponseData`
+    /// (`txnkv/txnsnapshot/snapshot.go:404-450, 656-667`), and `KVSnapshot.mergeExecDetail`
+    /// (`txnkv/txnsnapshot/snapshot.go:938-946`).
+    ///
+    /// - `GetResponse`: recorded whenever `region_error` is absent (including `not_found` and
+    ///   lock/key error responses, because `client-go` merges before inspecting `GetError()`).
+    /// - `BatchGetResponse`: recorded whenever `region_error` is absent and no non-lock `KeyError`
+    ///   is present on the response or any returned pair.
+    /// - Other KV responses are ignored.
+    // go: client-go txnsnapshot.KVSnapshot.mergeExecDetail L2
+    pub(crate) fn record_response(&self, resp: &dyn Any) {
+        let details = if let Some(get) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
+            if get.region_error.is_some() {
+                return;
+            }
+            get.exec_details_v2.as_ref()
+        } else if let Some(batch) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
+            if batch.region_error.is_some() {
+                return;
+            }
+            if let Some(err) = batch.error.as_ref() {
+                if err.locked.is_none() {
+                    return;
+                }
+            } else if batch
+                .pairs
+                .iter()
+                .any(|p| p.error.as_ref().is_some_and(|e| e.locked.is_none()))
+            {
+                return;
+            }
+            batch.exec_details_v2.as_ref()
+        } else {
+            return;
+        };
+
+        if let Some(details) = details {
+            self.add_time_detail_from_pb(
+                details.time_detail_v2.as_ref(),
+                details.time_detail.as_ref(),
+            );
+        }
+    }
+}
+
 fn duration_to_nanos_i64(d: Duration) -> i64 {
     i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+}
+
+fn u64_to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 tokio::task_local! {
@@ -231,5 +378,195 @@ mod tests {
             snap.backoff_duration >= 5_000_000 && snap.backoff_duration < 5_000_000_000,
             "got {snap:?}"
         );
+    }
+
+    #[test]
+    fn test_add_time_detail_from_pb_v2_and_v1_fallback() {
+        let stats = SnapshotRuntimeStats::new();
+        let v2 = kvrpcpb::TimeDetailV2 {
+            wait_wall_time_ns: 11,
+            process_wall_time_ns: 22,
+            process_suspend_wall_time_ns: 33,
+            kv_read_wall_time_ns: 44,
+            total_rpc_wall_time_ns: 55,
+            ..Default::default()
+        };
+        let v1 = kvrpcpb::TimeDetail {
+            wait_wall_time_ms: 2,
+            process_wall_time_ms: 3,
+            kv_read_wall_time_ms: 4,
+            total_rpc_wall_time_ns: 5_000_000,
+        };
+
+        // When both v2 and v1 are present, v2 wins (client-go MergeFromTimeDetail).
+        stats.add_time_detail_from_pb(Some(&v2), Some(&v1));
+        assert_eq!(
+            stats.time_detail(),
+            TimeDetailSnapshot {
+                process_time: 22,
+                suspend_time: 33,
+                wait_time: 11,
+                kv_read_wall_time: 44,
+                total_rpc_wall_time: 55,
+            }
+        );
+
+        // When v2 is absent, v1 ms fields are converted to ns and suspend_time stays unchanged.
+        stats.add_time_detail_from_pb(None, Some(&v1));
+        assert_eq!(
+            stats.time_detail(),
+            TimeDetailSnapshot {
+                process_time: 3_000_022,
+                suspend_time: 33,
+                wait_time: 2_000_011,
+                kv_read_wall_time: 4_000_044,
+                total_rpc_wall_time: 5_000_055,
+            }
+        );
+
+        // Neither present is a no-op.
+        stats.add_time_detail_from_pb(None, None);
+        assert_eq!(stats.time_detail().process_time, 3_000_022);
+    }
+
+    #[test]
+    fn test_record_snapshot_time_detail_filtering_rules() {
+        use crate::proto::errorpb;
+
+        let make_details = |process_ns: u64| {
+            Some(kvrpcpb::ExecDetailsV2 {
+                time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                    process_wall_time_ns: process_ns,
+                    wait_wall_time_ns: process_ns * 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+
+        let stats = SnapshotRuntimeStats::new();
+
+        // 1. GetResponse normal -> recorded.
+        let get_ok = kvrpcpb::GetResponse {
+            value: b"v".to_vec(),
+            exec_details_v2: make_details(100),
+            ..Default::default()
+        };
+        stats.record_response(&get_ok);
+
+        // 2. GetResponse not_found -> recorded.
+        let get_not_found = kvrpcpb::GetResponse {
+            not_found: true,
+            exec_details_v2: make_details(200),
+            ..Default::default()
+        };
+        stats.record_response(&get_not_found);
+
+        // 3. GetResponse with lock KeyError -> recorded (Go merges before GetError check).
+        let get_locked = kvrpcpb::GetResponse {
+            error: Some(kvrpcpb::KeyError {
+                locked: Some(kvrpcpb::LockInfo::default()),
+                ..Default::default()
+            }),
+            exec_details_v2: make_details(300),
+            ..Default::default()
+        };
+        stats.record_response(&get_locked);
+
+        // 4. GetResponse with region_error -> SKIPPED.
+        let get_region_err = kvrpcpb::GetResponse {
+            region_error: Some(errorpb::Error::default()),
+            exec_details_v2: make_details(9_000),
+            ..Default::default()
+        };
+        stats.record_response(&get_region_err);
+
+        // 5. BatchGetResponse normal -> recorded.
+        let bg_ok = kvrpcpb::BatchGetResponse {
+            pairs: vec![kvrpcpb::KvPair {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+                ..Default::default()
+            }],
+            exec_details_v2: make_details(400),
+            ..Default::default()
+        };
+        stats.record_response(&bg_ok);
+
+        // 6. BatchGetResponse with response-level lock -> recorded.
+        let bg_resp_locked = kvrpcpb::BatchGetResponse {
+            error: Some(kvrpcpb::KeyError {
+                locked: Some(kvrpcpb::LockInfo::default()),
+                ..Default::default()
+            }),
+            exec_details_v2: make_details(500),
+            ..Default::default()
+        };
+        stats.record_response(&bg_resp_locked);
+
+        // 7. BatchGetResponse with per-pair lock -> recorded.
+        let bg_pair_locked = kvrpcpb::BatchGetResponse {
+            pairs: vec![kvrpcpb::KvPair {
+                error: Some(kvrpcpb::KeyError {
+                    locked: Some(kvrpcpb::LockInfo::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            exec_details_v2: make_details(600),
+            ..Default::default()
+        };
+        stats.record_response(&bg_pair_locked);
+
+        // 8. BatchGetResponse with region_error -> SKIPPED.
+        let bg_region_err = kvrpcpb::BatchGetResponse {
+            region_error: Some(errorpb::Error::default()),
+            exec_details_v2: make_details(9_000),
+            ..Default::default()
+        };
+        stats.record_response(&bg_region_err);
+
+        // 9. BatchGetResponse with response-level non-lock KeyError -> SKIPPED.
+        let bg_resp_non_lock_err = kvrpcpb::BatchGetResponse {
+            error: Some(kvrpcpb::KeyError {
+                abort: "boom".to_owned(),
+                ..Default::default()
+            }),
+            exec_details_v2: make_details(9_000),
+            ..Default::default()
+        };
+        stats.record_response(&bg_resp_non_lock_err);
+
+        // 10. BatchGetResponse with per-pair non-lock KeyError -> SKIPPED.
+        let bg_pair_non_lock_err = kvrpcpb::BatchGetResponse {
+            pairs: vec![kvrpcpb::KvPair {
+                error: Some(kvrpcpb::KeyError {
+                    retryable: "retry".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            exec_details_v2: make_details(9_000),
+            ..Default::default()
+        };
+        stats.record_response(&bg_pair_non_lock_err);
+
+        // 11. Other responses (ScanResponse, PrewriteResponse, CommitResponse) -> SKIPPED.
+        let scan_resp = kvrpcpb::ScanResponse::default();
+        stats.record_response(&scan_resp);
+        let prewrite_resp = kvrpcpb::PrewriteResponse {
+            exec_details_v2: make_details(9_000),
+            ..Default::default()
+        };
+        stats.record_response(&prewrite_resp);
+        let commit_resp = kvrpcpb::CommitResponse {
+            exec_details_v2: make_details(9_000),
+            ..Default::default()
+        };
+        stats.record_response(&commit_resp);
+
+        let td = stats.time_detail();
+        assert_eq!(td.process_time, 100 + 200 + 300 + 400 + 500 + 600);
+        assert_eq!(td.wait_time, td.process_time * 2);
     }
 }

@@ -1,5 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use derive_new::new;
 use log::{debug, trace};
 
@@ -144,6 +146,19 @@ impl Snapshot {
     /// Return the currently configured replica-read routing policy.
     pub fn replica_read(&self) -> &ReplicaRead {
         self.transaction.replica_read()
+    }
+
+    // go: client-go txnsnapshot.KVSnapshot.SetRuntimeStats L2
+    /// Attach or clear an opt-in per-snapshot [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
+    /// sink for subsequent `get` and `batch_get` operations (`client-go`
+    /// `KVSnapshot.SetRuntimeStats`, `txnkv/txnsnapshot/snapshot.go:938-946`).
+    pub fn set_runtime_stats(&mut self, stats: Option<Arc<crate::SnapshotRuntimeStats>>) {
+        self.transaction.set_runtime_stats(stats);
+    }
+
+    /// Return the currently attached [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats), if any.
+    pub fn runtime_stats(&self) -> Option<&Arc<crate::SnapshotRuntimeStats>> {
+        self.transaction.runtime_stats()
     }
 
     /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp, inheriting its

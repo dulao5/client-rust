@@ -266,6 +266,7 @@ pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     retry_options: RetryOptions,
     lock_hints: ReadLockHints,
     read_context: OwnedReadContext,
+    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     read_timeout: Option<Duration>,
     point_get_read_timeout: Option<Duration>,
     batch_size: u32,
@@ -316,6 +317,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         timestamp: Timestamp,
         txn_options: &TransactionOptions,
         lock_hints: ReadLockHints,
+        runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
         status: Arc<AtomicU8>,
         range: BoundRange,
         scan_options: ScanOptions,
@@ -376,6 +378,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             retry_options: txn_options.retry_options.clone(),
             lock_hints,
             read_context,
+            runtime_stats,
             read_timeout,
             point_get_read_timeout,
             batch_size,
@@ -410,6 +413,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             txn.timestamp.clone(),
             &txn.options,
             txn.lock_hints.clone(),
+            txn.runtime_stats.clone(),
             status,
             range,
             options,
@@ -427,6 +431,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             txn.timestamp.clone(),
             &txn.options,
             txn.lock_hints.clone(),
+            txn.runtime_stats.clone(),
             txn.status.clone(),
             range,
             options,
@@ -598,6 +603,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             self.lock_hints.clone(),
             self.point_get_read_timeout,
             self.read_context.clone(),
+            self.runtime_stats.clone(),
         )
         .await
     }
