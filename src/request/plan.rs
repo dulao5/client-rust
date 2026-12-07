@@ -317,6 +317,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             .await;
         let result = stats.done(result);
         result.map(|r| {
+            crate::util::exec_details::record_snapshot_time_detail(r.as_ref());
             *r.downcast()
                 .expect("Downcast failed: request and response type mismatch")
         })
@@ -8678,6 +8679,214 @@ mod test {
             details.snapshot().wait_kv_resp_duration >= 8_000_000,
             "expected >= 8ms total wait across 2 x 5ms shards, got {:?}",
             details.snapshot()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_records_get_and_batch_get_time_detail() {
+        #[derive(Clone)]
+        struct TimeDetailKvClient {
+            get_attempts: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl KvClient for TimeDetailKvClient {
+            async fn dispatch(
+                &self,
+                req: &dyn crate::store::Request,
+            ) -> Result<Box<dyn std::any::Any>> {
+                if req.as_any().is::<kvrpcpb::GetRequest>() {
+                    let attempt = self.get_attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Region error attempt must NOT be accumulated into time_detail.
+                        return Ok(Box::new(kvrpcpb::GetResponse {
+                            region_error: Some(errorpb::Error {
+                                not_leader: Some(errorpb::NotLeader {
+                                    region_id: 1,
+                                    leader: None,
+                                }),
+                                ..Default::default()
+                            }),
+                            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                                time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                    process_wall_time_ns: 999_999,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn std::any::Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"val".to_vec(),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                wait_wall_time_ns: 1_000,
+                                process_wall_time_ns: 2_000,
+                                process_suspend_wall_time_ns: 3_000,
+                                kv_read_wall_time_ns: 4_000,
+                                total_rpc_wall_time_ns: 5_000,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>);
+                }
+                if let Some(bg) = req.as_any().downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    let is_first_region = bg.keys.iter().any(|k| k.as_slice() < &b"m"[..]);
+                    let exec_details_v2 = if is_first_region {
+                        Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                wait_wall_time_ns: 100,
+                                process_wall_time_ns: 250,
+                                process_suspend_wall_time_ns: 50,
+                                kv_read_wall_time_ns: 200,
+                                total_rpc_wall_time_ns: 400,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })
+                    } else {
+                        // Exercise v1 fallback on the second concurrent shard.
+                        Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail: Some(kvrpcpb::TimeDetail {
+                                wait_wall_time_ms: 1,
+                                process_wall_time_ms: 2,
+                                kv_read_wall_time_ms: 3,
+                                total_rpc_wall_time_ns: 4_000_000,
+                            }),
+                            ..Default::default()
+                        })
+                    };
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: bg
+                            .keys
+                            .iter()
+                            .map(|k| kvrpcpb::KvPair {
+                                key: k.clone(),
+                                value: b"ok".to_vec(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        exec_details_v2,
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>);
+                }
+                if req.as_any().is::<kvrpcpb::PrewriteRequest>() {
+                    // Non-snapshot response with ExecDetailsV2 must NOT pollute time_detail.
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: 888_888,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn std::any::Any>);
+                }
+                panic!("unexpected request {}", req.label());
+            }
+        }
+
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let pd = PlanCachePdClient::with_kv(
+            vec![
+                multi_peer_region(1, vec![], b"m".to_vec(), 1, &[41]),
+                multi_peer_region(2, b"m".to_vec(), vec![], 1, &[42]),
+            ],
+            TimeDetailKvClient {
+                get_attempts: Arc::clone(&get_attempts),
+            },
+        );
+
+        // 1. Single-region Get with 1 NotLeader retry -> only successful response counted.
+        let get_details = Arc::new(crate::ExecDetails::default());
+        let val = crate::with_exec_details(Arc::clone(&get_details), async {
+            let req = kvrpcpb::GetRequest {
+                key: b"a".to_vec(),
+                version: 100,
+                ..Default::default()
+            };
+            crate::request::PlanBuilder::new(pd.clone(), Keyspace::Disable, req)
+                .retry_multi_region(Backoff::no_jitter_backoff(0, 0, 2))
+                .merge(CollectSingle)
+                .post_process_default()
+                .plan()
+                .execute()
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(val, Some(b"val".to_vec()));
+        assert_eq!(get_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            get_details.snapshot().time_detail,
+            crate::TimeDetailSnapshot {
+                process_time: 2_000,
+                suspend_time: 3_000,
+                wait_time: 1_000,
+                kv_read_wall_time: 4_000,
+                total_rpc_wall_time: 5_000,
+            }
+        );
+
+        // 2. Multi-region BatchGet across 2 concurrent shards (v2 + v1 fallback) -> summed.
+        let bg_details = Arc::new(crate::ExecDetails::default());
+        let pairs = crate::with_exec_details(Arc::clone(&bg_details), async {
+            let req = kvrpcpb::BatchGetRequest {
+                keys: vec![b"a".to_vec(), b"z".to_vec()],
+                version: 100,
+                ..Default::default()
+            };
+            crate::request::PlanBuilder::new(pd.clone(), Keyspace::Disable, req)
+                .retry_multi_region(Backoff::no_backoff())
+                .merge(Collect)
+                .plan()
+                .execute()
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(
+            bg_details.snapshot().time_detail,
+            crate::TimeDetailSnapshot {
+                process_time: 2_000_250,
+                suspend_time: 50,
+                wait_time: 1_000_100,
+                kv_read_wall_time: 3_000_200,
+                total_rpc_wall_time: 4_000_400,
+            }
+        );
+
+        // 3. Non-snapshot PrewriteRequest with ExecDetailsV2 -> time_detail remains zero.
+        let pw_details = Arc::new(crate::ExecDetails::default());
+        crate::with_exec_details(Arc::clone(&pw_details), async {
+            let req = kvrpcpb::PrewriteRequest {
+                mutations: vec![kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::Put as i32,
+                    key: b"a".to_vec(),
+                    value: b"v".to_vec(),
+                    ..Default::default()
+                }],
+                primary_lock: b"a".to_vec(),
+                start_version: 100,
+                lock_ttl: 3000,
+                ..Default::default()
+            };
+            let _ = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+                .retry_multi_region(Backoff::no_backoff())
+                .plan()
+                .execute()
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(
+            pw_details.snapshot().time_detail,
+            crate::TimeDetailSnapshot::default()
         );
     }
 }
