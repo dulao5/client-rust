@@ -199,8 +199,9 @@ impl Backoff {
         Self::log_backoff_step(&step);
         self.record_error(err);
         crate::metrics::backoff(t, step.delay);
+        let bo_guard = crate::util::exec_details::BackoffGuard::new(step.delay);
         tokio::time::sleep(step.delay).await;
-        crate::util::exec_details::record_backoff(step.delay);
+        bo_guard.complete();
         self.log_retry_later(t, err);
     }
 

@@ -14,13 +14,14 @@ use std::time::Instant;
 /// Atomic counters matching `client-go` `util.ExecDetails` (`util/execdetails.go:365-368`).
 ///
 /// Durations are accumulated in nanoseconds (`i64`, matching Go `time.Duration`).
+/// Read values through [`ExecDetails::snapshot`].
 // go: client-go util.ExecDetails L1
 #[derive(Debug, Default)]
 pub struct ExecDetails {
-    pub backoff_count: AtomicI64,
-    pub backoff_duration: AtomicI64,
-    pub wait_kv_resp_duration: AtomicI64,
-    pub wait_pd_resp_duration: AtomicI64,
+    pub(crate) backoff_count: AtomicI64,
+    pub(crate) backoff_duration: AtomicI64,
+    pub(crate) wait_kv_resp_duration: AtomicI64,
+    pub(crate) wait_pd_resp_duration: AtomicI64,
 }
 
 /// Plain snapshot of [`ExecDetails`] counters.
@@ -91,11 +92,37 @@ pub fn current_exec_details() -> Option<Arc<ExecDetails>> {
     EXEC_DETAILS.try_with(Arc::clone).ok()
 }
 
-/// Records `delay` and increments `backoff_count` in the current task-local [`ExecDetails`]
-/// (`config/retry/backoff.go:213-218`).
+/// RAII drop guard recording backoff sleep duration and count even when the sleep future is
+/// cancelled mid-sleep (`config/retry/backoff.go:213-218`).
+///
+/// Call [`BackoffGuard::complete`] once the sleep finishes normally to record the planned
+/// sleep duration; if dropped earlier (e.g., on query kill or timeout), `Drop` records the
+/// actual elapsed wait clamped to `planned_delay`.
 // go: client-go retry.Backoffer.BackoffWithCfgAndMaxSleep L2
-pub(crate) fn record_backoff(delay: Duration) {
-    let _ = EXEC_DETAILS.try_with(|d| d.add_backoff(delay));
+pub(crate) struct BackoffGuard {
+    inner: Option<(Arc<ExecDetails>, Instant, Duration)>,
+}
+
+impl BackoffGuard {
+    pub(crate) fn new(planned_delay: Duration) -> Self {
+        Self {
+            inner: current_exec_details().map(|d| (d, Instant::now(), planned_delay)),
+        }
+    }
+
+    pub(crate) fn complete(mut self) {
+        if let Some((d, _, planned_delay)) = self.inner.take() {
+            d.add_backoff(planned_delay);
+        }
+    }
+}
+
+impl Drop for BackoffGuard {
+    fn drop(&mut self) {
+        if let Some((d, start, planned_delay)) = self.inner.take() {
+            d.add_backoff(start.elapsed().min(planned_delay));
+        }
+    }
 }
 
 /// RAII drop guard recording TiKV RPC wait time even on error or future cancellation
@@ -160,15 +187,15 @@ mod tests {
                 let _g = KvWaitGuard::new();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            record_backoff(Duration::from_millis(12));
+            BackoffGuard::new(Duration::from_millis(12)).complete();
         }));
         let h2 = tokio::spawn(with_exec_details(Arc::clone(&d2), async {
             {
                 let _g = PdWaitGuard::new();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            record_backoff(Duration::from_millis(7));
-            record_backoff(Duration::from_millis(3));
+            BackoffGuard::new(Duration::from_millis(7)).complete();
+            BackoffGuard::new(Duration::from_millis(3)).complete();
         }));
         h1.await.unwrap();
         h2.await.unwrap();
@@ -192,11 +219,17 @@ mod tests {
         let fut = with_exec_details(Arc::clone(&d), async {
             let _kv = KvWaitGuard::new();
             let _pd = PdWaitGuard::new();
+            let _bo = BackoffGuard::new(Duration::from_secs(60));
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
         let _ = tokio::time::timeout(Duration::from_millis(10), fut).await;
         let snap = d.snapshot();
         assert!(snap.wait_kv_resp_duration >= 5_000_000, "got {snap:?}");
         assert!(snap.wait_pd_resp_duration >= 5_000_000, "got {snap:?}");
+        assert_eq!(snap.backoff_count, 1, "got {snap:?}");
+        assert!(
+            snap.backoff_duration >= 5_000_000 && snap.backoff_duration < 5_000_000_000,
+            "got {snap:?}"
+        );
     }
 }

@@ -355,7 +355,9 @@ impl RetryClientTrait for RetryClient<Cluster> {
         contain_all_key_range: bool,
         need_buckets: bool,
     ) -> Result<Vec<RegionWithLeader>> {
-        let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
+        // Deliberately not wrapped in `PdWaitGuard`: client-go's `InterceptedPDClient` does not
+        // override `BatchScanRegions`, so only the `scan_regions` fallback counts toward
+        // `WaitPDRespDuration`.
         let stats = pd_stats("batch_scan_regions");
         let start = Instant::now();
         let result = async {
@@ -2025,6 +2027,35 @@ mod test {
             }
         }
 
+        struct BatchScanRegionsSvc;
+        impl UnaryService<pdpb::BatchScanRegionsRequest> for BatchScanRegionsSvc {
+            type Response = pdpb::BatchScanRegionsResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(
+                &mut self,
+                _req: tonic::Request<pdpb::BatchScanRegionsRequest>,
+            ) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::BatchScanRegionsResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 77,
+                        ..Default::default()
+                    }),
+                    regions: vec![pdpb::Region {
+                        region: Some(metapb::Region {
+                            id: 1,
+                            start_key: Vec::new(),
+                            end_key: Vec::new(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                })))
+            }
+        }
+
         struct GetStoreSvc(Arc<AtomicUsize>);
         impl UnaryService<pdpb::GetStoreRequest> for GetStoreSvc {
             type Response = pdpb::GetStoreResponse;
@@ -2170,6 +2201,11 @@ mod test {
                             tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
                         Ok(grpc.unary(LargeScanRegionsSvc, req).await)
                     }),
+                    "/pdpb.PD/BatchScanRegions" => Box::pin(async move {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        Ok(grpc.unary(BatchScanRegionsSvc, req).await)
+                    }),
                     "/pdpb.PD/GetRegion" => Box::pin(async move {
                         let mut grpc =
                             tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
@@ -2306,7 +2342,8 @@ mod test {
         );
 
         // 6. Intercepted PD RPCs (get_store, scan_regions) record WaitPDRespDuration in the
-        // scoped ExecDetails, while non-intercepted calls (update_safepoint) do not.
+        // scoped ExecDetails, while non-intercepted calls (update_safepoint, batch_scan_regions)
+        // do not (matching client-go's `InterceptedPDClient`).
         let pd_details = Arc::new(crate::ExecDetails::default());
         crate::with_exec_details(Arc::clone(&pd_details), async {
             assert_eq!(client.clone().get_store(1).await.unwrap().unwrap().id, 1);
@@ -2328,6 +2365,20 @@ mod test {
         let non_intercepted = Arc::new(crate::ExecDetails::default());
         crate::with_exec_details(Arc::clone(&non_intercepted), async {
             assert_eq!(client.clone().update_safepoint(0).await.unwrap(), 2500);
+            let regions = client
+                .clone()
+                .batch_scan_regions(
+                    vec![pdpb::KeyRange {
+                        start_key: Vec::new(),
+                        end_key: Vec::new(),
+                    }],
+                    10,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(regions.len(), 1);
         })
         .await;
         assert_eq!(non_intercepted.snapshot().wait_pd_resp_duration, 0);

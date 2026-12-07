@@ -250,6 +250,8 @@ impl KvRpcClient {
 impl KvClient for KvRpcClient {
     // go: client-go client.RPCClient.sendRequest L3
     async fn dispatch(&self, request: &dyn Request) -> Result<Box<dyn Any>> {
+        // `KvRpcClient` is already connected before `dispatch` runs, so this window excludes
+        // connection dialing just like client-go `sendRequest` (`internal/client/client.go:597`).
         let _kv_wait = crate::util::exec_details::KvWaitGuard::new();
         if let Some(batch) = &self.batch {
             if let Some((cmd, timeout)) = request.encoded_batch_cmd(request.default_timeout()) {
