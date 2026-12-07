@@ -122,6 +122,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     lock_hints: ReadLockHints,
     /// Optional pre-commit schema-validity hook (`client-go` `KVTxn.schemaLeaseChecker`).
     schema_validator: Option<SchemaValidator>,
+    /// Optional per-snapshot opt-in runtime stats sink (`client-go` `KVSnapshot.SetRuntimeStats`).
+    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
@@ -171,6 +173,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             start_instant: std::time::Instant::now(),
             lock_hints: ReadLockHints::new(timestamp_version),
             schema_validator: None,
+            runtime_stats: None,
         }
     }
 
@@ -225,6 +228,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
         let read_ctx = OwnedReadContext::from_options(&self.options);
+        let runtime_stats = self.runtime_stats.clone();
 
         // client-go `KVSnapshot.get` (txnsnapshot/snapshot.go:786): ForRead through the
         // snapshot's `ClientHelper`.
@@ -239,6 +243,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     hints,
                     read_timeout,
                     read_ctx,
+                    runtime_stats,
                 )
             })
             .await
@@ -371,6 +376,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
         let read_ctx = OwnedReadContext::from_options(&self.options);
+        let runtime_stats = self.runtime_stats.clone();
 
         // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
         // through the snapshot's `ClientHelper`.
@@ -385,6 +391,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     // `tikv_client_read_timeout`, per region (snapshot.go:631).
                     .read_timeout(read_timeout, true)
                     .replica_read(read_ctx.replica_read.clone())
+                    .snapshot_runtime_stats(runtime_stats)
                     // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
                     .resolve_lock_for_read(
                         timestamp,
@@ -926,6 +933,19 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Return the currently configured replica-read routing policy.
     pub fn replica_read(&self) -> &ReplicaRead {
         &self.options.replica_read
+    }
+
+    // go: client-go txnsnapshot.KVSnapshot.SetRuntimeStats L2
+    /// Attach or clear an opt-in per-snapshot [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
+    /// sink for subsequent `get` and `batch_get` operations (`client-go`
+    /// `KVSnapshot.SetRuntimeStats`, `txnkv/txnsnapshot/snapshot.go:938-946`).
+    pub fn set_runtime_stats(&mut self, stats: Option<Arc<crate::SnapshotRuntimeStats>>) {
+        self.runtime_stats = stats;
+    }
+
+    /// Return the currently attached [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats), if any.
+    pub fn runtime_stats(&self) -> Option<&Arc<crate::SnapshotRuntimeStats>> {
+        self.runtime_stats.as_ref()
     }
 
     // go: client-go transaction.sendTxnHeartBeat L3
@@ -1527,6 +1547,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
     hints: ReadLockHints,
     read_timeout: Option<Duration>,
     read_ctx: OwnedReadContext,
+    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
 ) -> Result<Option<Value>> {
     if timestamp.version() == u64::MAX {
         return get_at_max_ts(
@@ -1537,6 +1558,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
             hints,
             read_timeout,
             read_ctx,
+            runtime_stats,
         )
         .await;
     }
@@ -1547,6 +1569,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         // `tikv_client_read_timeout` (snapshot.go:845).
         .read_timeout(read_timeout, false)
         .replica_read(read_ctx.replica_read)
+        .snapshot_runtime_stats(runtime_stats)
         // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
         .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
         // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
@@ -1561,6 +1584,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
     plan.execute().await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_at_max_ts<PdC: PdClient>(
     rpc: Arc<PdC>,
     keyspace: Keyspace,
@@ -1569,6 +1593,7 @@ async fn get_at_max_ts<PdC: PdClient>(
     hints: ReadLockHints,
     read_timeout: Option<Duration>,
     mut read_ctx: OwnedReadContext,
+    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
 ) -> Result<Option<Value>> {
     let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
     let mut first_lock: Option<u64> = None;
@@ -1588,6 +1613,7 @@ async fn get_at_max_ts<PdC: PdClient>(
             .read_lock_hints(hints.clone())
             .read_timeout(read_timeout.take(), false)
             .replica_read(read_ctx.replica_read.clone())
+            .snapshot_runtime_stats(runtime_stats.clone())
             .resolve_lock(
                 Timestamp::from_version(u64::MAX),
                 Backoff::no_backoff(),
@@ -6358,5 +6384,112 @@ mod tests {
                 "is_pess={is_pess} expected {expect_batch_rb} BatchRollback RPCs"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_runtime_stats_opt_in_and_isolation() {
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if let Some(get) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                    let process_ns = if get.version == u64::MAX { 700 } else { 300 };
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"val".to_vec(),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: process_ns,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: bg
+                            .keys
+                            .iter()
+                            .map(|k| kvrpcpb::KvPair {
+                                key: k.clone(),
+                                value: b"ok".to_vec(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: 1_100,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in test_snapshot_runtime_stats_opt_in_and_isolation");
+            },
+        )));
+
+        let ro_opts = TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(crate::RetryOptions::none())
+            .drop_check(super::CheckLevel::None);
+
+        let stats_a = Arc::new(crate::SnapshotRuntimeStats::new());
+        let stats_b = Arc::new(crate::SnapshotRuntimeStats::new());
+
+        let mut txn_a = Transaction::new(
+            Timestamp::from_version(10),
+            pd.clone(),
+            ro_opts.clone(),
+            Keyspace::Disable,
+        );
+        txn_a.set_runtime_stats(Some(Arc::clone(&stats_a)));
+
+        let mut txn_max = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            pd.clone(),
+            ro_opts.clone(),
+            Keyspace::Disable,
+        );
+        txn_max.set_runtime_stats(Some(Arc::clone(&stats_b)));
+
+        let mut txn_off =
+            Transaction::new(Timestamp::from_version(10), pd, ro_opts, Keyspace::Disable);
+        assert!(txn_off.runtime_stats().is_none());
+
+        // Run all three inside the same task-local ExecDetails scope: stats stay strictly per-txn.
+        let exec_details = Arc::new(crate::ExecDetails::default());
+        crate::with_exec_details(Arc::clone(&exec_details), async {
+            assert_eq!(
+                txn_a.get(b"k1".to_vec()).await.unwrap(),
+                Some(b"val".to_vec())
+            );
+            let pairs: Vec<_> = txn_a
+                .batch_get(vec![b"k2".to_vec(), b"k3".to_vec()])
+                .await
+                .unwrap()
+                .collect();
+            assert_eq!(pairs.len(), 2);
+
+            assert_eq!(
+                txn_max.get(b"k1".to_vec()).await.unwrap(),
+                Some(b"val".to_vec())
+            );
+            assert_eq!(
+                txn_off.get(b"k1".to_vec()).await.unwrap(),
+                Some(b"val".to_vec())
+            );
+
+            // Clearing runtime_stats stops further recording into `stats_a`.
+            txn_a.set_runtime_stats(None);
+            assert_eq!(
+                txn_a.get(b"k4".to_vec()).await.unwrap(),
+                Some(b"val".to_vec())
+            );
+        })
+        .await;
+
+        assert_eq!(stats_a.time_detail().process_time, 300 + 1_100);
+        assert_eq!(stats_b.time_detail().process_time, 700);
     }
 }

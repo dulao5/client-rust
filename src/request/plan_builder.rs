@@ -73,9 +73,21 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 lock_hints: None,
                 read_timeout: None,
                 replica_read: ReplicaRead::leader(),
+                snapshot_runtime_stats: None,
             },
             phantom: PhantomData,
         }
+    }
+
+    /// Attach a per-snapshot opt-in [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
+    /// accumulator (`client-go` `KVSnapshot.SetRuntimeStats`). When `None`, responses record
+    /// nothing.
+    pub fn snapshot_runtime_stats(
+        mut self,
+        stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    ) -> Self {
+        self.plan.snapshot_runtime_stats = stats;
+        self
     }
 
     /// Configure replica-read routing (`Leader`, `Follower`, `Mixed`, `PreferLeader`, and

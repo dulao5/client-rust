@@ -217,4 +217,6 @@ pub use crate::util::exec_details::ExecDetails;
 #[doc(inline)]
 pub use crate::util::exec_details::ExecDetailsSnapshot;
 #[doc(inline)]
+pub use crate::util::exec_details::SnapshotRuntimeStats;
+#[doc(inline)]
 pub use crate::util::exec_details::TimeDetailSnapshot;
