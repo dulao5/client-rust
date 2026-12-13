@@ -65,6 +65,7 @@ impl Request for CoprocessorRpc {
         });
         crate::metrics::rpc(
             crate::metrics::CmdType::Cop,
+            self.inner.context.as_ref(),
             crate::store::context_store_id(self.inner.context.as_ref()),
             start.elapsed(),
             wall_ns,
@@ -164,6 +165,7 @@ impl Request for CoprocessorRpc {
         });
         crate::metrics::rpc(
             crate::metrics::CmdType::Cop,
+            self.inner.context.as_ref(),
             crate::store::context_store_id(self.inner.context.as_ref()),
             elapsed,
             wall_ns,

@@ -256,6 +256,7 @@ macro_rules! impl_request {
                 });
                 crate::metrics::rpc(
                     crate::metrics::CmdType::$cmd,
+                    self.context.as_ref(),
                     context_store_id(self.context.as_ref()),
                     elapsed,
                     wall_ns,
@@ -288,6 +289,7 @@ macro_rules! impl_request {
                 });
                 crate::metrics::rpc(
                     crate::metrics::CmdType::$cmd,
+                    self.context.as_ref(),
                     context_store_id(self.context.as_ref()),
                     elapsed,
                     wall_ns,
@@ -317,6 +319,7 @@ macro_rules! impl_request {
                 });
                 crate::metrics::rpc(
                     crate::metrics::CmdType::$cmd,
+                    self.context.as_ref(),
                     context_store_id(self.context.as_ref()),
                     start.elapsed(),
                     wall_ns,
@@ -590,7 +593,20 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
         req.set_timeout(timeout);
         let start = std::time::Instant::now();
         let result = client.clone().get_store_safe_ts(req).await;
-        crate::metrics::rpc(crate::metrics::CmdType::StoreSafeTs, 0, start.elapsed(), 0);
+        // client-go sends `StoreSafeTS` from the safe-ts updater, whose context is
+        // `WithInternalSourceType(ctx, InternalTxnGC)`, so its `Context.RequestSource` is
+        // `internal_gc` (`tikv/kv.go:716`, `:779`).
+        let ctx = kvrpcpb::Context {
+            request_source: "internal_gc".to_owned(),
+            ..Default::default()
+        };
+        crate::metrics::rpc(
+            crate::metrics::CmdType::StoreSafeTs,
+            Some(&ctx),
+            0,
+            start.elapsed(),
+            0,
+        );
         result
             .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
             .map_err(Error::from)

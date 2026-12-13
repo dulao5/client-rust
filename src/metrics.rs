@@ -18,10 +18,17 @@
 //! Recording on the request path touches only pre-resolved children (no label hashing or
 //! locks): per store a fixed table of per-command histograms, created on first use.
 
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::time::Duration;
 
+use prometheus::core::Collector;
+use prometheus::core::Desc;
 use prometheus::exponential_buckets;
 use prometheus::Gauge;
 use prometheus::GaugeVec;
@@ -33,6 +40,7 @@ use prometheus::IntCounterVec;
 use prometheus::Opts;
 
 use crate::proto::errorpb;
+use crate::proto::kvrpcpb;
 
 const ENABLED: bool = cfg!(feature = "client-go-metrics");
 
@@ -172,6 +180,186 @@ static RPC_NET_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     )
 });
 
+// go: client-go metrics.initMetrics L3
+/// client-go `TiKVSendReqBySourceSummary` (`tidb_tikvclient_source_request_seconds`): a summary
+/// vector without objectives, so a scrape shows only `_sum` and `_count` per child. The
+/// `prometheus` crate has no summary type, so [`SourceSummary`] keeps the children and reports
+/// them as a summary family.
+static SOURCE_REQUEST_SECONDS: LazyLock<SourceSummary> = LazyLock::new(|| {
+    let s = SourceSummary::new();
+    let _ = prometheus::register(Box::new(s.clone()));
+    s
+});
+
+/// Children of `tidb_tikvclient_source_request_seconds` for one store and one request source,
+/// indexed by [`SourceSummary::slot`] (command, stale read, internal).
+type SourceChildren = [OnceLock<SummaryChild>; CMD_COUNT * 4];
+
+/// store id -> request source -> children (client-go `storeMetrics.rpcSrcLatSum`).
+type SourceTable = HashMap<u64, HashMap<String, Arc<SourceChildren>>>;
+
+/// `_count` and `_sum` of one summary child.
+struct SummaryChild {
+    cmd: CmdType,
+    stale: bool,
+    internal: bool,
+    count: AtomicU64,
+    sum_bits: AtomicU64,
+}
+
+impl SummaryChild {
+    fn new(cmd: CmdType, stale: bool, internal: bool) -> SummaryChild {
+        SummaryChild {
+            cmd,
+            stale,
+            internal,
+            count: AtomicU64::new(0),
+            sum_bits: AtomicU64::new(0f64.to_bits()),
+        }
+    }
+
+    fn observe(&self, v: f64) {
+        let mut cur = self.sum_bits.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(cur) + v).to_bits();
+            match self.sum_bits.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct SourceSummary {
+    desc: Arc<Desc>,
+    children: Arc<RwLock<SourceTable>>,
+}
+
+impl SourceSummary {
+    const NAME: &'static str = "tidb_tikvclient_source_request_seconds";
+    const HELP: &'static str = "Summary of sending request with multi dimensions.";
+
+    fn new() -> SourceSummary {
+        let labels = ["type", "store", "stale_read", "scope", "source"];
+        SourceSummary {
+            desc: Arc::new(
+                Desc::new(
+                    Self::NAME.to_owned(),
+                    Self::HELP.to_owned(),
+                    labels.iter().map(|l| (*l).to_owned()).collect(),
+                    HashMap::new(),
+                )
+                .expect("valid metric"),
+            ),
+            children: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    // go: client-go client.deriveRPCMetrics L2
+    /// The children of a new (store, source): client-go creates `Get`, `Cop` and `BatchGet`
+    /// (not stale, not internal) at once, so they show up at 0 beside the first request.
+    fn new_source_children() -> Arc<SourceChildren> {
+        let children: Arc<SourceChildren> = Arc::new([const { OnceLock::new() }; CMD_COUNT * 4]);
+        for cmd in [CmdType::Get, CmdType::Cop, CmdType::BatchGet] {
+            children[Self::slot(cmd, false, false)]
+                .get_or_init(|| SummaryChild::new(cmd, false, false));
+        }
+        children
+    }
+
+    fn slot(cmd: CmdType, stale: bool, internal: bool) -> usize {
+        cmd as usize * 4 + usize::from(stale) * 2 + usize::from(internal)
+    }
+
+    // go: client-go client.storeMetrics.updateRPCMetrics L3
+    fn observe(&self, store_id: u64, source: &str, cmd: CmdType, stale: bool, seconds: f64) {
+        let internal = is_internal_request(source);
+        let found = self
+            .children
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&store_id)
+            .and_then(|by_source| by_source.get(source))
+            .cloned();
+        let children = match found {
+            Some(c) => c,
+            None => self
+                .children
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(store_id)
+                .or_default()
+                .entry(source.to_owned())
+                .or_insert_with(Self::new_source_children)
+                .clone(),
+        };
+        children[Self::slot(cmd, stale, internal)]
+            .get_or_init(|| SummaryChild::new(cmd, stale, internal))
+            .observe(seconds);
+    }
+}
+
+impl Collector for SourceSummary {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.desc]
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        use prometheus::proto;
+        fn pair(name: &str, value: &str) -> proto::LabelPair {
+            let mut p = proto::LabelPair::default();
+            p.set_name(name.to_owned());
+            p.set_value(value.to_owned());
+            p
+        }
+        let mut mf = proto::MetricFamily::default();
+        mf.set_name(Self::NAME.to_owned());
+        mf.set_help(Self::HELP.to_owned());
+        mf.set_field_type(proto::MetricType::SUMMARY);
+        let children = self.children.read().unwrap_or_else(|e| e.into_inner());
+        for (store_id, by_source) in children.iter() {
+            let store = store_id.to_string();
+            for (source, slots) in by_source.iter() {
+                for child in slots.iter().filter_map(OnceLock::get) {
+                    let mut summary = proto::Summary::default();
+                    summary.set_sample_count(child.count.load(Ordering::Relaxed));
+                    summary.set_sample_sum(f64::from_bits(child.sum_bits.load(Ordering::Relaxed)));
+                    let mut m = proto::Metric::default();
+                    // Label pairs sorted by name, as `prometheus` vectors emit them.
+                    let labels = vec![
+                        pair("scope", if child.internal { "true" } else { "false" }),
+                        pair("source", source),
+                        pair("stale_read", if child.stale { "true" } else { "false" }),
+                        pair("store", &store),
+                        pair("type", child.cmd.as_str()),
+                    ];
+                    // `prometheus` builds `Metric.label` as a `Vec` without its `protobuf` feature
+                    // and as a `RepeatedField` with it (the default `push` feature enables it).
+                    #[allow(clippy::useless_conversion)]
+                    m.set_label(labels.into());
+                    m.set_summary(summary);
+                    mf.mut_metric().push(m);
+                }
+            }
+        }
+        vec![mf]
+    }
+}
+
+// go: client-go util.IsInternalRequest L2
+/// A request is internal when its source starts with `internal` (client-go
+/// `util.InternalRequestPrefix`).
+fn is_internal_request(source: &str) -> bool {
+    source.starts_with("internal")
+}
+
 /// client-go `storeMetrics`: the children of one store. No request here is stale or internal
 /// (`stale_read="false"`, `scope="false"`).
 struct StoreMetrics {
@@ -217,10 +405,26 @@ static STORES: [OnceLock<StoreMetrics>; CACHED_STORES] = [const { OnceLock::new(
 /// One TiKV RPC finished after `elapsed` (client-go `RPCClient.sendRequest` →
 /// `storeMetrics.updateRPCMetrics`): `request_seconds`, and `rpc_net_latency_seconds` =
 /// `elapsed` minus TiKV's `total_rpc_wall_time_ns` when the response reports it.
-pub(crate) fn rpc(cmd: CmdType, store_id: u64, elapsed: Duration, tikv_wall_ns: u64) {
+///
+/// It also records `source_request_seconds` under the request's `Context.request_source` and
+/// `stale_read`, as client-go does from the same request.
+pub(crate) fn rpc(
+    cmd: CmdType,
+    ctx: Option<&kvrpcpb::Context>,
+    store_id: u64,
+    elapsed: Duration,
+    tikv_wall_ns: u64,
+) {
     if !ENABLED {
         return;
     }
+    SOURCE_REQUEST_SECONDS.observe(
+        store_id,
+        ctx.map_or("", |c| c.request_source.as_str()),
+        cmd,
+        ctx.is_some_and(|c| c.stale_read),
+        elapsed.as_secs_f64(),
+    );
     let net =
         (tikv_wall_ns > 0).then(|| elapsed.saturating_sub(Duration::from_nanos(tikv_wall_ns)));
     match STORES.get(store_id as usize) {
@@ -1099,6 +1303,8 @@ pub fn register() {
     }
     LazyLock::force(&REQUEST_SECONDS);
     LazyLock::force(&RPC_NET_LATENCY);
+    // No child at start-up: client-go creates one per request source on its first RPC.
+    LazyLock::force(&SOURCE_REQUEST_SECONDS);
     LazyLock::force(&REGION_ERR);
     LazyLock::force(&BATCH_PENDING_REQUESTS);
     LazyLock::force(&BATCH_REQUESTS);
@@ -1315,6 +1521,90 @@ mod tests {
 
     #[cfg(feature = "client-go-metrics")]
     #[test]
+    fn source_request_seconds_is_a_summary_per_request_source() {
+        use prometheus::Encoder;
+        register();
+        // A store id no other test uses, so the children below are this test's alone.
+        let store = 4_242_u64;
+        let ctx = |source: &str, stale: bool| kvrpcpb::Context {
+            request_source: source.to_owned(),
+            stale_read: stale,
+            ..Default::default()
+        };
+        let ms = Duration::from_millis;
+        rpc(
+            CmdType::Get,
+            Some(&ctx("external_Select", false)),
+            store,
+            ms(10),
+            0,
+        );
+        rpc(
+            CmdType::Get,
+            Some(&ctx("external_Select", false)),
+            store,
+            ms(30),
+            0,
+        );
+        rpc(
+            CmdType::Cop,
+            Some(&ctx("internal_stats", true)),
+            store,
+            ms(5),
+            0,
+        );
+
+        let families = prometheus::gather();
+        let f = families
+            .iter()
+            .find(|f| f.get_name() == "tidb_tikvclient_source_request_seconds")
+            .expect("family exposed after an RPC");
+        assert_eq!(f.get_field_type(), prometheus::proto::MetricType::SUMMARY);
+
+        let mut text = Vec::new();
+        prometheus::TextEncoder::new()
+            .encode(std::slice::from_ref(f), &mut text)
+            .unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("# TYPE tidb_tikvclient_source_request_seconds summary"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tidb_tikvclient_source_request_seconds_count{scope=\"false\",source=\"external_Select\",stale_read=\"false\",store=\"4242\",type=\"Get\"} 2"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tidb_tikvclient_source_request_seconds_sum{scope=\"false\",source=\"external_Select\",stale_read=\"false\",store=\"4242\",type=\"Get\"} 0.04"
+            ),
+            "{text}"
+        );
+        // The first request of a source also creates client-go's three static children at 0
+        // (`deriveRPCMetrics`), whatever the source.
+        for (source, cmd) in [
+            ("external_Select", "BatchGet"),
+            ("external_Select", "Cop"),
+            ("internal_stats", "Get"),
+        ] {
+            let line = format!(
+                "tidb_tikvclient_source_request_seconds_count{{scope=\"false\",source=\"{source}\",stale_read=\"false\",store=\"4242\",type=\"{cmd}\"}} 0"
+            );
+            assert!(text.contains(&line), "{line} missing in {text}");
+        }
+        // An `internal` source is labelled `scope="true"` (client-go `IsInternalRequest`).
+        assert!(
+            text.contains(
+                "tidb_tikvclient_source_request_seconds_count{scope=\"true\",source=\"internal_stats\",stale_read=\"true\",store=\"4242\",type=\"Cop\"} 1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    #[test]
     fn replica_selector_failure_family_appears_only_after_a_failure() {
         register();
         let family = || {
@@ -1336,10 +1626,16 @@ mod tests {
     #[test]
     fn records_under_client_go_names() {
         register();
-        rpc(CmdType::Get, 1, Duration::from_micros(300), 100_000);
-        rpc(CmdType::Cop, 5000, Duration::from_millis(2), 0);
-        rpc(CmdType::MvccGetByKey, 2, Duration::from_micros(250), 0);
-        rpc(CmdType::StoreSafeTs, 3, Duration::from_micros(150), 0);
+        rpc(CmdType::Get, None, 1, Duration::from_micros(300), 100_000);
+        rpc(CmdType::Cop, None, 5000, Duration::from_millis(2), 0);
+        rpc(
+            CmdType::MvccGetByKey,
+            None,
+            2,
+            Duration::from_micros(250),
+            0,
+        );
+        rpc(CmdType::StoreSafeTs, None, 3, Duration::from_micros(150), 0);
         validate_read_ts_from_pd();
         low_resolution_tso_update_interval(Duration::from_secs(2));
         safe_ts_update("success", 3);
