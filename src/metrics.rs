@@ -1149,6 +1149,7 @@ mod tests {
         assert_eq!(f.get_metric()[0].get_counter().get_value(), 1.0);
     }
 
+    #[cfg(feature = "client-go-metrics")]
     #[test]
     fn records_under_client_go_names() {
         register();
