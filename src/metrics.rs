@@ -333,16 +333,17 @@ impl Collector for SourceSummary {
                     summary.set_sample_sum(f64::from_bits(child.sum_bits.load(Ordering::Relaxed)));
                     let mut m = proto::Metric::default();
                     // Label pairs sorted by name, as `prometheus` vectors emit them.
-                    m.set_label(
-                        vec![
-                            pair("scope", if child.internal { "true" } else { "false" }),
-                            pair("source", source),
-                            pair("stale_read", if child.stale { "true" } else { "false" }),
-                            pair("store", &store),
-                            pair("type", child.cmd.as_str()),
-                        ]
-                        .into(),
-                    );
+                    let labels = vec![
+                        pair("scope", if child.internal { "true" } else { "false" }),
+                        pair("source", source),
+                        pair("stale_read", if child.stale { "true" } else { "false" }),
+                        pair("store", &store),
+                        pair("type", child.cmd.as_str()),
+                    ];
+                    // `prometheus` builds `Metric.label` as a `Vec` without its `protobuf` feature
+                    // and as a `RepeatedField` with it (the default `push` feature enables it).
+                    #[allow(clippy::useless_conversion)]
+                    m.set_label(labels.into());
                     m.set_summary(summary);
                     mf.mut_metric().push(m);
                 }
