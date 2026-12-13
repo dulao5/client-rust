@@ -593,9 +593,16 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
         req.set_timeout(timeout);
         let start = std::time::Instant::now();
         let result = client.clone().get_store_safe_ts(req).await;
+        // client-go sends `StoreSafeTS` from the safe-ts updater, whose context is
+        // `WithInternalSourceType(ctx, InternalTxnGC)`, so its `Context.RequestSource` is
+        // `internal_gc` (`tikv/kv.go:716`, `:779`).
+        let ctx = kvrpcpb::Context {
+            request_source: "internal_gc".to_owned(),
+            ..Default::default()
+        };
         crate::metrics::rpc(
             crate::metrics::CmdType::StoreSafeTs,
-            None,
+            Some(&ctx),
             0,
             start.elapsed(),
             0,

@@ -208,6 +208,16 @@ struct SummaryChild {
 }
 
 impl SummaryChild {
+    fn new(cmd: CmdType, stale: bool, internal: bool) -> SummaryChild {
+        SummaryChild {
+            cmd,
+            stale,
+            internal,
+            count: AtomicU64::new(0),
+            sum_bits: AtomicU64::new(0f64.to_bits()),
+        }
+    }
+
     fn observe(&self, v: f64) {
         let mut cur = self.sum_bits.load(Ordering::Relaxed);
         loop {
@@ -252,6 +262,18 @@ impl SourceSummary {
         }
     }
 
+    // go: client-go client.deriveRPCMetrics L2
+    /// The children of a new (store, source): client-go creates `Get`, `Cop` and `BatchGet`
+    /// (not stale, not internal) at once, so they show up at 0 beside the first request.
+    fn new_source_children() -> Arc<SourceChildren> {
+        let children: Arc<SourceChildren> = Arc::new([const { OnceLock::new() }; CMD_COUNT * 4]);
+        for cmd in [CmdType::Get, CmdType::Cop, CmdType::BatchGet] {
+            children[Self::slot(cmd, false, false)]
+                .get_or_init(|| SummaryChild::new(cmd, false, false));
+        }
+        children
+    }
+
     fn slot(cmd: CmdType, stale: bool, internal: bool) -> usize {
         cmd as usize * 4 + usize::from(stale) * 2 + usize::from(internal)
     }
@@ -275,17 +297,11 @@ impl SourceSummary {
                 .entry(store_id)
                 .or_default()
                 .entry(source.to_owned())
-                .or_insert_with(|| Arc::new([const { OnceLock::new() }; CMD_COUNT * 4]))
+                .or_insert_with(Self::new_source_children)
                 .clone(),
         };
         children[Self::slot(cmd, stale, internal)]
-            .get_or_init(|| SummaryChild {
-                cmd,
-                stale,
-                internal,
-                count: AtomicU64::new(0),
-                sum_bits: AtomicU64::new(0f64.to_bits()),
-            })
+            .get_or_init(|| SummaryChild::new(cmd, stale, internal))
             .observe(seconds);
     }
 }
@@ -1382,6 +1398,18 @@ mod tests {
             ),
             "{text}"
         );
+        // The first request of a source also creates client-go's three static children at 0
+        // (`deriveRPCMetrics`), whatever the source.
+        for (source, cmd) in [
+            ("external_Select", "BatchGet"),
+            ("external_Select", "Cop"),
+            ("internal_stats", "Get"),
+        ] {
+            let line = format!(
+                "tidb_tikvclient_source_request_seconds_count{{scope=\"false\",source=\"{source}\",stale_read=\"false\",store=\"4242\",type=\"{cmd}\"}} 0"
+            );
+            assert!(text.contains(&line), "{line} missing in {text}");
+        }
         // An `internal` source is labelled `scope="true"` (client-go `IsInternalRequest`).
         assert!(
             text.contains(
