@@ -319,6 +319,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             .await;
         let result = stats.done(result);
         result.map(|r| {
+            crate::metrics::snapshot_read_sli(r.as_ref());
             if let Some(runtime_stats) = &self.snapshot_runtime_stats {
                 runtime_stats.record_response(r.as_ref());
             }
