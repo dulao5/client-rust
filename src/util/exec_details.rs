@@ -170,38 +170,48 @@ impl SnapshotRuntimeStats {
     /// - Other KV responses are ignored.
     // go: client-go txnsnapshot.KVSnapshot.mergeExecDetail L2
     pub(crate) fn record_response(&self, resp: &dyn Any) {
-        let details = if let Some(get) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
-            if get.region_error.is_some() {
-                return;
-            }
-            get.exec_details_v2.as_ref()
-        } else if let Some(batch) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
-            if batch.region_error.is_some() {
-                return;
-            }
-            if let Some(err) = batch.error.as_ref() {
-                if err.locked.is_none() {
-                    return;
-                }
-            } else if batch
-                .pairs
-                .iter()
-                .any(|p| p.error.as_ref().is_some_and(|e| e.locked.is_none()))
-            {
-                return;
-            }
-            batch.exec_details_v2.as_ref()
-        } else {
-            return;
-        };
-
-        if let Some(details) = details {
+        if let Some((details, _)) = snapshot_read_details(resp) {
             self.add_time_detail_from_pb(
                 details.time_detail_v2.as_ref(),
                 details.time_detail.as_ref(),
             );
         }
     }
+}
+
+/// The `ExecDetailsV2` client-go reads from a snapshot `GetResponse` or `BatchGetResponse`, with
+/// the key count its read SLI uses (a `Get`'s value length, a `BatchGet`'s pair count; see
+/// [`crate::metrics::snapshot_read_sli`]). `None` for other responses, for responses with a
+/// region error, for a `BatchGet` with a non-lock `KeyError` (client-go returns the error
+/// first), and for responses without `ExecDetailsV2`.
+pub(crate) fn snapshot_read_details(resp: &dyn Any) -> Option<(&kvrpcpb::ExecDetailsV2, u64)> {
+    if let Some(get) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
+        if get.region_error.is_some() {
+            return None;
+        }
+        return get
+            .exec_details_v2
+            .as_ref()
+            .map(|d| (d, get.value.len() as u64));
+    }
+    let batch = resp.downcast_ref::<kvrpcpb::BatchGetResponse>()?;
+    if batch.region_error.is_some() {
+        return None;
+    }
+    if let Some(err) = batch.error.as_ref() {
+        // Only a lock error lets client-go go on to read the details.
+        err.locked.as_ref()?;
+    } else if batch
+        .pairs
+        .iter()
+        .any(|p| p.error.as_ref().is_some_and(|e| e.locked.is_none()))
+    {
+        return None;
+    }
+    batch
+        .exec_details_v2
+        .as_ref()
+        .map(|d| (d, batch.pairs.len() as u64))
 }
 
 fn duration_to_nanos_i64(d: Duration) -> i64 {

@@ -833,6 +833,108 @@ static MIN_SAFE_TS_GAP: LazyLock<GaugeVec> = LazyLock::new(|| {
     g
 });
 
+// ---------------------------------------------------------------------------------------------
+// Read SLI (client-go `metrics.ObserveReadSLI`, subsystem `sli` "to make it compatible with TiDB").
+
+fn sli_histogram(name: &str, help: &str, buckets: (f64, f64, usize)) -> Histogram {
+    let h = Histogram::with_opts(
+        HistogramOpts::new(name, help)
+            .namespace("tidb")
+            .subsystem("sli")
+            .buckets(exponential_buckets(buckets.0, buckets.1, buckets.2).expect("buckets")),
+    )
+    .expect("valid metric");
+    let _ = prometheus::register(Box::new(h.clone()));
+    h
+}
+
+// go: client-go metrics.initMetrics L3
+static SMALL_READ_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+    sli_histogram(
+        "tikv_small_read_duration",
+        "Read time of TiKV small read.",
+        (0.0005, 2.0, 28),
+    )
+});
+
+static READ_THROUGHPUT: LazyLock<Histogram> = LazyLock::new(|| {
+    sli_histogram(
+        "tikv_read_throughput",
+        "Read throughput of TiKV read in Bytes/s.",
+        (1024.0, 2.0, 13),
+    )
+});
+
+/// client-go `smallTxnReadRow` / `smallTxnReadSize`.
+const SMALL_READ_ROWS: u64 = 20;
+const SMALL_READ_BYTES: f64 = 1024.0 * 1024.0;
+
+// go: client-go metrics.ObserveReadSLI L1
+/// One TiKV read returned `read_keys` keys and `read_size` bytes in `read_time` seconds of TiKV
+/// read wall time: a small read (at most 20 keys and under 1 MiB) observes its duration, any
+/// other its throughput. Nothing is observed when either `read_keys` or `read_time` is zero.
+pub fn observe_read_sli(read_keys: u64, read_time: f64, read_size: f64) {
+    if ENABLED {
+        observe_read_sli_into(
+            &SMALL_READ_DURATION,
+            &READ_THROUGHPUT,
+            read_keys,
+            read_time,
+            read_size,
+        );
+    }
+}
+
+fn observe_read_sli_into(
+    small_read_duration: &Histogram,
+    read_throughput: &Histogram,
+    read_keys: u64,
+    read_time: f64,
+    read_size: f64,
+) {
+    if read_keys == 0 || read_time == 0.0 {
+        return;
+    }
+    if read_keys <= SMALL_READ_ROWS && read_size < SMALL_READ_BYTES {
+        small_read_duration.observe(read_time);
+    } else {
+        read_throughput.observe(read_size / read_time);
+    }
+}
+
+// go: client-go txnsnapshot.KVSnapshot.get L2
+// go: client-go txnsnapshot.collectBatchGetResponseData L2
+/// The read SLI of a snapshot `GetResponse` or `BatchGetResponse`, observed where client-go
+/// observes it: when the response carries `ExecDetailsV2` and is one client-go reads (see
+/// [`crate::util::exec_details::snapshot_read_details`]). As in client-go, a `Get` counts the
+/// length of its value in bytes as its key count (`len(cmdGetResp.Value)`), a `BatchGet` its
+/// pairs.
+pub(crate) fn snapshot_read_sli(resp: &dyn std::any::Any) {
+    if !ENABLED {
+        return;
+    }
+    if let Some((read_keys, read_time, read_size)) = snapshot_read_sli_inputs(resp) {
+        observe_read_sli(read_keys, read_time, read_size);
+    }
+}
+
+/// `(read_keys, read_time, read_size)` client-go passes to `ObserveReadSLI` for `resp`.
+fn snapshot_read_sli_inputs(resp: &dyn std::any::Any) -> Option<(u64, f64, f64)> {
+    let (details, read_keys) = crate::util::exec_details::snapshot_read_details(resp)?;
+    let read_time = if let Some(t) = details.time_detail_v2.as_ref() {
+        t.kv_read_wall_time_ns as f64 / 1_000_000_000.0
+    } else if let Some(t) = details.time_detail.as_ref() {
+        t.kv_read_wall_time_ms as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let read_size = details
+        .scan_detail_v2
+        .as_ref()
+        .map_or(0, |s| s.processed_versions_size) as f64;
+    Some((read_keys, read_time, read_size))
+}
+
 /// Singleflight `validate_read_ts` issued a PD timestamp RPC (client-go `TiKVValidateReadTSFromPDCount`).
 pub(crate) fn validate_read_ts_from_pd() {
     if ENABLED {
@@ -1021,6 +1123,8 @@ pub fn register() {
     // one only when a replica selector fails (`replica_selector_failure`), so the family is
     // absent from the text output until then.
     LazyLock::force(&REPLICA_SELECTOR_FAILURE);
+    LazyLock::force(&SMALL_READ_DURATION);
+    LazyLock::force(&READ_THROUGHPUT);
     LazyLock::force(&VALIDATE_READ_TS_FROM_PD);
     LazyLock::force(&LOW_RESOLUTION_TSO_UPDATE_INTERVAL);
     LazyLock::force(&SAFE_TS_UPDATE);
@@ -1049,6 +1153,7 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::kvrpcpb;
 
     #[test]
     fn region_error_labels_follow_client_go() {
@@ -1130,6 +1235,84 @@ mod tests {
         assert_eq!(region_error_label(&e), "flashback_not_prepared");
     }
 
+    #[test]
+    fn read_sli_splits_small_reads_from_throughput_like_client_go() {
+        let small = Histogram::with_opts(HistogramOpts::new("s", "s")).unwrap();
+        let tp = Histogram::with_opts(HistogramOpts::new("t", "t")).unwrap();
+        // Nothing without keys or without read time.
+        observe_read_sli_into(&small, &tp, 0, 0.5, 10.0);
+        observe_read_sli_into(&small, &tp, 3, 0.0, 10.0);
+        assert_eq!((small.get_sample_count(), tp.get_sample_count()), (0, 0));
+        // At most 20 keys and under 1 MiB: a small read, its duration observed.
+        observe_read_sli_into(&small, &tp, 20, 0.25, 1024.0 * 1024.0 - 1.0);
+        assert_eq!(
+            (small.get_sample_count(), small.get_sample_sum()),
+            (1, 0.25)
+        );
+        // 21 keys, or 1 MiB: throughput in bytes per second.
+        observe_read_sli_into(&small, &tp, 21, 0.5, 4096.0);
+        observe_read_sli_into(&small, &tp, 1, 2.0, 1024.0 * 1024.0);
+        assert_eq!(small.get_sample_count(), 1);
+        assert_eq!(tp.get_sample_count(), 2);
+        assert_eq!(tp.get_sample_sum(), 8192.0 + 524_288.0);
+    }
+
+    #[test]
+    fn snapshot_read_sli_inputs_follow_client_go() {
+        let details = |ns: u64, ms: u64, size: u64| kvrpcpb::ExecDetailsV2 {
+            time_detail_v2: (ns > 0).then(|| kvrpcpb::TimeDetailV2 {
+                kv_read_wall_time_ns: ns,
+                ..Default::default()
+            }),
+            time_detail: (ms > 0).then(|| kvrpcpb::TimeDetail {
+                kv_read_wall_time_ms: ms,
+                ..Default::default()
+            }),
+            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                processed_versions_size: size,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Get: the value's length in bytes is the key count (client-go `len(cmdGetResp.Value)`),
+        // and TimeDetailV2 wins over TimeDetail.
+        let get = kvrpcpb::GetResponse {
+            value: b"abcde".to_vec(),
+            exec_details_v2: Some(details(250_000_000, 9_000, 77)),
+            ..Default::default()
+        };
+        assert_eq!(snapshot_read_sli_inputs(&get), Some((5, 0.25, 77.0)));
+        // BatchGet: the pair count; TimeDetail (ms) when there is no TimeDetailV2.
+        let batch = kvrpcpb::BatchGetResponse {
+            pairs: vec![Default::default(); 3],
+            exec_details_v2: Some(details(0, 1_500, 4_096)),
+            ..Default::default()
+        };
+        assert_eq!(snapshot_read_sli_inputs(&batch), Some((3, 1.5, 4096.0)));
+        // A region error, a non-lock key error, or no ExecDetailsV2: client-go observes nothing.
+        let region_err = kvrpcpb::GetResponse {
+            region_error: Some(Default::default()),
+            exec_details_v2: Some(details(1, 0, 1)),
+            ..Default::default()
+        };
+        assert_eq!(snapshot_read_sli_inputs(&region_err), None);
+        let key_err = kvrpcpb::BatchGetResponse {
+            error: Some(Default::default()),
+            exec_details_v2: Some(details(1, 0, 1)),
+            ..Default::default()
+        };
+        assert_eq!(snapshot_read_sli_inputs(&key_err), None);
+        assert_eq!(
+            snapshot_read_sli_inputs(&kvrpcpb::GetResponse::default()),
+            None
+        );
+        // Other responses are not snapshot reads.
+        assert_eq!(
+            snapshot_read_sli_inputs(&kvrpcpb::ScanResponse::default()),
+            None
+        );
+    }
+
     #[cfg(feature = "client-go-metrics")]
     #[test]
     fn replica_selector_failure_family_appears_only_after_a_failure() {
@@ -1183,6 +1366,8 @@ mod tests {
             "tidb_tikvclient_region_cache_operations_total",
             "tidb_tikvclient_load_region_cache_seconds",
             "tidb_tikvclient_lock_resolver_actions_total",
+            "tidb_sli_tikv_small_read_duration",
+            "tidb_sli_tikv_read_throughput",
             "tidb_tikvclient_validate_read_ts_from_pd_count",
             "tidb_tikvclient_low_resolution_tso_update_interval_seconds",
             "tidb_tikvclient_safets_update_counter",
