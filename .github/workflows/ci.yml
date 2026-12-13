@@ -86,8 +86,24 @@ jobs:
       - name: start tiup playground
         run: |
           # use latest stable version
-          ~/.tiup/bin/tiup install tikv:${{ env.TIKV_VERSION }} pd:${{ env.TIKV_VERSION }}
-          ~/.tiup/bin/tiup playground ${{ env.TIKV_VERSION }} --mode tikv-slim --kv 3 --tag cluster --without-monitor --kv.config config/tikv.toml --pd.config config/pd.toml &
+          ~/.tiup/bin/tiup install tikv:${{ env.TIKV_VERSION }}
+          # PD separately: since 2026-12-11 the mirror's snapshot names pd.json version 8003
+          # while 8003.pd.json returns 404, so `tiup install pd` fails for every version. The
+          # release tarball is still served; fall back to it and pass it via --pd.binpath.
+          # Unverified by the tiup manifest signature, hence the warning. Same workaround as
+          # dulao5/tidb-rs weekly.yml; remove both once the mirror serves pd.json again.
+          pd_args=()
+          if ! ~/.tiup/bin/tiup install pd:${{ env.TIKV_VERSION }}; then
+            arch=$(uname -m); case "$arch" in x86_64) arch=amd64;; aarch64) arch=arm64;; esac
+            mkdir -p "$HOME/pd-fallback"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+              "https://tiup-mirrors.pingcap.com/pd-${{ env.TIKV_VERSION }}-linux-${arch}.tar.gz" \
+              | tar -xz -C "$HOME/pd-fallback"
+            test -x "$HOME/pd-fallback/pd-server"
+            pd_args=(--pd.binpath "$HOME/pd-fallback/pd-server")
+            echo "::warning::tiup install pd failed; using the mirror tarball pd-${{ env.TIKV_VERSION }}-linux-${arch} via --pd.binpath"
+          fi
+          ~/.tiup/bin/tiup playground ${{ env.TIKV_VERSION }} --mode tikv-slim --kv 3 --tag cluster --without-monitor --kv.config config/tikv.toml --pd.config config/pd.toml "${pd_args[@]}" &
           while :; do
             echo "waiting cluster to be ready"
             [[ "$(curl -I http://127.0.0.1:2379/pd/api/v1/regions 2>/dev/null | head -n 1 | cut -d$' ' -f2)" -ne "405" ]] || break
