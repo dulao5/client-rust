@@ -334,9 +334,9 @@ impl Collector for SourceSummary {
                     let mut m = proto::Metric::default();
                     // Label pairs sorted by name, as `prometheus` vectors emit them.
                     let labels = vec![
-                        pair("scope", if child.internal { "true" } else { "false" }),
+                        pair("scope", bool_label(child.internal)),
                         pair("source", source),
-                        pair("stale_read", if child.stale { "true" } else { "false" }),
+                        pair("stale_read", bool_label(child.stale)),
                         pair("store", &store),
                         pair("type", child.cmd.as_str()),
                     ];
@@ -353,6 +353,15 @@ impl Collector for SourceSummary {
     }
 }
 
+/// A boolean as client-go writes it in a label (`strconv.FormatBool`).
+fn bool_label(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
 // go: client-go util.IsInternalRequest L2
 /// A request is internal when its source starts with `internal` (client-go
 /// `util.InternalRequestPrefix`).
@@ -360,12 +369,13 @@ fn is_internal_request(source: &str) -> bool {
     source.starts_with("internal")
 }
 
-/// client-go `storeMetrics`: the children of one store. No request here is stale or internal
-/// (`stale_read="false"`, `scope="false"`).
+/// client-go `storeMetrics`: the children of one store, per command, stale read and scope
+/// (indexed like [`SourceSummary::slot`]).
 struct StoreMetrics {
     store: String,
-    by_cmd: [OnceLock<Histogram>; CMD_COUNT],
+    by_cmd: [OnceLock<Histogram>; CMD_COUNT * 4],
     net_latency: Histogram,
+    net_latency_internal: Histogram,
 }
 
 impl StoreMetrics {
@@ -375,22 +385,27 @@ impl StoreMetrics {
         let store = store_id.to_string();
         let m = StoreMetrics {
             net_latency: RPC_NET_LATENCY.with_label_values(&[&store, "false"]),
-            by_cmd: [const { OnceLock::new() }; CMD_COUNT],
+            net_latency_internal: RPC_NET_LATENCY.with_label_values(&[&store, "true"]),
+            by_cmd: [const { OnceLock::new() }; CMD_COUNT * 4],
             store,
         };
-        // client-go creates these three at once (`deriveRPCMetrics`), and the internal
-        // net-latency child.
+        // client-go creates these three at once (`deriveRPCMetrics`), and both net-latency
+        // children.
         for cmd in [CmdType::Get, CmdType::Cop, CmdType::BatchGet] {
-            m.request(cmd);
+            m.request(cmd, false, false);
         }
-        RPC_NET_LATENCY.with_label_values(&[&m.store, "true"]);
         m
     }
 
     // go: client-go client.rpcMetrics.get L3
-    fn request(&self, cmd: CmdType) -> &Histogram {
-        self.by_cmd[cmd as usize].get_or_init(|| {
-            REQUEST_SECONDS.with_label_values(&[cmd.as_str(), &self.store, "false", "false"])
+    fn request(&self, cmd: CmdType, stale: bool, internal: bool) -> &Histogram {
+        self.by_cmd[SourceSummary::slot(cmd, stale, internal)].get_or_init(|| {
+            REQUEST_SECONDS.with_label_values(&[
+                cmd.as_str(),
+                &self.store,
+                bool_label(stale),
+                bool_label(internal),
+            ])
         })
     }
 }
@@ -406,8 +421,9 @@ static STORES: [OnceLock<StoreMetrics>; CACHED_STORES] = [const { OnceLock::new(
 /// `storeMetrics.updateRPCMetrics`): `request_seconds`, and `rpc_net_latency_seconds` =
 /// `elapsed` minus TiKV's `total_rpc_wall_time_ns` when the response reports it.
 ///
-/// It also records `source_request_seconds` under the request's `Context.request_source` and
-/// `stale_read`, as client-go does from the same request.
+/// `stale_read` comes from the request's `Context.stale_read` and `scope` from its
+/// `Context.request_source` (`"true"` for an `internal` source), for these families and for
+/// `source_request_seconds`, as client-go derives them from the same request.
 pub(crate) fn rpc(
     cmd: CmdType,
     ctx: Option<&kvrpcpb::Context>,
@@ -418,31 +434,39 @@ pub(crate) fn rpc(
     if !ENABLED {
         return;
     }
-    SOURCE_REQUEST_SECONDS.observe(
-        store_id,
-        ctx.map_or("", |c| c.request_source.as_str()),
-        cmd,
-        ctx.is_some_and(|c| c.stale_read),
-        elapsed.as_secs_f64(),
-    );
+    let source = ctx.map_or("", |c| c.request_source.as_str());
+    let stale = ctx.is_some_and(|c| c.stale_read);
+    let internal = is_internal_request(source);
+    SOURCE_REQUEST_SECONDS.observe(store_id, source, cmd, stale, elapsed.as_secs_f64());
     let net =
         (tikv_wall_ns > 0).then(|| elapsed.saturating_sub(Duration::from_nanos(tikv_wall_ns)));
     match STORES.get(store_id as usize) {
         Some(slot) => {
             let m = slot.get_or_init(|| StoreMetrics::new(store_id));
-            m.request(cmd).observe(elapsed.as_secs_f64());
+            m.request(cmd, stale, internal)
+                .observe(elapsed.as_secs_f64());
             if let Some(net) = net {
-                m.net_latency.observe(net.as_secs_f64());
+                let h = if internal {
+                    &m.net_latency_internal
+                } else {
+                    &m.net_latency
+                };
+                h.observe(net.as_secs_f64());
             }
         }
         None => {
             let store = store_id.to_string();
             REQUEST_SECONDS
-                .with_label_values(&[cmd.as_str(), &store, "false", "false"])
+                .with_label_values(&[
+                    cmd.as_str(),
+                    &store,
+                    bool_label(stale),
+                    bool_label(internal),
+                ])
                 .observe(elapsed.as_secs_f64());
             if let Some(net) = net {
                 RPC_NET_LATENCY
-                    .with_label_values(&[&store, "false"])
+                    .with_label_values(&[&store, bool_label(internal)])
                     .observe(net.as_secs_f64());
             }
         }
@@ -1601,6 +1625,63 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    #[test]
+    fn request_seconds_takes_stale_read_and_scope_from_the_request() {
+        use prometheus::Encoder;
+        register();
+        let ctx = |source: &str, stale: bool| kvrpcpb::Context {
+            request_source: source.to_owned(),
+            stale_read: stale,
+            ..Default::default()
+        };
+        // Store ids no other test uses: one on the cached path, one on the label path.
+        for store in [1_003_u64, 4_343] {
+            // TiKV reports 1 ms of wall time, so each RPC also observes network latency.
+            let wall = 1_000_000;
+            let elapsed = Duration::from_millis(4);
+            rpc(
+                CmdType::Get,
+                Some(&ctx("internal_gc", false)),
+                store,
+                elapsed,
+                wall,
+            );
+            rpc(
+                CmdType::Get,
+                Some(&ctx("external_Select", true)),
+                store,
+                elapsed,
+                wall,
+            );
+
+            let wanted = [
+                "tidb_tikvclient_request_seconds",
+                "tidb_tikvclient_rpc_net_latency_seconds",
+            ];
+            let picked: Vec<_> = prometheus::gather()
+                .into_iter()
+                .filter(|f| wanted.contains(&f.get_name()))
+                .collect();
+            let mut text = Vec::new();
+            prometheus::TextEncoder::new()
+                .encode(&picked, &mut text)
+                .unwrap();
+            let text = String::from_utf8(text).unwrap();
+            for line in [
+                // `internal_gc` is internal: scope="true" (client-go `IsInternalRequest`).
+                format!("tidb_tikvclient_request_seconds_count{{scope=\"true\",stale_read=\"false\",store=\"{store}\",type=\"Get\"}} 1"),
+                // A stale read: stale_read="true" (client-go `req.GetStaleRead()`).
+                format!("tidb_tikvclient_request_seconds_count{{scope=\"false\",stale_read=\"true\",store=\"{store}\",type=\"Get\"}} 1"),
+                // Net latency goes to the internal or external child by scope.
+                format!("tidb_tikvclient_rpc_net_latency_seconds_count{{scope=\"true\",store=\"{store}\"}} 1"),
+                format!("tidb_tikvclient_rpc_net_latency_seconds_count{{scope=\"false\",store=\"{store}\"}} 1"),
+            ] {
+                assert!(text.contains(&line), "{line} missing in {text}");
+            }
+        }
     }
 
     #[cfg(feature = "client-go-metrics")]
