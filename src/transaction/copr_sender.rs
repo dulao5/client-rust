@@ -84,9 +84,11 @@ use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::stats::tikv_stats;
+use crate::store::is_leader_peer;
 use crate::store::Liveness;
 use crate::store::RegionStore;
 use crate::store::Request;
+use crate::store::RequestSourceState;
 use crate::transaction::expand_shared_lock;
 use crate::transaction::resolve_locks_for_read;
 use crate::transaction::LockBackoff;
@@ -451,6 +453,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         let mut selector = ReplicaSelector::new_with_mode(region, true, replica_read.clone());
         load_selector_store_labels(&*self.pd_client, &mut selector).await;
         let mut send_times = 0usize;
+        let mut request_source = RequestSourceState::default();
         // Every attempt starts from the caller's context; the rest of `req` (the ranges, often
         // thousands) moves into each attempt's RPC and back instead of being copied.
         let base_ctx = req.context.clone();
@@ -467,6 +470,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     &replica_read,
                     &mut selector,
                     &mut send_times,
+                    &mut request_source,
                 )
                 .await?
             {
@@ -491,6 +495,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         replica_read: &ReplicaRead,
         selector: &mut ReplicaSelector,
         send_times: &mut usize,
+        request_source: &mut RequestSourceState,
     ) -> Result<RoundOutcome> {
         let region = selector.region().clone();
         let followers_only = selector.begin_round();
@@ -550,6 +555,9 @@ impl<PdC: PdClient> CopSender<PdC> {
                 rpc.set_is_retry_request(true);
             }
             *send_times += 1;
+            // go: client-go locate.RegionRequestSender.SendReqCtx L2
+            // `region_request.go:990-992`.
+            rpc.patch_request_source(request_source, is_leader_peer(&region, &target.peer));
             if let Some((resolved, committed)) = self.lock_hints.get_all() {
                 rpc.set_lock_hints(resolved, committed);
             }
@@ -4626,6 +4634,51 @@ mod tests {
             .unwrap();
         assert_eq!(res.resp.data, b"done");
         assert_eq!(*flags.lock().unwrap(), vec![false, true]);
+    }
+
+    // go: client-go locate.patchRequestSource L2
+    /// Each attempt sends the caller's `request_source` patched for its replica, the retry
+    /// with the first attempt's read type (`region_request.go:990-992, 2147-2168`).
+    #[tokio::test]
+    async fn cop_sender_patches_request_source_per_attempt() {
+        let sources = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sources_hook = sources.clone();
+        let pd_client = pd(move |req| {
+            let mut sources = sources_hook.lock().unwrap();
+            sources.push(req.context.as_ref().unwrap().request_source.clone());
+            if sources.len() == 1 {
+                return region_err(errorpb::Error {
+                    stale_command: Some(errorpb::StaleCommand {}),
+                    ..Default::default()
+                });
+            }
+            ok("done")
+        });
+        let ver_id = pd_client
+            .region_for_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap()
+            .ver_id();
+        let cop = sender(pd_client);
+        let req = coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                request_source: "external_Select".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let res = cop
+            .send(&mut bo(), &ver_id, req, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"done");
+        assert_eq!(
+            *sources.lock().unwrap(),
+            vec![
+                "leader_external_Select".to_owned(),
+                "retry_leader_leader_external_Select".to_owned(),
+            ]
+        );
     }
 
     /// The request body moves from attempt to attempt instead of being copied: every attempt

@@ -42,9 +42,12 @@ use crate::request::Plan;
 use crate::request::PlanBuilder;
 use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
+use crate::store::is_leader_peer;
+use crate::store::patch_request_source;
 use crate::store::HasRegionError;
 use crate::store::Liveness;
 use crate::store::RegionStore;
+use crate::store::RequestSourceState;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::MutationIterator;
 use crate::transaction::requests::new_scan_request as raw_new_scan_request;
@@ -620,6 +623,8 @@ impl<PdC: PdClient> KVScanner<PdC> {
         let mut lock_backoff = LockBackoff::new(retry_options.lock_backoff);
         let page_read_timeout = self.read_timeout.map(|d| ReadTimeout::new(d, false));
         let mut is_retry_request = false;
+        // client-go `readType`, kept across this page's attempts (`scan.go:207`).
+        let mut request_source = RequestSourceState::default();
 
         'locate: loop {
             let (enc_lower, enc_upper) = if !self.reverse {
@@ -685,6 +690,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                         &req_upper,
                         &page_read_timeout,
                         &mut is_retry_request,
+                        &mut request_source,
                     )
                     .await?
                 {
@@ -913,6 +919,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_round(
         &self,
         selector: &mut ReplicaSelector,
@@ -921,6 +928,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         req_upper: &[u8],
         page_read_timeout: &Option<ReadTimeout>,
         is_retry_request: &mut bool,
+        request_source: &mut RequestSourceState,
     ) -> Result<ScanRoundOutcome> {
         let result = self
             .scan_round_inner(
@@ -930,6 +938,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 req_upper,
                 page_read_timeout,
                 is_retry_request,
+                request_source,
             )
             .await;
         // Short read timeout applies across one selector round (including immediate follower
@@ -941,6 +950,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_round_inner(
         &self,
         selector: &mut ReplicaSelector,
@@ -949,6 +959,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         req_upper: &[u8],
         page_read_timeout: &Option<ReadTimeout>,
         is_retry_request: &mut bool,
+        request_source: &mut RequestSourceState,
     ) -> Result<ScanRoundOutcome> {
         let followers_only = selector.begin_round();
         let mut last_map_error: Option<(RegionWithLeader, Error)> = None;
@@ -996,12 +1007,22 @@ impl<PdC: PdClient> KVScanner<PdC> {
             );
             request.sample_step = self.sample_step;
             apply_read_context(&self.read_context, &mut request.context);
-            if *is_retry_request || dispatched_in_round > 0 {
+            // A page whose first attempt carried a request source sends every later attempt,
+            // reloads and lock retries included, as a retry: client-go keeps `readType` across
+            // them (`scan.go:254-257`, `:274`).
+            if *is_retry_request || dispatched_in_round > 0 || request_source.has_read_type() {
                 request
                     .context
                     .get_or_insert_with(Default::default)
                     .is_retry_request = true;
             }
+            // go: client-go locate.RegionRequestSender.SendReqCtx L2
+            // `region_request.go:990-992`.
+            patch_request_source(
+                &mut request.context,
+                request_source,
+                is_leader_peer(region, &target.peer),
+            );
 
             let plan = PlanBuilder::new(self.pd_client.clone(), self.keyspace, request)
                 .read_lock_hints(self.lock_hints.clone())
@@ -6314,5 +6335,66 @@ mod tests {
         let got_reload = collect_kv_scanner(&mut scanner_reload).await.unwrap();
         assert_eq!(got_reload, vec![KvPair::new(vec![2u8], b"v2".to_vec())]);
         assert_eq!(*reload_flags.lock().unwrap(), vec![false, false]);
+    }
+
+    // go: client-go txnsnapshot.Scanner.getData L2
+    // go: client-go locate.patchRequestSource L2
+    /// With a request source, client-go keeps `readType` across a page's attempts, so the
+    /// attempt after an `EpochNotMatch` reload is a retry too (`scan.go:254-257, 274`); its
+    /// source names the first attempt's read type and this attempt's replica.
+    #[tokio::test]
+    async fn scanner_patches_request_source_and_retries_after_reload() {
+        let seen = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+        let seen_hook = seen.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let scan = req
+                    .downcast_ref::<kvrpcpb::ScanRequest>()
+                    .expect("expected ScanRequest");
+                let ctx = scan.context.clone().unwrap_or_default();
+                let mut seen = seen_hook.lock().unwrap();
+                seen.push((ctx.is_retry_request, ctx.request_source));
+                if seen.len() == 1 {
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        region_error: Some(errorpb::Error {
+                            epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: vec![2u8],
+                        value: b"v".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client,
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .request_source(Some("external_Select".to_owned()))
+                .retry_options(crate::RetryOptions::new(
+                    crate::Backoff::no_jitter_backoff(1, 50, 5),
+                    crate::Backoff::no_backoff(),
+                )),
+            Keyspace::Disable,
+        );
+        let mut scanner =
+            txn.owned_scanner((vec![1u8]..vec![9u8]).into(), super::ScanOptions::default());
+        let got = collect_kv_scanner(&mut scanner).await.unwrap();
+        assert_eq!(got, vec![KvPair::new(vec![2u8], b"v".to_vec())]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (false, "leader_external_Select".to_owned()),
+                (true, "retry_leader_leader_external_Select".to_owned()),
+            ]
+        );
     }
 }

@@ -146,6 +146,9 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) replica_read: ReplicaRead,
     /// Optional per-snapshot runtime stats sink (`client-go` `KVSnapshot.SetRuntimeStats`).
     pub(crate) snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    /// The caller's `Context.request_source` and the first attempt's read type, kept across
+    /// retries for [`patch_request_source`](crate::store::patch_request_source).
+    pub(crate) request_source: crate::store::RequestSourceState,
 }
 
 /// TiDB's `tikv_client_read_timeout`: client-go applies this deadline (as both RPC timeout and
@@ -256,6 +259,12 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
         self.request.set_target(region, peer, replica_read);
+        // go: client-go locate.RegionRequestSender.SendReqCtx L2
+        // `region_request.go:990-992`: patched once the target replica is known, after
+        // `is_retry_request` was set for a retry.
+        let is_leader = crate::store::is_leader_peer(region, peer);
+        self.request
+            .patch_request_source(&mut self.request_source, is_leader);
     }
 
     fn clear_last_read_timeout(&self) {

@@ -4189,27 +4189,27 @@ mod tests {
                 (
                     "get",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "batch_get",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "scan",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "scan",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "get",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
             ]
         );
@@ -4394,7 +4394,8 @@ mod tests {
                 kind,
                 priority: kvrpcpb::CommandPri::High as i32,
                 isolation_level: kvrpcpb::IsolationLevel::RcCheckTs as i32,
-                request_source: "external_oltp".to_owned(),
+                // Sent to the leader: client-go `patchRequestSource` prefixes `leader_`.
+                request_source: "leader_external_oltp".to_owned(),
                 not_fill_cache: true,
                 task_id: 9001,
                 resource_group_tag: b"rg-tag".to_vec(),

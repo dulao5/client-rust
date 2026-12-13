@@ -131,6 +131,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             read_timeout: self.read_timeout.as_ref().map(ReadTimeout::for_region),
             replica_read: self.replica_read.clone(),
             snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
+            request_source: self.request_source.clone(),
         }
     }
 

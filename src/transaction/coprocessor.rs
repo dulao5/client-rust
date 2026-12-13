@@ -116,6 +116,14 @@ impl Request for CoprocessorRpc {
         ctx.api_version = api_version.into();
     }
 
+    fn patch_request_source(
+        &mut self,
+        state: &mut crate::store::RequestSourceState,
+        is_leader: bool,
+    ) {
+        crate::store::patch_request_source(&mut self.inner.context, state, is_leader);
+    }
+
     fn set_is_retry_request(&mut self, is_retry_request: bool) {
         let ctx = self
             .inner
