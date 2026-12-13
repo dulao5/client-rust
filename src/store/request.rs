@@ -92,6 +92,13 @@ pub trait Request: Any + Sync + Send + 'static {
     /// `internal/locate/region_request.go:937-939`, and `actionPrewrite.handleSingleBatch`,
     /// `txnkv/transaction/prewrite.go:286-288`). Requests without a `kvrpcpb::Context` ignore it.
     fn set_is_retry_request(&mut self, _is_retry: bool) {}
+    // go: client-go locate.patchRequestSource L2
+    /// Rewrite `Context.request_source` for the replica this attempt is sent to, as client-go's
+    /// `patchRequestSource` does (see [`patch_request_source`]). Only the transactional reads
+    /// client-go gives an `InputRequestSource` (snapshot `Get` / `BatchGet` / `Scan`, coprocessor)
+    /// are patched; other requests keep their source as is.
+    #[doc(hidden)]
+    fn patch_request_source(&mut self, _state: &mut RequestSourceState, _is_leader: bool) {}
     // go: client-go tikvrpc.Request.ToBatchCommandsRequest L2
     /// The request as a command of a `BatchCommands` stream, with its RPC timeout, or `None`
     /// if client-go sends it as a unary RPC (client-go `tikvrpc.Request.ToBatchCommandsRequest`,
@@ -222,6 +229,84 @@ pub(crate) fn apply_target_to_context(
     ctx.peer = Some(peer.clone());
     ctx.replica_read = replica_read && is_read_req;
     ctx.stale_read = false;
+}
+
+/// What [`patch_request_source`] keeps across the attempts of one request: client-go's
+/// `tikvrpc.Request.InputRequestSource` and `ReadType`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestSourceState {
+    /// The caller's `Context.request_source`, taken from the request on its first attempt
+    /// (client-go `InputRequestSource`). `None` until then.
+    input: Option<String>,
+    /// How the first attempt read: `leader`, `follower`, or `stale_` + either (client-go
+    /// `ReadType`). A retry keeps it.
+    read_type: String,
+    /// Whether the last patched attempt went to the leader, for a re-attempt that is sent
+    /// again without choosing a replica (a lock retry).
+    last_leader: bool,
+}
+
+impl RequestSourceState {
+    /// Forget the read type: the next attempt is patched as a first attempt.
+    pub(crate) fn clear_read_type(&mut self) {
+        self.read_type.clear();
+    }
+
+    pub(crate) fn last_leader(&self) -> bool {
+        self.last_leader
+    }
+
+    /// Whether an attempt was patched already (client-go `req.ReadType != ""`). A scan page
+    /// sends every later attempt as a retry once this holds (`txnsnapshot/scan.go:254-257`).
+    pub(crate) fn has_read_type(&self) -> bool {
+        !self.read_type.is_empty()
+    }
+}
+
+// go: client-go locate.patchRequestSource L1
+/// client-go `patchRequestSource` (`internal/locate/region_request.go:2147-2168`), called before
+/// each attempt once the target replica is chosen. TiKV limits by the last `_` part, so the
+/// caller's source always stays at the end:
+///
+/// - first attempt: `{read_type}_{input}`, where `read_type` is `leader` or `follower`
+///   (client-go `replicaSelector.replicaType`), prefixed `stale_` for a stale read;
+/// - retry (`Context.is_retry_request`): `retry_{read_type}_{replica}_{input}`, with the first
+///   attempt's `read_type` and this attempt's replica.
+///
+/// A request whose caller set no source is left alone (client-go skips the patch when
+/// `InputRequestSource` is empty).
+pub(crate) fn patch_request_source(
+    ctx: &mut Option<kvrpcpb::Context>,
+    state: &mut RequestSourceState,
+    is_leader: bool,
+) {
+    let Some(ctx) = ctx.as_mut() else {
+        return;
+    };
+    let input = state
+        .input
+        .get_or_insert_with(|| ctx.request_source.clone());
+    if input.is_empty() {
+        return;
+    }
+    state.last_leader = is_leader;
+    let replica = if is_leader { "leader" } else { "follower" };
+    ctx.request_source = if ctx.is_retry_request {
+        format!("retry_{}_{replica}_{input}", state.read_type)
+    } else {
+        state.read_type = if ctx.stale_read {
+            format!("stale_{replica}")
+        } else {
+            replica.to_owned()
+        };
+        format!("{}_{input}", state.read_type)
+    };
+}
+
+/// Whether `peer` is the region's cached leader (client-go `replicaType`:
+/// `target.peer.Id == region.GetLeaderPeerID()`).
+pub(crate) fn is_leader_peer(region: &RegionWithLeader, peer: &metapb::Peer) -> bool {
+    region.leader.as_ref().is_some_and(|l| l.id == peer.id)
 }
 
 /// The store a request is addressed to (`Context.peer.store_id`; client-go labels its RPC
@@ -390,6 +475,12 @@ macro_rules! impl_request {
             fn set_is_retry_request(&mut self, is_retry: bool) {
                 let ctx = self.context.get_or_insert(kvrpcpb::Context::default());
                 ctx.is_retry_request = is_retry;
+            }
+
+            fn patch_request_source(&mut self, state: &mut RequestSourceState, is_leader: bool) {
+                if self.is_read_req() {
+                    patch_request_source(&mut self.context, state, is_leader);
+                }
             }
 
             $($batch_fns)*
@@ -639,6 +730,64 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
 mod tests {
     use super::*;
     use crate::proto::metapb::RegionEpoch;
+
+    // go: client-go locate.patchRequestSource L2
+    // The `{first}_test` / `retry_{first}_{retry}_test` shapes of client-go
+    // `TestRetryRequestSource` (`region_request3_test.go:1285-1362`), plus stale reads and a
+    // request without a source.
+    #[test]
+    fn patch_request_source_follows_client_go() {
+        let ctx = |source: &str, retry: bool, stale: bool| {
+            Some(kvrpcpb::Context {
+                request_source: source.to_owned(),
+                is_retry_request: retry,
+                stale_read: stale,
+                ..Default::default()
+            })
+        };
+        let source = |ctx: &Option<kvrpcpb::Context>| ctx.as_ref().unwrap().request_source.clone();
+
+        // First attempt to the leader, then a retry on a follower: the retry keeps the first
+        // read type and names this attempt's replica; the caller's source stays last.
+        let mut state = RequestSourceState::default();
+        let mut first = ctx("external_Select", false, false);
+        patch_request_source(&mut first, &mut state, true);
+        assert_eq!(source(&first), "leader_external_Select");
+        assert!(state.has_read_type());
+        // A retry starts again from the caller's context, so the input is not patched twice.
+        let mut retry = ctx("external_Select", true, false);
+        patch_request_source(&mut retry, &mut state, false);
+        assert_eq!(source(&retry), "retry_leader_follower_external_Select");
+        // Patching a context that was already patched still uses the caller's source.
+        patch_request_source(&mut retry, &mut state, true);
+        assert_eq!(source(&retry), "retry_leader_leader_external_Select");
+
+        let mut state = RequestSourceState::default();
+        let mut follower = ctx("internal_stats", false, false);
+        patch_request_source(&mut follower, &mut state, false);
+        assert_eq!(source(&follower), "follower_internal_stats");
+
+        let mut state = RequestSourceState::default();
+        let mut stale = ctx("external_Select", false, true);
+        patch_request_source(&mut stale, &mut state, false);
+        assert_eq!(source(&stale), "stale_follower_external_Select");
+        let mut stale_retry = ctx("external_Select", true, true);
+        patch_request_source(&mut stale_retry, &mut state, true);
+        assert_eq!(
+            source(&stale_retry),
+            "retry_stale_follower_leader_external_Select"
+        );
+
+        // No caller source: left alone, and later attempts are not marked as patched.
+        let mut state = RequestSourceState::default();
+        let mut empty = ctx("", false, false);
+        patch_request_source(&mut empty, &mut state, true);
+        assert_eq!(source(&empty), "");
+        assert!(!state.has_read_type());
+        let mut none = None;
+        patch_request_source(&mut none, &mut RequestSourceState::default(), true);
+        assert!(none.is_none());
+    }
 
     fn sample_region_and_peer() -> (RegionWithLeader, metapb::Peer) {
         let leader = metapb::Peer {

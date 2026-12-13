@@ -4189,27 +4189,27 @@ mod tests {
                 (
                     "get",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "batch_get",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "scan",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "scan",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
                 (
                     "get",
                     kvrpcpb::CommandPri::High as i32,
-                    "internal_meta".to_owned()
+                    "leader_internal_meta".to_owned()
                 ),
             ]
         );
@@ -4394,7 +4394,8 @@ mod tests {
                 kind,
                 priority: kvrpcpb::CommandPri::High as i32,
                 isolation_level: kvrpcpb::IsolationLevel::RcCheckTs as i32,
-                request_source: "external_oltp".to_owned(),
+                // Sent to the leader: client-go `patchRequestSource` prefixes `leader_`.
+                request_source: "leader_external_oltp".to_owned(),
                 not_fill_cache: true,
                 task_id: 9001,
                 resource_group_tag: b"rg-tag".to_vec(),
@@ -5532,6 +5533,110 @@ mod tests {
             vec![vec![2]],
             "retry after partial lock must request only the locked key"
         );
+    }
+
+    // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
+    // go: client-go locate.patchRequestSource L2
+    /// client-go keeps a BatchGet's `readType` across its loop (`snapshot.go:606-618, 654`):
+    /// with a request source, the attempt after a lock retry or after a region error that
+    /// leaves the keys in one region goes out as a retry, `retry_leader_leader_<src>`;
+    /// without one, it is a fresh request.
+    #[tokio::test]
+    async fn batch_get_re_attempt_is_a_retry_only_with_a_request_source() {
+        use crate::KvPair;
+
+        for (lock, source) in [
+            (true, Some("external_Select")),
+            (true, None),
+            (false, Some("external_Select")),
+            (false, None),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+            let seen_hook = seen.clone();
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |req: &dyn Any| {
+                    if let Some(req) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                        let ctx = req.context.clone().unwrap_or_default();
+                        let mut seen = seen_hook.lock().unwrap();
+                        seen.push((ctx.is_retry_request, ctx.request_source));
+                        if seen.len() == 1 && lock {
+                            return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                                pairs: vec![kvrpcpb::KvPair {
+                                    key: vec![2],
+                                    error: Some(kvrpcpb::KeyError {
+                                        locked: Some(kvrpcpb::LockInfo {
+                                            key: vec![2],
+                                            primary_lock: vec![2],
+                                            lock_version: 5,
+                                            lock_ttl: 1,
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }) as Box<dyn Any>);
+                        }
+                        if seen.len() == 1 {
+                            return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                                region_error: Some(crate::proto::errorpb::Error {
+                                    epoch_not_match: Some(
+                                        crate::proto::errorpb::EpochNotMatch::default(),
+                                    ),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }) as Box<dyn Any>);
+                        }
+                        return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                            pairs: vec![kvrpcpb::KvPair {
+                                key: vec![2],
+                                value: b"v2".to_vec(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                        return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                            commit_version: 6,
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if req.is::<kvrpcpb::ResolveLockRequest>() {
+                        return Ok(
+                            Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>
+                        );
+                    }
+                    panic!("unexpected RPC in batch_get retry source test");
+                },
+            )));
+
+            let mut txn = Transaction::new(
+                Timestamp::from_version(100),
+                pd,
+                TransactionOptions::new_optimistic()
+                    .read_only()
+                    .drop_check(super::CheckLevel::None)
+                    .request_source(source.map(str::to_owned)),
+                Keyspace::Disable,
+            );
+            let pairs: Vec<KvPair> = txn.batch_get(vec![vec![2]]).await.unwrap().collect();
+            assert_eq!(pairs, vec![KvPair(vec![2].into(), b"v2".to_vec())]);
+            let expected = match source {
+                Some(src) => vec![
+                    (false, format!("leader_{src}")),
+                    (true, format!("retry_leader_leader_{src}")),
+                ],
+                None => vec![(false, String::new()), (false, String::new())],
+            };
+            assert_eq!(
+                *seen.lock().unwrap(),
+                expected,
+                "lock = {lock}, source = {source:?}"
+            );
+        }
     }
 
     #[tokio::test]
