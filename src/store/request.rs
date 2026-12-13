@@ -241,9 +241,21 @@ pub struct RequestSourceState {
     /// How the first attempt read: `leader`, `follower`, or `stale_` + either (client-go
     /// `ReadType`). A retry keeps it.
     read_type: String,
+    /// Whether the last patched attempt went to the leader, for a re-attempt that is sent
+    /// again without choosing a replica (a lock retry).
+    last_leader: bool,
 }
 
 impl RequestSourceState {
+    /// Forget the read type: the next attempt is patched as a first attempt.
+    pub(crate) fn clear_read_type(&mut self) {
+        self.read_type.clear();
+    }
+
+    pub(crate) fn last_leader(&self) -> bool {
+        self.last_leader
+    }
+
     /// Whether an attempt was patched already (client-go `req.ReadType != ""`). A scan page
     /// sends every later attempt as a retry once this holds (`txnsnapshot/scan.go:254-257`).
     pub(crate) fn has_read_type(&self) -> bool {
@@ -277,6 +289,7 @@ pub(crate) fn patch_request_source(
     if input.is_empty() {
         return;
     }
+    state.last_leader = is_leader;
     let replica = if is_leader { "leader" } else { "follower" };
     ctx.request_source = if ctx.is_retry_request {
         format!("retry_{}_{replica}_{input}", state.read_type)

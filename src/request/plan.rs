@@ -118,6 +118,16 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     #[doc(hidden)]
     fn mark_retry_request(&mut self) {}
 
+    // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
+    /// Prepare a snapshot `BatchGet` for its next attempt after a lock retry or a region error
+    /// handled outside the sender. client-go builds a new request each time round its loop
+    /// (`snapshot.go:606-618`): it goes out as a retry, keeping the first `readType`, only if
+    /// that was set (the read has a request source) and the keys still sit in one region
+    /// (`same_region`: a lock retry, or `batchKeys.relocate` finding one region). Otherwise
+    /// it is a fresh request (`batchGetKeysByRegions`, `:661`). Other plans ignore it.
+    #[doc(hidden)]
+    fn restart_batch_get(&mut self, _same_region: bool) {}
+
     /// Make the lock resolution inside this plan draw from `budget`, a
     /// [`Backoff::time_budget`] forked for one region of a multi-region request, so that a
     /// region's retries, lock resolution and lock waits share one budget as client-go's
@@ -281,6 +291,26 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     fn mark_retry_request(&mut self) {
         self.request.set_is_retry_request(true);
+    }
+
+    fn restart_batch_get(&mut self, same_region: bool) {
+        if self
+            .request
+            .as_any()
+            .downcast_ref::<kvrpcpb::BatchGetRequest>()
+            .is_none()
+        {
+            return;
+        }
+        let retry = same_region && self.request_source.has_read_type();
+        self.request.set_is_retry_request(retry);
+        if !retry {
+            self.request_source.clear_read_type();
+        }
+        // A lock retry is sent again to the same replica without a new `set_target`.
+        let is_leader = self.request_source.last_leader();
+        self.request
+            .patch_request_source(&mut self.request_source, is_leader);
     }
 
     fn narrow_batch_get_keys(&mut self, keys: Vec<Vec<u8>>) -> bool {
@@ -774,6 +804,10 @@ where
                 }
             };
             let mut clone = current_plan.clone_then_apply_shard(shard);
+            if !first_attempt {
+                // go: client-go txnsnapshot.batchKeys.relocate L3
+                clone.restart_batch_get(shards_len == 1);
+            }
             let shard_context = context.clone();
             // Several regions at once: each gets its own copy of the budget, as client-go's
             // `bo.Fork()` + `Clone()` per batch (`batchGetKeysByRegions`,
@@ -2283,6 +2317,10 @@ macro_rules! forward_target_plan_methods {
         fn mark_retry_request(&mut self) {
             self.inner.mark_retry_request();
         }
+
+        fn restart_batch_get(&mut self, same_region: bool) {
+            self.inner.restart_batch_get(same_region);
+        }
     };
 }
 
@@ -2515,6 +2553,8 @@ where
                     collected_pairs.extend(kept_pairs);
                 }
             }
+            // client-go retries the batch on the same region (`snapshot.go:688-692`).
+            inner.restart_batch_get(true);
             result = inner.execute().await?;
         }
     }
