@@ -768,6 +768,15 @@ static REPLICA_SELECTOR_FAILURE: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+/// Counts a replica selector failure with client-go's reason label (`exhausted`, `invalid` or
+/// `stale_store`): `metrics.TiKVReplicaSelectorFailureCounter.WithLabelValues(reason).Inc()`.
+pub fn replica_selector_failure(reason: &str) {
+    if !ENABLED {
+        return;
+    }
+    REPLICA_SELECTOR_FAILURE.with_label_values(&[reason]).inc();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Oracle / SafeTS.
 
@@ -1008,10 +1017,10 @@ pub fn register() {
     }
     REGION_CACHE_OPS.with_label_values(&["invalidate_region_from_cache", "ok"]);
     LazyLock::force(&LOCK_CHILDREN);
-    // There is no replica selector: client-go's failure reasons never occur (see the ADR).
-    for t in ["exhausted", "invalid", "stale_store"] {
-        REPLICA_SELECTOR_FAILURE.with_label_values(&[t]);
-    }
+    // `tidb_tikvclient_replica_selector_failure_counter` gets no child here: client-go creates
+    // one only when a replica selector fails (`replica_selector_failure`), so the family is
+    // absent from the text output until then.
+    LazyLock::force(&REPLICA_SELECTOR_FAILURE);
     LazyLock::force(&VALIDATE_READ_TS_FROM_PD);
     LazyLock::force(&LOW_RESOLUTION_TSO_UPDATE_INTERVAL);
     LazyLock::force(&SAFE_TS_UPDATE);
@@ -1123,6 +1132,24 @@ mod tests {
 
     #[cfg(feature = "client-go-metrics")]
     #[test]
+    fn replica_selector_failure_family_appears_only_after_a_failure() {
+        register();
+        let family = || {
+            prometheus::gather()
+                .into_iter()
+                .find(|f| f.get_name() == "tidb_tikvclient_replica_selector_failure_counter")
+        };
+        // As in client-go, the vector has no child until a replica selector fails, and the text
+        // encoder leaves out a family with no series.
+        assert!(family().is_none());
+        replica_selector_failure("exhausted");
+        let f = family().expect("family exposed after a failure");
+        assert_eq!(f.get_metric().len(), 1);
+        assert_eq!(f.get_metric()[0].get_label()[0].get_value(), "exhausted");
+        assert_eq!(f.get_metric()[0].get_counter().get_value(), 1.0);
+    }
+
+    #[test]
     fn records_under_client_go_names() {
         register();
         rpc(CmdType::Get, 1, Duration::from_micros(300), 100_000);
@@ -1155,7 +1182,6 @@ mod tests {
             "tidb_tikvclient_region_cache_operations_total",
             "tidb_tikvclient_load_region_cache_seconds",
             "tidb_tikvclient_lock_resolver_actions_total",
-            "tidb_tikvclient_replica_selector_failure_counter",
             "tidb_tikvclient_validate_read_ts_from_pd_count",
             "tidb_tikvclient_low_resolution_tso_update_interval_seconds",
             "tidb_tikvclient_safets_update_counter",
