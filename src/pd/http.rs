@@ -123,11 +123,13 @@ impl PdHttpClient {
             Error::PdClientError(format!("PD HTTP URL '{uri}' missing authority"))
         })?;
         let target_key = uri.to_string();
+        let deadline = tokio::time::Instant::now() + timeout;
 
         // 1. Fast path: reuse an open keep-alive HTTP/1.1 connection to the same PD endpoint.
         if let Some(cached) = self.take_cached_conn(&target_key).await {
             let req = build_get_request(path_and_query, authority.as_str())?;
-            match execute_on_conn_with_timeout(cached, req, uri, path_and_query, timeout).await {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match execute_on_conn_with_timeout(cached, req, uri, path_and_query, remaining).await {
                 Ok((status, body, reusable)) => {
                     if let Some(conn) = reusable {
                         self.put_cached_conn(conn).await;
@@ -136,22 +138,31 @@ impl PdHttpClient {
                 }
                 Err(err) => {
                     // The server may have closed an idle keep-alive socket or restarted; drop the
-                    // stale connection/TLS cache and retry once on a fresh connection.
+                    // stale connection/TLS cache and retry once within the remaining timeout budget.
                     debug!(
                         url = target_key.as_str(),
                         error:% = err;
                         "[pd] cached HTTP/1.1 connection failed; dialing fresh connection"
                     );
                     *self.tls_config.lock().await = None;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
                 }
             }
         }
 
         // 2. Fresh connection path: dial TCP (+ optional TLS) and cache the keep-alive connection
         //    if the server returns 200 OK without `Connection: close`.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::PdClientError(format!(
+                "PD HTTP request to '{uri}{path_and_query}' timed out after {timeout:?}"
+            )));
+        }
         let tls_config = self.get_tls_config(security_mgr).await?;
         let req = build_get_request(path_and_query, authority.as_str())?;
-        match dial_and_execute_http1(uri, &target_key, req, tls_config, timeout).await {
+        match dial_and_execute_http1(uri, &target_key, req, tls_config, remaining).await {
             Ok((status, body, reusable)) => {
                 if let Some(conn) = reusable {
                     self.put_cached_conn(conn).await;
@@ -992,44 +1003,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnects_after_idle_close_and_switches_on_pd_leader_change() {
+    async fn retries_once_when_cached_connection_drops_on_second_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let accepts_c = accepts.clone();
+        let completed_c = completed.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_num = accepts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let completed_c = completed_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let body = r#"{"min_resolved_ts":333000,"is_real_time":true,"stores_min_resolved_ts":null}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    completed_c.fetch_add(1, Ordering::SeqCst);
+
+                    if conn_num == 1 {
+                        // Keep socket #1 open so `take_cached_conn` hands it out for request 2,
+                        // then drop without replying once request 2 arrives on the reused socket.
+                        let _ = stream.read(&mut buf).await;
+                    }
+                });
+            }
+        });
+
+        let sec = SecurityManager::default();
+        let client = PdHttpClient::new();
+        let (ts, _) = client
+            .get_min_resolved_ts_by_stores_ids(
+                &[format!("http://{addr}")],
+                &sec,
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts, 333_000);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+
+        // Immediately issue request 2 on the still-open cached socket: server closes on read,
+        // exercising the retry-once fresh dial path.
+        let (ts, _) = client
+            .get_min_resolved_ts_by_stores_ids(
+                &[format!("http://{addr}")],
+                &sec,
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts, 333_000);
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn switches_away_from_open_cached_connection_on_pd_leader_change_and_reset() {
         let sec = SecurityManager::default();
         let client = PdHttpClient::new();
 
-        // 1. Server closes the socket after 1 request (without sending `Connection: close`):
-        //    the next request transparently reconnects and succeeds.
+        // leader1 keeps its HTTP/1.1 connection open across requests so `take_cached_conn` MUST
+        // reject it by `target_key` (not `is_closed()`) when the leader URL changes.
         let (leader1_addr, l1_accepts, l1_reqs, l1_srv) =
-            spawn_keepalive_http_server(333_000, 1).await;
-        let (ts, _) = client
-            .get_min_resolved_ts_by_stores_ids(
-                &[format!("http://{leader1_addr}")],
-                &sec,
-                Duration::from_secs(2),
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(ts, 333_000);
-        // Yield briefly so the server finishes closing the socket after request 1.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let (ts, _) = client
-            .get_min_resolved_ts_by_stores_ids(
-                &[format!("http://{leader1_addr}")],
-                &sec,
-                Duration::from_secs(2),
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(ts, 333_000);
-        assert_eq!(l1_reqs.load(Ordering::SeqCst), 2);
-        assert_eq!(l1_accepts.load(Ordering::SeqCst), 2);
-
-        // 2. PD leader switches from leader1 to leader2: client connects to leader2 and then
-        //    reuses leader2's keep-alive connection on subsequent calls.
+            spawn_keepalive_http_server(333_000, 10).await;
         let (leader2_addr, l2_accepts, l2_reqs, l2_srv) =
             spawn_keepalive_http_server(444_000, 10).await;
-        for _ in 0..2 {
+
+        let (ts, _) = client
+            .get_min_resolved_ts_by_stores_ids(
+                &[format!("http://{leader1_addr}")],
+                &sec,
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts, 333_000);
+        assert_eq!(l1_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(l1_reqs.load(Ordering::SeqCst), 1);
+
+        // Leader switches to leader2 while leader1's cached socket is still open:
+        // must hit leader2 (never leader1) and then reuse leader2's connection.
+        for expected_l2_reqs in 1..=2 {
             let (ts, _) = client
                 .get_min_resolved_ts_by_stores_ids(
                     &[
@@ -1043,12 +1118,13 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(ts, 444_000);
+            assert_eq!(l1_reqs.load(Ordering::SeqCst), 1);
+            assert_eq!(l2_reqs.load(Ordering::SeqCst), expected_l2_reqs);
+            assert_eq!(l2_accepts.load(Ordering::SeqCst), 1);
         }
-        assert_eq!(l2_reqs.load(Ordering::SeqCst), 2);
-        assert_eq!(l2_accepts.load(Ordering::SeqCst), 1);
 
-        // 3. Explicit reset (called on PD reconnect) drops the cached socket so the next request
-        //    dials a fresh connection.
+        // Explicit reset (called on PD reconnect) drops the cached socket so the next request
+        // dials a fresh connection.
         client.reset().await;
         let (ts, _) = client
             .get_min_resolved_ts_by_stores_ids(
