@@ -1,5 +1,6 @@
 mod client;
 mod cluster;
+mod http;
 mod low_resolution_ts;
 mod retry;
 mod safe_ts;
@@ -17,5 +18,4 @@ pub use self::retry::RetryClientTrait;
 pub use self::safe_ts::SafeTsCache;
 #[cfg(test)]
 pub(crate) use self::safe_ts::DC_LABEL_KEY;
-#[cfg(test)]
 pub(crate) use self::safe_ts::GLOBAL_TXN_SCOPE;

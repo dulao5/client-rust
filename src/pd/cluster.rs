@@ -51,6 +51,28 @@ impl Cluster {
         self.id
     }
 
+    /// Return PD member client URLs ordered with the current leader first, followed by other
+    /// cluster members (deduplicated, preserving order).
+    pub(crate) fn http_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(leader) = &self.members.leader {
+            for url in &leader.client_urls {
+                if !url.is_empty() && seen.insert(url.clone()) {
+                    urls.push(url.clone());
+                }
+            }
+        }
+        for member in &self.members.members {
+            for url in &member.client_urls {
+                if !url.is_empty() && seen.insert(url.clone()) {
+                    urls.push(url.clone());
+                }
+            }
+        }
+        urls
+    }
+
     pub async fn get_region(
         &self,
         key: Vec<u8>,
@@ -234,6 +256,10 @@ impl Connection {
     pub fn with_max_decoding_message_size(mut self, max_decoding_message_size: usize) -> Self {
         self.max_decoding_message_size = max_decoding_message_size;
         self
+    }
+
+    pub(crate) fn security_mgr(&self) -> &Arc<SecurityManager> {
+        &self.security_mgr
     }
 
     // go: pd/client servicediscovery.pdServiceDiscovery.Init L2

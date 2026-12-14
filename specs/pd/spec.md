@@ -50,16 +50,20 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 
 ### 3.1 `client-go` behavior
 
-- `tikv/kv.go` (`KVStore.updateSafeTS`, `GetMinSafeTS`, `storeSafeTs`):
-  - Periodically (default `2s` interval, `SafeTsUpdateInterval`) queries every non-tombstone TiKV store via `StoreSafeTS` RPC, updates per-store `safe_ts`, and computes `GetMinSafeTS(txnScope)` as the minimum `safe_ts` across matching stores (returning `0` when unavailable or stale).
+- `tikv/kv.go` (`KVStore.updateSafeTS`, `KVStore.updateGlobalTxnScopeTSFromPD`, `isValidSafeTS`, `GetMinSafeTS`, `storeSafeTs`) and `pd/client/http/interface.go` (`GetMinResolvedTSByStoresIDs`):
+  - Periodically (default `2s` interval, `SafeTsUpdateInterval`) attempts PD's cluster-level HTTP `GET /pd/api/v1/min-resolved-ts` first when `txnScope == "global"`. If PD returns `is_real_time == true` and a valid TS (`!= 0 && != u64::MAX`), monotonically updates `minSafeTS["global"]` and returns early without issuing any TiKV `StoreSafeTS` RPCs.
+  - Because `tikv/kv.go:850-852` binds the `store="cluster"` metric handles at Go package init time before TiDB calls `InitMetrics("tidb", "tikvclient")`, Go TiDB v8.5.8 never exposes `store="cluster"` series in `tidb_tikvclient_safets_update_counter` or `tidb_tikvclient_min_safets_gap_seconds` when the PD cluster shortcut succeeds.
+  - When `txnScope != "global"` or PD's cluster shortcut fails / returns `is_real_time == false` / `0` / `MaxUint64`, queries active stores via PD's per-store `GET /pd/api/v1/min-resolved-ts?scope=id1,id2,...` and falls back to per-store TiKV `StoreSafeTS` gRPCs for any store missing or returning `0`/`MaxUint64`, recording per-store `safets_update_counter` and `min_safets_gap_seconds` and computing `GetMinSafeTS(txnScope)` across matching stores.
   - Supports dynamic interval updates and pausing/resuming background refresh.
 
 ### 3.2 `client-rust` implementation
 
-- `src/pd/safe_ts.rs` (`SafeTsCache`), wired into `PdRpcClient` (`src/pd/client.rs`):
-  - Tracks per-store `safe_ts` and global/scoped `get_min_safe_ts(txn_scope)`, `safe_ts_for_store(store_id)`, configurable `update_interval` (`set_update_interval`), pause/resume (`set_refresh_enabled`), runtime relocation (`set_runtime`), and on-demand `update_safe_ts()`.
+- `src/pd/safe_ts.rs` (`SafeTsCache`), `src/pd/http.rs` (`get_min_resolved_ts_by_stores_ids`), wired into `RetryClient` (`src/pd/retry.rs`) and `PdRpcClient` (`src/pd/client.rs`):
+  - Implements pure-Rust HTTP/1.1 + rustls (CA-only and mTLS via `SecurityManager`) `GET /pd/api/v1/min-resolved-ts` (cluster-level and `?scope=...` per-store), iterating PD leader client URLs first then follower URLs with `no_need_retry` fast-fail on 400/403/404 and `is_real_time == false` rejection.
+  - Mirrors `updateGlobalTxnScopeTSFromPD` early return when `txn_scope == "global"` (default) and PD returns a valid cluster TS, skipping `store_fetcher`, `StoreSafeTS` gRPCs, and `tidb_tikvclient_safets_*` metric emissions for Go TiDB v8.5.8 `/metrics` parity (`dulao5/tidb-rs#1098`).
+  - Falls back to per-store PD HTTP lookup and per-store TiKV `StoreSafeTS` gRPCs on PD error / `is_real_time == false` / `0` / `u64::MAX` or non-global `txn_scope`, tracking per-store `safe_ts`, global/scoped `get_min_safe_ts(txn_scope)`, `safe_ts_for_store(store_id)`, configurable `txn_scope` (`set_txn_scope`), `update_interval` (`set_update_interval`), pause/resume (`set_refresh_enabled`), runtime relocation (`set_runtime`), and on-demand `update_safe_ts()`.
   - Uses `Weak` references and a stop watch channel so background refresh terminates cleanly on client drop without reference cycles.
-  - Covered by failpoint and live-cluster tests (`src/pd/safe_ts.rs`, `tests/integration_tests.rs`).
+  - Covered by HTTP/TLS, unit, failpoint, mock end-to-end, and live-cluster tests (`src/pd/http.rs`, `src/pd/safe_ts.rs`, `src/transaction/client.rs`, `tests/integration_tests.rs`).
 
 ---
 
@@ -89,11 +93,11 @@ Line-by-line audit of all **106** TiDB-called functions across all 10 `pd/client
     - `PdMessage::send` (`src/pd/cluster.rs`) classifies PD `header.error` as `Error::PdClientError` (retried by `Error::is_pd_rpc_error()` / `BoPDRPC`, while store-not-found fast-fails without retrying).
     - `RetryClient::get_store` maps `NodeState::Removed` to `Ok(None)` (`handle_store_response`) and `RegionCache` / `SafeTsCache` treat `NodeState::Removed` as tombstone; `RetryClient::update_safepoint` / `PdClient::update_safepoint` / `TransactionClient::update_gc_safepoint` return `Result<u64>` (`new_safe_point`, preserving `TransactionClient::gc -> Result<bool>`).
   - **`#88` (P1, availability — PD Region-Meta Circuit Breaker)**: `circuitbreaker.{NewCircuitBreaker, CircuitBreaker.ChangeSettings, FromContext, WithCircuitBreaker}` are absent (blocks PD overload fast-fail and `tidb-rs` `ChangePDMetadataCircuitBreakerErrorRateThresholdRatio` hook).
-  - **`#89` (P1, availability/correctness — `pd/client/http` client, 13 P1 funcs)**: `client-rust` currently implements `0 / 48` `pd/client/http` functions (`reqwest` in `Cargo.toml` is dev-only):
+  - **`#89` (P1, availability/correctness — `pd/client/http` client, 13 P1 funcs)**: `client-rust` implements `1 / 48` `pd/client/http` functions (`GetMinResolvedTSByStoresIDs` in `src/pd/http.rs` via pure-Rust `hyper` + `rustls`, wired into `SafeTsCache` for `dulao5/tidb-rs#1098`; `reqwest` in `Cargo.toml` remains dev-only):
     - Bootstrap, TLS & lifecycle (4 P1, 4 P2): `NewClientWithServiceDiscovery`, `NewClient`, `WithTLSConfig`, `Close`.
     - HTTP Region inspection & dedup (6 P1): `GetRegionByID`, `GetRegionByKey`, `GetRegions`, `GetRegionsByKeyRange`, `GetRegionsByStoreID`, `RegionsInfo.Merge` (`TIKV_REGION_STATUS`, `TIKV_REGION_PEERS`, `SHOW TABLE ... REGIONS`, `ADD INDEX`).
     - Store & region-status stats (3 P1): `GetStores`, `GetStore`, `GetRegionStatusByKeyRange` (`TIKV_STORE_STATUS`, `TABLE_STORAGE_STATS`, `ANALYZE`, `ADD INDEX` / `IMPORT INTO` disk check).
-    - Remaining 33 P2 + 2 X HTTP functions cover SafeTS HTTP shortcut (`GetMinResolvedTSByStoresIDs`, covered via gRPC fallback), placement rules/groups & region labels (14 funcs: 12 P2, 2 X), and schedulers/affinity/diagnostics (16 P2).
+    - Remaining 32 P2 + 2 X HTTP functions cover placement rules/groups & region labels (14 funcs: 12 P2, 2 X) and schedulers/affinity/diagnostics (16 P2); `GetMinResolvedTSByStoresIDs` is now implemented in `src/pd/http.rs`.
 - **Cross-referenced existing P1 issues**:
   - **`#80`**: `client.GetExternalTimestamp`, `client.SetExternalTimestamp`.
   - **`#83`**: `resource_group/controller` (`NewResourceGroupController`, `Start`, `OnRequestWait`, `OnResponseWait`, `IsBackgroundRequest`).
@@ -121,5 +125,6 @@ Line-by-line audit of `internal/apicodec` (**64** functions: `40 mapped` [`3 L1 
 | `tso.tsoDispatcher` (`processRequests`, `deadlineWatcher`) | `pd/client/clients/tso/dispatcher.go:324` | `src/pd/timestamp.rs` `TimestampOracle` | L2 | Batched `Tso` stream, `3s` batch deadline, `15s` wait backstop |
 | `pd.client.ScanRegions` / `BatchScanRegions` | `pd/client/client.go:994-1094` | `src/pd/cluster.rs`, `src/pd/retry.rs` `scan_regions`, `batch_scan_regions` | L2 | Fast-fail on `Unimplemented`; modern & legacy response decoding |
 | `pd.handleRegionsResponse` / `handleBatchRegionsResponse` | `pd/client/client.go` | `src/pd/retry.rs` `regions_from_scan_response`, `regions_from_batch_scan_response` | L2 | Normalizes zeroed `Peer { id: 0, store_id: 0 }` leaders to `None` |
-| `tikv.KVStore.updateSafeTS` / `GetMinSafeTS` | `tikv/kv.go` | `src/pd/safe_ts.rs` `SafeTsCache` | L2 | Periodic `StoreSafeTS` refresh + `get_min_safe_ts` |
+| `tikv.KVStore.updateSafeTS` / `updateGlobalTxnScopeTSFromPD` / `isValidSafeTS` / `GetMinSafeTS` | `tikv/kv.go:621-888` | `src/pd/safe_ts.rs` `SafeTsCache` | L2 | PD cluster-level `min-resolved-ts` early return + per-store PD HTTP / TiKV `StoreSafeTS` fallback |
+| `http.client.GetMinResolvedTSByStoresIDs` / `noNeedRetry` | `pd/client/http/interface.go:1009-1040`, `http/client.go:183-187` | `src/pd/http.rs`, `src/pd/retry.rs` | L2 | Pure-Rust HTTP/1.1 + rustls (CA/mTLS) client over leader-first PD member URLs |
 | `locate.CodecPDClient` | `internal/locate/pd_codec.go:52-204` | `src/pd/client.rs` `CodecRetryClient` | L2 | Encodes PD queries and decodes region bounds once on insert |

@@ -271,6 +271,24 @@ impl RetryClient<Cluster> {
             timeout,
         })
     }
+
+    // go: pd/client http.client.GetMinResolvedTSByStoresIDs L2
+    pub(crate) async fn get_min_resolved_ts_by_stores_ids(
+        &self,
+        store_ids: &[u64],
+    ) -> Result<(u64, std::collections::HashMap<u64, u64>)> {
+        let urls = {
+            let cluster = Arc::clone(&*self.cluster.read().await);
+            cluster.http_urls()
+        };
+        super::http::get_min_resolved_ts_by_stores_ids(
+            &urls,
+            self.connection.security_mgr().as_ref(),
+            self.timeout,
+            store_ids,
+        )
+        .await
+    }
 }
 
 #[async_trait]
