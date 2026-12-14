@@ -358,13 +358,13 @@ impl Backoff {
 
     // go: client-go retry.Backoffer.GetBackoffSleepMS L1
     /// client-go `Backoffer.GetBackoffSleepMS()` (backoff.go:341): sleep in ms per kind,
-    /// keyed like [`backoff_times`](Backoff::backoff_times). Kinds that never slept are
-    /// absent; empty for other backoffs or before any sleep.
+    /// keyed like [`backoff_times`](Backoff::backoff_times). As in client-go, a kind that
+    /// backed off is listed even if it slept 0 ms; kinds that never backed off are absent.
     pub fn backoff_sleep_ms(&self) -> BTreeMap<&'static str, u64> {
         self.with_budget_state(|state| {
             BackoffType::ALL
                 .into_iter()
-                .filter(|t| state.slept_ms[*t as usize] > 0)
+                .filter(|t| state.backoff_times[*t as usize] > 0)
                 .map(|t| (t.go_config(), state.slept_ms[t as usize]))
                 .collect()
         })
@@ -1103,6 +1103,15 @@ mod test {
         // regionMiss: 2 + 4 + 8 ms (base 2, no jitter); the two kinds add up to the total.
         assert_eq!(sleep["regionMiss"], 14);
         assert_eq!(sleep.values().sum::<u64>(), read.total_sleep_ms());
+
+        // A backoff capped to 0 ms is still listed, with 0 (client-go records realSleep).
+        let mut stale = read.clone();
+        assert_eq!(
+            stale.next_delay_capped(BackoffType::StaleCommand, Some(Duration::ZERO)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(read.backoff_sleep_ms()["staleCommand"], 0);
+        assert_eq!(read.backoff_times()["staleCommand"], 1);
 
         let mut forked = read.fork();
         forked.next_delay_for(BackoffType::RegionMiss).unwrap();
