@@ -2,6 +2,7 @@
 
 // https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -320,23 +321,54 @@ impl Backoff {
             .map(|(t, _)| t)
     }
 
-    #[cfg(test)]
-    pub(crate) fn backoff_times_map(&self) -> std::collections::BTreeMap<&'static str, u32> {
-        let mut out = std::collections::BTreeMap::new();
+    /// Runs `f` on a started time budget's state; `None` for other backoffs or a template.
+    fn with_budget_state<R>(&self, f: impl FnOnce(&BudgetState) -> R) -> Option<R> {
         let BackoffKind::TimeBudget(TimeBudget {
             state: Some(state), ..
         }) = &self.kind
         else {
-            return out;
+            return None;
         };
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        for kind in BackoffType::ALL {
-            let times = state.backoff_times[kind as usize];
-            if times > 0 {
-                out.insert(kind.go_config(), times);
-            }
-        }
-        out
+        Some(f(&state.lock().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    // go: client-go retry.Backoffer.GetBackoffTimes L1
+    /// client-go `Backoffer.GetBackoffTimes()` (backoff.go:327): how many times this time
+    /// budget backed off, per kind, keyed by client-go's config name (`regionMiss`,
+    /// `txnLockFast`, ...). Kinds never used are absent; empty for other backoffs or before
+    /// any sleep. A [fork](Backoff::fork) starts with its parent's counts and counts on its own.
+    pub fn backoff_times(&self) -> BTreeMap<&'static str, u32> {
+        self.with_budget_state(|state| {
+            BackoffType::ALL
+                .into_iter()
+                .filter(|t| state.backoff_times[*t as usize] > 0)
+                .map(|t| (t.go_config(), state.backoff_times[t as usize]))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    // go: client-go retry.Backoffer.GetTotalBackoffTimes L1
+    /// client-go `Backoffer.GetTotalBackoffTimes()` (backoff.go:332): the sum of
+    /// [`backoff_times`](Backoff::backoff_times).
+    pub fn total_backoff_times(&self) -> u32 {
+        self.with_budget_state(|state| state.backoff_times.iter().sum())
+            .unwrap_or(0)
+    }
+
+    // go: client-go retry.Backoffer.GetBackoffSleepMS L1
+    /// client-go `Backoffer.GetBackoffSleepMS()` (backoff.go:341): sleep in ms per kind,
+    /// keyed like [`backoff_times`](Backoff::backoff_times). Kinds that never slept are
+    /// absent; empty for other backoffs or before any sleep.
+    pub fn backoff_sleep_ms(&self) -> BTreeMap<&'static str, u64> {
+        self.with_budget_state(|state| {
+            BackoffType::ALL
+                .into_iter()
+                .filter(|t| state.slept_ms[*t as usize] > 0)
+                .map(|t| (t.go_config(), state.slept_ms[t as usize]))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// The error to return when this backoff refuses another retry after `error`,
@@ -1035,6 +1067,47 @@ mod test {
             template.clone().next_delay_for(BackoffType::RegionMiss),
             Some(Duration::from_millis(2))
         );
+    }
+
+    /// client-go `GetBackoffTimes` / `GetTotalBackoffTimes` / `GetBackoffSleepMS`
+    /// (backoff.go:327-343): per-kind counts and sleep, keyed by config name, shared by
+    /// clones of a started budget and copied into a fork.
+    #[test]
+    fn test_time_budget_backoff_accessors() {
+        let template = Backoff::time_budget(20_000);
+        assert!(template.backoff_times().is_empty());
+        assert_eq!(template.total_backoff_times(), 0);
+        assert!(Backoff::no_backoff().backoff_sleep_ms().is_empty());
+
+        let mut read = template.start();
+        let mut resolution = read.clone();
+        for _ in 0..3 {
+            read.next_delay_for(BackoffType::RegionMiss).unwrap();
+        }
+        for _ in 0..2 {
+            resolution
+                .next_delay_for(BackoffType::TikvLockFast)
+                .unwrap();
+        }
+        let times = read.backoff_times();
+        assert_eq!(
+            times.into_iter().collect::<Vec<_>>(),
+            vec![("regionMiss", 3), ("txnLockFast", 2)]
+        );
+        assert_eq!(read.total_backoff_times(), 5);
+        let sleep = read.backoff_sleep_ms();
+        assert_eq!(
+            sleep.keys().copied().collect::<Vec<_>>(),
+            ["regionMiss", "txnLockFast"]
+        );
+        // regionMiss: 2 + 4 + 8 ms (base 2, no jitter); the two kinds add up to the total.
+        assert_eq!(sleep["regionMiss"], 14);
+        assert_eq!(sleep.values().sum::<u64>(), read.total_sleep_ms());
+
+        let mut forked = read.fork();
+        forked.next_delay_for(BackoffType::RegionMiss).unwrap();
+        assert_eq!(forked.backoff_times()["regionMiss"], 4);
+        assert_eq!(read.backoff_times()["regionMiss"], 3);
     }
 
     /// `fork` (client-go `Fork` / `Clone`, backoff.go:259-292): keeps the sleep spent so far,

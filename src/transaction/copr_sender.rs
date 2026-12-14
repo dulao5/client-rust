@@ -5018,7 +5018,7 @@ mod tests {
                 )
                 .await;
             let actual_backoff_times: std::collections::BTreeMap<String, u32> = backoff
-                .backoff_times_map()
+                .backoff_times()
                 .into_iter()
                 .map(|(k, v)| (k.to_owned(), v))
                 .collect();
