@@ -413,13 +413,30 @@ impl Client {
             .map_or(0, |cache| cache.get_min_safe_ts(txn_scope))
     }
 
-    /// Refresh per-store `safe_ts` once from every active store (`StoreSafeTS`) and recompute
-    /// per-scope minimum `safe_ts`.
+    /// Refresh `safe_ts` once: queries PD's cluster-level `min-resolved-ts` HTTP API first when
+    /// `txn_scope == "global"` and falls back to per-store PD HTTP / TiKV `StoreSafeTS` gRPCs.
     pub async fn update_safe_ts(&self) -> Result<()> {
         match self.pd.safe_ts_cache() {
             Some(cache) => cache.update_safe_ts().await,
             None => Err(Error::Unimplemented),
         }
+    }
+
+    /// Configure the transaction scope (`""` normalizes to `"global"`) used when refreshing
+    /// `safe_ts`. Non-global scopes bypass PD's cluster-level shortcut so per-zone `min_safe_ts`
+    /// values are populated.
+    pub fn set_safe_ts_txn_scope(&self, txn_scope: impl Into<String>) {
+        if let Some(cache) = self.pd.safe_ts_cache() {
+            cache.set_txn_scope(txn_scope);
+        }
+    }
+
+    /// Return the configured transaction scope used by `safe_ts` refreshes.
+    pub fn safe_ts_txn_scope(&self) -> String {
+        self.pd.safe_ts_cache().map_or_else(
+            || crate::pd::GLOBAL_TXN_SCOPE.to_owned(),
+            SafeTsCache::txn_scope,
+        )
     }
 
     /// Set the periodic background `safe_ts` refresh interval (must be > 0).
@@ -1622,6 +1639,378 @@ mod tests {
         assert!(stale <= cached.version());
 
         pd_srv.abort();
+        tikv1_srv.abort();
+        tikv2_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn transaction_client_safe_ts_prefers_pd_min_resolved_ts_and_falls_back_on_error() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        use crate::proto::metapb;
+        use crate::proto::pdpb;
+        use crate::BatchConfig;
+
+        const CLUSTER_ID: u64 = 109_800_001;
+        const STORE_1_ID: u64 = 41_098;
+        const STORE_2_ID: u64 = 41_099;
+
+        #[derive(Clone)]
+        struct FakePd {
+            pd_grpc_addr: String,
+            pd_http_addr: String,
+            stores: Vec<metapb::Store>,
+        }
+
+        impl NamedService for FakePd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc(String, String);
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let leader = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![format!("http://{}", self.0)],
+                    ..Default::default()
+                };
+                let http_member = pdpb::Member {
+                    member_id: 2,
+                    client_urls: vec![format!("http://{}", self.1)],
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: CLUSTER_ID,
+                        ..Default::default()
+                    }),
+                    members: vec![leader.clone(), http_member],
+                    leader: Some(leader),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct AllStoresSvc(Vec<metapb::Store>);
+        impl UnaryService<pdpb::GetAllStoresRequest> for AllStoresSvc {
+            type Response = pdpb::GetAllStoresResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _: tonic::Request<pdpb::GetAllStoresRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetAllStoresResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: CLUSTER_ID,
+                        ..Default::default()
+                    }),
+                    stores: self.0.clone(),
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakePd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let pd = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(MembersSvc(pd.pd_grpc_addr, pd.pd_http_addr), req)
+                                .await
+                        }
+                        "/pdpb.PD/GetAllStores" => {
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(AllStoresSvc(pd.stores), req)
+                                .await
+                        }
+                        "/pdpb.PD/Tso" => http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "12")
+                            .body(tonic::body::empty_body())
+                            .unwrap(),
+                        other => panic!("unexpected PD RPC: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct FakeTikvSafeTs {
+            safe_ts: u64,
+            calls: Arc<AtomicUsize>,
+        }
+        impl NamedService for FakeTikvSafeTs {
+            const NAME: &'static str = "tikvpb.Tikv";
+        }
+
+        struct StoreSafeTsSvc {
+            safe_ts: u64,
+            calls: Arc<AtomicUsize>,
+        }
+        impl UnaryService<kvrpcpb::StoreSafeTsRequest> for StoreSafeTsSvc {
+            type Response = kvrpcpb::StoreSafeTsResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _: tonic::Request<kvrpcpb::StoreSafeTsRequest>) -> Self::Future {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                futures::future::ready(Ok(tonic::Response::new(kvrpcpb::StoreSafeTsResponse {
+                    safe_ts: self.safe_ts,
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FakeTikvSafeTs
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let svc = StoreSafeTsSvc {
+                    safe_ts: self.safe_ts,
+                    calls: self.calls.clone(),
+                };
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let resp = match path.as_str() {
+                        "/tikvpb.Tikv/GetStoreSafeTS" => grpc.unary(svc, req).await,
+                        other => panic!("unexpected TiKV RPC: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        async fn spawn_tikv(
+            safe_ts: u64,
+            calls: Arc<AtomicUsize>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(FakeTikvSafeTs { safe_ts, calls })
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            (addr, handle)
+        }
+
+        let pd_cluster_ts = 777_000u64 << 18;
+        let tikv1_ts = 850_000u64 << 18;
+        let tikv2_ts = 800_000u64 << 18;
+        let tikv_calls = Arc::new(AtomicUsize::new(0));
+        let (tikv1_addr, tikv1_srv) = spawn_tikv(tikv1_ts, tikv_calls.clone()).await;
+        let (tikv2_addr, tikv2_srv) = spawn_tikv(tikv2_ts, tikv_calls.clone()).await;
+
+        let pd_http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_http_addr = pd_http_listener.local_addr().unwrap().to_string();
+        let pd_http_calls = Arc::new(AtomicUsize::new(0));
+        let pd_http_realtime = Arc::new(AtomicBool::new(true));
+        let pd_http_srv = tokio::spawn({
+            let pd_http_calls = pd_http_calls.clone();
+            let pd_http_realtime = pd_http_realtime.clone();
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = pd_http_listener.accept().await else {
+                        break;
+                    };
+                    let pd_http_calls = pd_http_calls.clone();
+                    let pd_http_realtime = pd_http_realtime.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        // `try_connect_leader` probes cluster members with gRPC (HTTP/2 preface);
+                        // close non-HTTP/1.1 probes cleanly so only PD HTTP API requests are served.
+                        if !first_line.starts_with("GET /pd/api/v1/min-resolved-ts") {
+                            return;
+                        }
+                        pd_http_calls.fetch_add(1, Ordering::SeqCst);
+                        let body = if pd_http_realtime.load(Ordering::SeqCst) {
+                            format!(
+                                r#"{{"min_resolved_ts":{pd_cluster_ts},"is_real_time":true,"stores_min_resolved_ts":null}}"#
+                            )
+                        } else {
+                            r#"{"min_resolved_ts":0,"is_real_time":false,"stores_min_resolved_ts":null}"#.to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_grpc_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_incoming = TcpIncoming::from_listener(pd_listener, true, None).unwrap();
+        let pd_srv = tokio::spawn({
+            let pd_grpc_addr = pd_grpc_addr.clone();
+            let pd_http_addr = pd_http_addr.clone();
+            async move {
+                let _ = Server::builder()
+                    .add_service(FakePd {
+                        pd_grpc_addr,
+                        pd_http_addr,
+                        stores: vec![
+                            metapb::Store {
+                                id: STORE_1_ID,
+                                address: tikv1_addr,
+                                labels: vec![metapb::StoreLabel {
+                                    key: crate::pd::DC_LABEL_KEY.to_owned(),
+                                    value: "z1".to_owned(),
+                                }],
+                                ..Default::default()
+                            },
+                            metapb::Store {
+                                id: STORE_2_ID,
+                                address: tikv2_addr,
+                                labels: vec![metapb::StoreLabel {
+                                    key: crate::pd::DC_LABEL_KEY.to_owned(),
+                                    value: "z2".to_owned(),
+                                }],
+                                ..Default::default()
+                            },
+                        ],
+                    })
+                    .serve_with_incoming(pd_incoming)
+                    .await;
+            }
+        });
+
+        let config = Config::default().with_batch(BatchConfig {
+            max_batch_size: 0,
+            ..Default::default()
+        });
+        let client = Client::new_with_config(vec![pd_grpc_addr], config)
+            .await
+            .unwrap();
+
+        // 1. Cluster-level PD min-resolved-ts succeeds: updates global min_safe_ts without
+        //    calling TiKV StoreSafeTS or emitting per-store / store="cluster" safets metrics.
+        client.update_safe_ts().await.unwrap();
+        assert_eq!(client.get_min_safe_ts("global"), pd_cluster_ts);
+        assert_eq!(client.get_min_safe_ts(""), pd_cluster_ts);
+        assert_eq!(pd_http_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tikv_calls.load(Ordering::SeqCst), 0);
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let has_store_or_cluster_metric = |family_name: &str| {
+                prometheus::gather()
+                    .into_iter()
+                    .filter(|mf| mf.get_name() == family_name)
+                    .flat_map(|mf| mf.get_metric().to_vec())
+                    .any(|m| {
+                        m.get_label().iter().any(|l| {
+                            l.get_name() == "store"
+                                && matches!(l.get_value(), "41098" | "41099" | "cluster")
+                        })
+                    })
+            };
+            assert!(
+                !has_store_or_cluster_metric("tidb_tikvclient_safets_update_counter"),
+                "cluster PD path must not emit tidb_tikvclient_safets_update_counter"
+            );
+            assert!(
+                !has_store_or_cluster_metric("tidb_tikvclient_min_safets_gap_seconds"),
+                "cluster PD path must not emit tidb_tikvclient_min_safets_gap_seconds"
+            );
+        }
+
+        // 2. When PD reports `is_real_time: false`, fall back to per-store StoreSafeTS gRPC.
+        pd_http_realtime.store(false, Ordering::SeqCst);
+        client.update_safe_ts().await.unwrap();
+        assert_eq!(tikv_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.get_min_safe_ts("global"), tikv2_ts);
+        assert_eq!(client.get_min_safe_ts("z1"), tikv1_ts);
+        assert_eq!(client.get_min_safe_ts("z2"), tikv2_ts);
+
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let has_store_metric = |family_name: &str, store: &str| {
+                prometheus::gather()
+                    .into_iter()
+                    .filter(|mf| mf.get_name() == family_name)
+                    .flat_map(|mf| mf.get_metric().to_vec())
+                    .any(|m| {
+                        m.get_label()
+                            .iter()
+                            .any(|l| l.get_name() == "store" && l.get_value() == store)
+                    })
+            };
+            assert!(has_store_metric(
+                "tidb_tikvclient_safets_update_counter",
+                "41098"
+            ));
+            assert!(has_store_metric(
+                "tidb_tikvclient_min_safets_gap_seconds",
+                "41098"
+            ));
+        }
+
+        pd_srv.abort();
+        pd_http_srv.abort();
         tikv1_srv.abort();
         tikv2_srv.abort();
     }

@@ -42,9 +42,9 @@ fn load_pem_file(tag: &str, path: &Path) -> Result<Vec<u8>> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct TlsMaterials {
-    ca: Vec<u8>,
-    identity: Option<(Vec<u8>, Vec<u8>)>,
+pub(crate) struct TlsMaterials {
+    pub(crate) ca: Vec<u8>,
+    pub(crate) identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Manages TLS credentials and gRPC transport settings for connections to PD and TiKV.
@@ -320,7 +320,7 @@ impl SecurityManager {
         Ok(builder)
     }
 
-    async fn load_tls_materials(&self) -> Result<TlsMaterials> {
+    pub(crate) async fn load_tls_materials(&self) -> Result<TlsMaterials> {
         let ca_path = self
             .ca_path
             .clone()
@@ -458,7 +458,7 @@ mod linux_tcp_user_timeout {
 use linux_tcp_user_timeout::TcpUserTimeoutConnector;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::convert::Infallible;
     use std::fs::File;
     use std::io::Write;
@@ -490,7 +490,7 @@ mod tests {
     use crate::proto::tikvpb::tikv_client::TikvClient;
 
     // Self-signed test ECDSA P-256 PKI (valid 2026..2126) with server SAN `DNS:localhost, IP:127.0.0.1`.
-    const TEST_CA_CERT_PEM: &str = "\
+    pub(crate) const TEST_CA_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----\n\
 MIIBejCCASCgAwIBAgIUVkz7jtydEQnk+jGBnhHCFyvTgxkwCgYIKoZIzj0EAwIw\n\
 GjEYMBYGA1UEAwwPVGVzdCBDbHVzdGVyIENBMCAXDTI2MTIwMTA5NTQ1MFoYDzIx\n\
@@ -502,7 +502,7 @@ kMkOmHa5YvswCgYIKoZIzj0EAwIDSAAwRQIgC3mYk+Z5J+8pHZlACMb6i1/87/Th\n\
 BtqpvRfaBcz6qBgCIQCqJ+bzMh4NXDyiEU0ybgYJaISIhLB4isY/PDmhWvkUZQ==\n\
 -----END CERTIFICATE-----\n";
 
-    const TEST_SERVER_CERT_PEM: &str = "\
+    pub(crate) const TEST_SERVER_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----\n\
 MIIBwjCCAWigAwIBAgIUbZNYdvIP1scA3J2LQum4LwGIbiQwCgYIKoZIzj0EAwIw\n\
 GjEYMBYGA1UEAwwPVGVzdCBDbHVzdGVyIENBMCAXDTI2MTIwMTA5NTQ1MFoYDzIx\n\
@@ -516,14 +516,14 @@ RQIgUWTY1kapAgycdh/VlS0cuFXDuLBY8TwTHZqMLrwrVs8CIQDKzq73Sw9bJt4M\n\
 HIUkJ5gonDXabW5UKZ4p0TVID2/V/g==\n\
 -----END CERTIFICATE-----\n";
 
-    const TEST_SERVER_KEY_PEM: &str = "\
+    pub(crate) const TEST_SERVER_KEY_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----\n\
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPUc6OZbeX1HxEWcP\n\
 HueAXk7lNH/MhBuDfGmFgd+8uEChRANCAARo29Rbi4w+4CQ98wQvb32/ZKicf9qG\n\
 YiBr14mhzhV/KbVHs2G4bCdHwIuTi+c6Fc2Xovw4ad/fwsT8C7vEdKCn\n\
 -----END PRIVATE KEY-----\n";
 
-    const TEST_CLIENT_CERT_PEM: &str = "\
+    pub(crate) const TEST_CLIENT_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----\n\
 MIIBpzCCAUygAwIBAgIUbZNYdvIP1scA3J2LQum4LwGIbiUwCgYIKoZIzj0EAwIw\n\
 GjEYMBYGA1UEAwwPVGVzdCBDbHVzdGVyIENBMCAXDTI2MTIwMTA5NTQ1MFoYDzIx\n\
@@ -536,7 +536,7 @@ drli+zAKBggqhkjOPQQDAgNJADBGAiEA5tkVZZdjJ+7OsOjHYcgdSKNreFkv0L7I\n\
 T7oQsVQf/OsCIQDddAxTmd1cWRKSvk13VVGW37usIT1BZq79plXA5FHv4g==\n\
 -----END CERTIFICATE-----\n";
 
-    const TEST_CLIENT_KEY_PEM: &str = "\
+    pub(crate) const TEST_CLIENT_KEY_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----\n\
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvFVihbrcEk1Dh80Q\n\
 cFswqhlXcuUBw5oX8X9bQtS4JoGhRANCAATGtCr5JuwZXnFWiQufG+uEcqTnUlRS\n\

@@ -1,11 +1,15 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Per-store SafeTS cache and background updater (client-go `KVStore.updateSafeTS` /
-//! `GetMinSafeTS`, `tikv/kv.go:621-819`).
+//! Per-store and PD cluster-level SafeTS cache and background updater (client-go
+//! `KVStore.updateSafeTS` / `updateGlobalTxnScopeTSFromPD` / `GetMinSafeTS`,
+//! `tikv/kv.go:621-888`).
 //!
-//! Queries `StoreSafeTS` across active TiKV stores, tracks the monotonically non-decreasing per-store
-//! `safe_ts`, and derives the minimum `safe_ts` per `txn_scope` (`"global"` / `""` across all
-//! active stores, or per `zone` label).
+//! When configured with a PD min-resolved-ts HTTP fetcher and `"global"` transaction scope
+//! (default), tries PD's cluster-level `GET /pd/api/v1/min-resolved-ts` first and returns early
+//! when valid, avoiding per-store `StoreSafeTS` gRPCs. Otherwise falls back to querying PD's
+//! per-store `GET /pd/api/v1/min-resolved-ts?scope=...` and then per-store TiKV `StoreSafeTS`
+//! gRPCs for any store missing or returning `0`/`u64::MAX`, tracking the monotonically
+//! non-decreasing per-store `safe_ts` and deriving the minimum `safe_ts` per `txn_scope`.
 //!
 //! Background periodic refresh is **disabled by default** so clients that do not opt in issue
 //! zero background KV/PD RPCs.
@@ -44,6 +48,16 @@ pub type SafeTsStoreFetcher = Arc<
     dyn Fn() -> BoxFuture<'static, Result<Vec<(metapb::Store, Store)>>> + Send + Sync + 'static,
 >;
 
+/// Asynchronously fetches cluster-level (`store_ids.is_empty()`) or per-store
+/// (`!store_ids.is_empty()`) minimum resolved timestamps from PD's HTTP API
+/// (`/pd/api/v1/min-resolved-ts`).
+pub type PdMinResolvedTsFetcher = Arc<
+    dyn Fn(Vec<u64>) -> BoxFuture<'static, Result<(u64, HashMap<u64, u64>)>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RefreshConfig {
     enabled: bool,
@@ -65,6 +79,8 @@ struct Inner {
     safe_ts: Mutex<HashMap<u64, u64>>,
     min_safe_ts: Mutex<HashMap<String, u64>>,
     store_fetcher: Mutex<Option<SafeTsStoreFetcher>>,
+    pd_min_resolved_ts_fetcher: Mutex<Option<PdMinResolvedTsFetcher>>,
+    txn_scope: Mutex<String>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     config_tx: watch::Sender<RefreshConfig>,
     refresh_control: Mutex<()>,
@@ -120,6 +136,8 @@ impl SafeTsCache {
                 safe_ts: Mutex::new(HashMap::new()),
                 min_safe_ts: Mutex::new(HashMap::new()),
                 store_fetcher: Mutex::new(None),
+                pd_min_resolved_ts_fetcher: Mutex::new(None),
+                txn_scope: Mutex::new(GLOBAL_TXN_SCOPE.to_owned()),
                 runtime: Mutex::new(None),
                 config_tx,
                 refresh_control: Mutex::new(()),
@@ -143,6 +161,45 @@ impl SafeTsCache {
             .store_fetcher
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+    }
+
+    /// Install or replace the PD HTTP min-resolved-ts fetcher used by
+    /// [`Self::update_safe_ts`] before falling back to per-store `StoreSafeTS` gRPCs.
+    pub fn set_pd_min_resolved_ts_fetcher(&self, fetcher: PdMinResolvedTsFetcher) {
+        *self
+            .inner
+            .pd_min_resolved_ts_fetcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+    }
+
+    /// Configure the client's transaction scope (`""` normalizes to `"global"`).
+    ///
+    /// When set to `"global"`, [`Self::update_safe_ts`] attempts PD's cluster-level
+    /// `GET /pd/api/v1/min-resolved-ts` shortcut first; any other scope skips the cluster
+    /// shortcut and populates per-zone scopes (matching `client-go`
+    /// `KVStore.updateGlobalTxnScopeTSFromPD`).
+    pub fn set_txn_scope(&self, txn_scope: impl Into<String>) {
+        let scope = txn_scope.into();
+        let normalized = if scope.is_empty() {
+            GLOBAL_TXN_SCOPE.to_owned()
+        } else {
+            scope
+        };
+        *self
+            .inner
+            .txn_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = normalized;
+    }
+
+    /// Return the configured transaction scope used by [`Self::update_safe_ts`].
+    pub fn txn_scope(&self) -> String {
+        self.inner
+            .txn_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Configure the Tokio runtime handle used when spawning background refresh loops.
@@ -254,8 +311,63 @@ impl Inner {
             .or_else(|| tokio::runtime::Handle::try_current().ok())
     }
 
+    // go: client-go tikv.KVStore.updateGlobalTxnScopeTSFromPD L2
+    async fn update_global_txn_scope_ts_from_pd(&self) -> bool {
+        let is_global = self
+            .txn_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == GLOBAL_TXN_SCOPE;
+        if !is_global {
+            return false;
+        }
+        let pd_fetcher = self
+            .pd_min_resolved_ts_fetcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(pd_fetcher) = pd_fetcher else {
+            return false;
+        };
+
+        match pd_fetcher(Vec::new()).await {
+            Err(err) => {
+                debug!(error:% = err; "get resolved TS from PD failed");
+                false
+            }
+            Ok((cluster_min_safe_ts, _)) => {
+                if !is_valid_safe_ts(cluster_min_safe_ts) {
+                    return false;
+                }
+                // Metrics parity with Go TiDB v8.5.8 (`tikv/kv.go:850-852`,
+                // `dulao5/tidb-rs#1098`): client-go binds `skipSafeTSUpdateCounter`,
+                // `successSafeTSUpdateCounter`, and `clusterMinSafeTSGap` (`store="cluster"`) at
+                // package init time before TiDB calls `InitMetrics("tidb", "tikvclient")`, so Go
+                // TiDB v8.5.8 never exposes `store="cluster"` in
+                // `tidb_tikvclient_safets_update_counter` or
+                // `tidb_tikvclient_min_safets_gap_seconds`. We therefore update `min_safe_ts`
+                // monotonically and return early here without emitting `SAFE_TS_UPDATE` or
+                // `MIN_SAFE_TS_GAP`; those families are recorded only on the per-store fallback
+                // path below.
+                let mut min_map = self.min_safe_ts.lock().unwrap_or_else(|e| e.into_inner());
+                let pre_cluster_min_safe_ts = min_map.get(GLOBAL_TXN_SCOPE).copied().unwrap_or(0);
+                if pre_cluster_min_safe_ts <= cluster_min_safe_ts {
+                    min_map.insert(GLOBAL_TXN_SCOPE.to_owned(), cluster_min_safe_ts);
+                }
+                true
+            }
+        }
+    }
+
+    // go: client-go tikv.KVStore.updateSafeTS L2
     async fn update_safe_ts(&self) -> Result<()> {
         let _serialize = self.update_lock.lock().await;
+        // Try to get the cluster-level minimum resolved timestamp from PD first.
+        if self.update_global_txn_scope_ts_from_pd().await {
+            return Ok(());
+        }
+
         let fetcher = self
             .store_fetcher
             .lock()
@@ -275,13 +387,49 @@ impl Inner {
             })
             .collect();
 
+        // Try to get per-store minimum resolved timestamps from PD before calling TiKV StoreSafeTS.
+        let pd_fetcher = self
+            .pd_min_resolved_ts_fetcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let store_min_resolved_ts = if let Some(pd_fetcher) = pd_fetcher {
+            if stores.is_empty() {
+                None
+            } else {
+                let store_ids: Vec<u64> = stores.iter().map(|(m, _)| m.id).collect();
+                match pd_fetcher(store_ids.clone()).await {
+                    Ok((_, store_map)) => Some(store_map),
+                    Err(err) => {
+                        debug!(
+                            error:% = err,
+                            stores:? = store_ids;
+                            "get resolved TS from PD failed"
+                        );
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
         let req = crate::transaction::new_store_safe_ts_request(Vec::new(), Vec::new());
 
         let results = join_all(stores.iter().map(|(meta, store)| {
             let store_id = meta.id;
+            let pd_safe_ts = store_min_resolved_ts
+                .as_ref()
+                .and_then(|m| m.get(&store_id).copied())
+                .filter(|&ts| is_valid_safe_ts(ts));
             let client = store.client.clone();
             let req = req.clone();
             async move {
+                // If getting the minimum resolved timestamp from PD succeeded with a valid TS,
+                // use it without sending a TiKV StoreSafeTS gRPC (`tikv/kv.go:770-791`).
+                if let Some(safe_ts) = pd_safe_ts {
+                    return (store_id, Ok(safe_ts));
+                }
                 // go: client-go tikv.KVStore.updateSafeTS L2
                 let injected_err = || -> Option<Error> {
                     fail_point!("safe-ts-store-error", |val| {
@@ -405,6 +553,11 @@ impl Inner {
         *self.min_safe_ts.lock().unwrap_or_else(|e| e.into_inner()) = new_min_map;
         Ok(())
     }
+}
+
+// go: client-go tikv.isValidSafeTS L1
+fn is_valid_safe_ts(ts: u64) -> bool {
+    ts != 0 && ts != u64::MAX
 }
 
 // go: client-go locate.Store.GetLabelValue L2
@@ -784,5 +937,264 @@ mod tests {
 
         drop(_reset);
         scenario.teardown();
+    }
+
+    #[tokio::test]
+    async fn pd_cluster_min_resolved_ts_early_returns_and_is_monotonic() {
+        let store_fetcher_calls = Arc::new(AtomicUsize::new(0));
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let s1 = make_store(
+            51_001,
+            Some("z1"),
+            Arc::new(AtomicU64::new(500)),
+            kv_calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let stores = Arc::new(Mutex::new(vec![s1]));
+        let stores_c = stores.clone();
+        let store_fetcher_calls_c = store_fetcher_calls.clone();
+        let cache = SafeTsCache::with_fetcher(Arc::new(move || {
+            store_fetcher_calls_c.fetch_add(1, Ordering::SeqCst);
+            let list = stores_c.lock().unwrap().clone();
+            async move { Ok(list) }.boxed()
+        }));
+
+        let pd_ts = Arc::new(AtomicU64::new(900));
+        let pd_calls = Arc::new(AtomicUsize::new(0));
+        let pd_ts_c = pd_ts.clone();
+        let pd_calls_c = pd_calls.clone();
+        cache.set_pd_min_resolved_ts_fetcher(Arc::new(move |ids| {
+            assert!(ids.is_empty(), "expected cluster-level PD query");
+            pd_calls_c.fetch_add(1, Ordering::SeqCst);
+            let ts = pd_ts_c.load(Ordering::SeqCst);
+            async move { Ok((ts, HashMap::new())) }.boxed()
+        }));
+
+        // Valid cluster TS updates global scope without calling store_fetcher or TiKV StoreSafeTS.
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 900);
+        assert_eq!(cache.get_min_safe_ts(""), 900);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store_fetcher_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 0);
+
+        // Regression (< previous) is skipped monotonically and still returns early.
+        pd_ts.store(750, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 900);
+        assert_eq!(pd_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store_fetcher_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 0);
+
+        // Higher cluster TS advances global min_safe_ts.
+        pd_ts.store(1200, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 1200);
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pd_cluster_fallback_on_error_zero_and_max_u64() {
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let kv_ts = Arc::new(AtomicU64::new(300));
+        let s1 = make_store(
+            51_011,
+            Some("z1"),
+            kv_ts.clone(),
+            kv_calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let stores = Arc::new(Mutex::new(vec![s1]));
+        let stores_c = stores.clone();
+        let cache = SafeTsCache::with_fetcher(Arc::new(move || {
+            let list = stores_c.lock().unwrap().clone();
+            async move { Ok(list) }.boxed()
+        }));
+
+        // Mode: 0 = error, 1 = cluster 0, 2 = cluster u64::MAX (per-store map empty).
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_c = mode.clone();
+        cache.set_pd_min_resolved_ts_fetcher(Arc::new(move |_ids| {
+            let m = mode_c.load(Ordering::SeqCst);
+            async move {
+                match m {
+                    0 => Err(Error::PdClientError("pd http unavailable".to_owned())),
+                    1 => Ok((0, HashMap::new())),
+                    2 => Ok((u64::MAX, HashMap::new())),
+                    _ => unreachable!(),
+                }
+            }
+            .boxed()
+        }));
+
+        // 1. PD error -> falls back to StoreSafeTS gRPC.
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 300);
+
+        // 2. PD returns 0 -> falls back to StoreSafeTS gRPC.
+        kv_ts.store(400, Ordering::SeqCst);
+        mode.store(1, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 400);
+
+        // 3. PD returns u64::MAX -> falls back to StoreSafeTS gRPC.
+        kv_ts.store(500, Ordering::SeqCst);
+        mode.store(2, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 500);
+    }
+
+    #[tokio::test]
+    async fn pd_per_store_min_resolved_ts_and_mixed_fallback() {
+        let kv1_calls = Arc::new(AtomicUsize::new(0));
+        let kv2_calls = Arc::new(AtomicUsize::new(0));
+        let s1 = make_store(
+            51_021,
+            Some("z1"),
+            Arc::new(AtomicU64::new(600)),
+            kv1_calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let s2 = make_store(
+            51_022,
+            Some("z2"),
+            Arc::new(AtomicU64::new(700)),
+            kv2_calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let stores = Arc::new(Mutex::new(vec![s1, s2]));
+        let stores_c = stores.clone();
+        let cache = SafeTsCache::with_fetcher(Arc::new(move || {
+            let list = stores_c.lock().unwrap().clone();
+            async move { Ok(list) }.boxed()
+        }));
+
+        // Mode: 0 = both valid from PD (0 StoreSafeTS calls),
+        //       1 = store 2 returns 0 (falls back only for store 2),
+        //       2 = store 1 returns u64::MAX (falls back only for store 1).
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_c = mode.clone();
+        cache.set_pd_min_resolved_ts_fetcher(Arc::new(move |ids| {
+            let m = mode_c.load(Ordering::SeqCst);
+            async move {
+                if ids.is_empty() {
+                    // Force per-store fallback by returning u64::MAX for cluster-level query.
+                    return Ok((u64::MAX, HashMap::new()));
+                }
+                let mut map = HashMap::new();
+                match m {
+                    0 => {
+                        map.insert(51_021, 150);
+                        map.insert(51_022, 120);
+                    }
+                    1 => {
+                        map.insert(51_021, 200);
+                        map.insert(51_022, 0);
+                    }
+                    2 => {
+                        map.insert(51_021, u64::MAX);
+                        map.insert(51_022, 750);
+                    }
+                    _ => unreachable!(),
+                }
+                Ok((u64::MAX, map))
+            }
+            .boxed()
+        }));
+
+        // 1. Both stores answered by PD per-store query -> 0 TiKV StoreSafeTS RPCs.
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(kv1_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(kv2_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 120);
+        assert_eq!(cache.get_min_safe_ts("z1"), 150);
+        assert_eq!(cache.get_min_safe_ts("z2"), 120);
+
+        // 2. Store 2 returns 0 from PD -> falls back to TiKV only for store 2.
+        mode.store(1, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(kv1_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(kv2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 200);
+        assert_eq!(cache.get_min_safe_ts("z1"), 200);
+        assert_eq!(cache.get_min_safe_ts("z2"), 700);
+
+        // 3. Store 1 returns u64::MAX from PD -> falls back to TiKV only for store 1.
+        mode.store(2, Ordering::SeqCst);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(kv1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(kv2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 600);
+        assert_eq!(cache.get_min_safe_ts("z1"), 600);
+        assert_eq!(cache.get_min_safe_ts("z2"), 750);
+    }
+
+    #[tokio::test]
+    async fn non_global_txn_scope_skips_cluster_shortcut() {
+        let kv_calls = Arc::new(AtomicUsize::new(0));
+        let s1 = make_store(
+            51_031,
+            Some("z1"),
+            Arc::new(AtomicU64::new(450)),
+            kv_calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let s2 = make_store(
+            51_032,
+            Some("z2"),
+            Arc::new(AtomicU64::new(350)),
+            kv_calls.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let stores = Arc::new(Mutex::new(vec![s1, s2]));
+        let stores_c = stores.clone();
+        let cache = SafeTsCache::with_fetcher(Arc::new(move || {
+            let list = stores_c.lock().unwrap().clone();
+            async move { Ok(list) }.boxed()
+        }));
+
+        let cluster_queries = Arc::new(AtomicUsize::new(0));
+        let store_queries = Arc::new(AtomicUsize::new(0));
+        let cq = cluster_queries.clone();
+        let sq = store_queries.clone();
+        cache.set_pd_min_resolved_ts_fetcher(Arc::new(move |ids| {
+            let cq = cq.clone();
+            let sq = sq.clone();
+            async move {
+                if ids.is_empty() {
+                    cq.fetch_add(1, Ordering::SeqCst);
+                    Ok((9999, HashMap::new()))
+                } else {
+                    sq.fetch_add(1, Ordering::SeqCst);
+                    let mut map = HashMap::new();
+                    map.insert(51_031, 410);
+                    map.insert(51_032, 310);
+                    Ok((310, map))
+                }
+            }
+            .boxed()
+        }));
+
+        assert_eq!(cache.txn_scope(), GLOBAL_TXN_SCOPE);
+        cache.set_txn_scope("z1");
+        assert_eq!(cache.txn_scope(), "z1");
+
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cluster_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(store_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.get_min_safe_ts("z1"), 410);
+        assert_eq!(cache.get_min_safe_ts("z2"), 310);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 310);
+
+        // Resetting to "" normalizes back to "global" and re-enables the cluster shortcut.
+        cache.set_txn_scope("");
+        assert_eq!(cache.txn_scope(), GLOBAL_TXN_SCOPE);
+        cache.update_safe_ts().await.unwrap();
+        assert_eq!(cluster_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get_min_safe_ts(GLOBAL_TXN_SCOPE), 9999);
     }
 }

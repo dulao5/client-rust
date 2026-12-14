@@ -1311,6 +1311,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
 
     fn get_or_init_safe_ts_cache(&self) -> &SafeTsCache {
         self.safe_ts_cache.get_or_init(|| {
+            let weak_pd = Arc::downgrade(&self.pd);
             let weak_region_cache = Arc::downgrade(&self.region_cache);
             let weak_kv_connect = Arc::downgrade(&self.kv_connect);
             let weak_kv_client_cache = Arc::downgrade(&self.kv_client_cache);
@@ -1341,6 +1342,16 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
                         stores.push((store, Store::new(client)));
                     }
                     Ok(stores)
+                }
+                .boxed()
+            }));
+            cache.set_pd_min_resolved_ts_fetcher(Arc::new(move |store_ids| {
+                let weak_pd = weak_pd.clone();
+                async move {
+                    let pd = weak_pd.upgrade().ok_or_else(|| Error::InternalError {
+                        message: "PD client dropped".to_owned(),
+                    })?;
+                    pd.get_min_resolved_ts_by_stores_ids(&store_ids).await
                 }
                 .boxed()
             }));
