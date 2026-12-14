@@ -56,6 +56,204 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct CachedHttp1Conn {
+    target_key: String,
+    sender: hyper::client::conn::http1::SendRequest<Empty<Bytes>>,
+    _conn_guard: AbortOnDrop,
+}
+
+/// Reusable PD HTTP/1.1 client that caches an open keep-alive TCP/TLS connection and parsed
+/// `rustls::ClientConfig` across periodic requests (e.g. 2 s `SafeTsCache` refreshes), while
+/// transparently reconnecting on idle close, TLS rotation, or PD leader changes.
+#[derive(Default)]
+pub(crate) struct PdHttpClient {
+    conn: tokio::sync::Mutex<Option<CachedHttp1Conn>>,
+    tls_config: tokio::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
+}
+
+impl PdHttpClient {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop any cached HTTP/1.1 connection and TLS configuration (called on PD reconnect).
+    pub(crate) async fn reset(&self) {
+        *self.conn.lock().await = None;
+        *self.tls_config.lock().await = None;
+    }
+
+    async fn get_tls_config(
+        &self,
+        security_mgr: &SecurityManager,
+    ) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        if !security_mgr.is_tls_enabled() {
+            return Ok(None);
+        }
+        if let Some(cfg) = self.tls_config.lock().await.as_ref() {
+            return Ok(Some(Arc::clone(cfg)));
+        }
+        let cfg = build_rustls_config(security_mgr).await?;
+        *self.tls_config.lock().await = Some(Arc::clone(&cfg));
+        Ok(Some(cfg))
+    }
+
+    async fn take_cached_conn(&self, target_key: &str) -> Option<CachedHttp1Conn> {
+        let mut guard = self.conn.lock().await;
+        if guard.as_ref().is_some_and(|c| c.target_key == target_key) {
+            let cached = guard.take()?;
+            if !cached.sender.is_closed() {
+                return Some(cached);
+            }
+        }
+        None
+    }
+
+    async fn put_cached_conn(&self, conn: CachedHttp1Conn) {
+        *self.conn.lock().await = Some(conn);
+    }
+
+    async fn send_http1_get(
+        &self,
+        uri: &Uri,
+        path_and_query: &str,
+        security_mgr: &SecurityManager,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let authority = uri.authority().ok_or_else(|| {
+            Error::PdClientError(format!("PD HTTP URL '{uri}' missing authority"))
+        })?;
+        let target_key = uri.to_string();
+
+        // 1. Fast path: reuse an open keep-alive HTTP/1.1 connection to the same PD endpoint.
+        if let Some(cached) = self.take_cached_conn(&target_key).await {
+            let req = build_get_request(path_and_query, authority.as_str())?;
+            match execute_on_conn_with_timeout(cached, req, uri, path_and_query, timeout).await {
+                Ok((status, body, reusable)) => {
+                    if let Some(conn) = reusable {
+                        self.put_cached_conn(conn).await;
+                    }
+                    return Ok((status, body));
+                }
+                Err(err) => {
+                    // The server may have closed an idle keep-alive socket or restarted; drop the
+                    // stale connection/TLS cache and retry once on a fresh connection.
+                    debug!(
+                        url = target_key.as_str(),
+                        error:% = err;
+                        "[pd] cached HTTP/1.1 connection failed; dialing fresh connection"
+                    );
+                    *self.tls_config.lock().await = None;
+                }
+            }
+        }
+
+        // 2. Fresh connection path: dial TCP (+ optional TLS) and cache the keep-alive connection
+        //    if the server returns 200 OK without `Connection: close`.
+        let tls_config = self.get_tls_config(security_mgr).await?;
+        let req = build_get_request(path_and_query, authority.as_str())?;
+        match dial_and_execute_http1(uri, &target_key, req, tls_config, timeout).await {
+            Ok((status, body, reusable)) => {
+                if let Some(conn) = reusable {
+                    self.put_cached_conn(conn).await;
+                }
+                Ok((status, body))
+            }
+            Err(err) => {
+                if security_mgr.is_tls_enabled() {
+                    // Reload PEM materials on next attempt in case certificates rotated.
+                    *self.tls_config.lock().await = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    // go: pd/client http.client.GetMinResolvedTSByStoresIDs L2
+    /// Query PD's HTTP `/pd/api/v1/min-resolved-ts` endpoint across `urls` (trying leader first,
+    /// then followers on transport/5xx errors), reusing keep-alive connections across calls.
+    ///
+    /// - When `store_ids` is empty, queries cluster-level `min_resolved_ts`.
+    /// - When `store_ids` is non-empty, passes `?scope=id1,id2,...` and returns both the scope-level
+    ///   `min_resolved_ts` and per-store `stores_min_resolved_ts`.
+    /// - Returns an error when `is_real_time` is `false` (matching Go `pd/client/http/interface.go:1036`).
+    pub(crate) async fn get_min_resolved_ts_by_stores_ids(
+        &self,
+        urls: &[String],
+        security_mgr: &SecurityManager,
+        timeout: Duration,
+        store_ids: &[u64],
+    ) -> Result<(u64, HashMap<u64, u64>)> {
+        if urls.is_empty() {
+            return Err(Error::PdClientError(
+                "no PD HTTP endpoints available".to_owned(),
+            ));
+        }
+
+        let path_and_query = build_min_resolved_ts_path(store_ids);
+        let tls_enabled = security_mgr.is_tls_enabled();
+
+        let mut last_err = None;
+        for raw_url in urls {
+            let uri = match normalize_base_url(raw_url, tls_enabled) {
+                Ok(uri) => uri,
+                Err(err) => {
+                    debug!(url = raw_url.as_str(), error:% = err; "[pd] skipping invalid HTTP URL");
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+
+            match self
+                .send_http1_get(&uri, &path_and_query, security_mgr, timeout)
+                .await
+            {
+                Ok((status, body)) if status == StatusCode::OK => {
+                    let parsed: MinResolvedTsResponse =
+                        serde_json::from_slice(&body).map_err(|e| {
+                            Error::PdClientError(format!(
+                                "failed to decode PD min-resolved-ts response from '{uri}': {e}"
+                            ))
+                        })?;
+                    if !parsed.is_real_time {
+                        return Err(Error::PdClientError(
+                            "min resolved ts is not enabled".to_owned(),
+                        ));
+                    }
+                    return Ok((
+                        parsed.min_resolved_ts,
+                        parsed.stores_min_resolved_ts.unwrap_or_default(),
+                    ));
+                }
+                Ok((status, body)) => {
+                    let preview =
+                        String::from_utf8_lossy(&body[..body.len().min(ERROR_BODY_PREVIEW_BYTES)]);
+                    let err = Error::PdClientError(format!(
+                        "request pd http api failed with status: '{status}', body: '{}'",
+                        preview.trim()
+                    ));
+                    if no_need_retry(status) {
+                        return Err(err);
+                    }
+                    debug!(
+                        url = raw_url.as_str(),
+                        status = status.as_u16(),
+                        error:% = err;
+                        "[pd] http request url failed"
+                    );
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    debug!(url = raw_url.as_str(), error:% = err; "[pd] http request url failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err
+            .unwrap_or_else(|| Error::PdClientError("no PD HTTP endpoints succeeded".to_owned())))
+    }
+}
+
 // go: pd/client http.noNeedRetry L1
 fn no_need_retry(status: StatusCode) -> bool {
     matches!(
@@ -158,40 +356,94 @@ async fn build_rustls_config(security_mgr: &SecurityManager) -> Result<Arc<rustl
     Ok(Arc::new(cfg))
 }
 
-async fn drive_http1_request<I>(io: I, req: Request<Empty<Bytes>>) -> Result<(StatusCode, Vec<u8>)>
-where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| Error::PdClientError(format!("PD HTTP/1.1 handshake failed: {e}")))?;
-    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
-        if let Err(err) = conn.await {
-            debug!(error:% = err; "[pd] http/1.1 connection driver ended with error");
-        }
-    }));
+fn build_get_request(path_and_query: &str, authority: &str) -> Result<Request<Empty<Bytes>>> {
+    Request::builder()
+        .method(Method::GET)
+        .uri(path_and_query)
+        .header(header::HOST, authority)
+        .header(X_CALLER_ID_HEADER, DEFAULT_CALLER_ID)
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| Error::PdClientError(format!("failed to build PD HTTP request: {e}")))
+}
 
-    let resp = sender
+fn response_requests_close(headers: &http::HeaderMap) -> bool {
+    headers.get_all(header::CONNECTION).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
+}
+
+async fn execute_on_conn(
+    mut conn: CachedHttp1Conn,
+    req: Request<Empty<Bytes>>,
+) -> Result<(StatusCode, Vec<u8>, Option<CachedHttp1Conn>)> {
+    conn.sender
+        .ready()
+        .await
+        .map_err(|e| Error::PdClientError(format!("PD HTTP/1.1 connection not ready: {e}")))?;
+    let resp = conn
+        .sender
         .send_request(req)
         .await
         .map_err(|e| Error::PdClientError(format!("PD HTTP request failed: {e}")))?;
     let status = resp.status();
+    let peer_close = response_requests_close(resp.headers());
     let collected = Limited::new(resp.into_body(), MAX_RESPONSE_BODY_BYTES)
         .collect()
         .await
         .map_err(|e| Error::PdClientError(format!("failed reading PD HTTP response body: {e}")))?;
-    Ok((status, collected.to_bytes().to_vec()))
+    let reusable = if status == StatusCode::OK && !peer_close && !conn.sender.is_closed() {
+        Some(conn)
+    } else {
+        None
+    };
+    Ok((status, collected.to_bytes().to_vec(), reusable))
 }
 
-async fn send_http1_get(
+async fn execute_on_conn_with_timeout(
+    conn: CachedHttp1Conn,
+    req: Request<Empty<Bytes>>,
     uri: &Uri,
     path_and_query: &str,
-    tls_config: Option<&Arc<rustls::ClientConfig>>,
     timeout: Duration,
-) -> Result<(StatusCode, Vec<u8>)> {
-    let authority = uri
-        .authority()
-        .ok_or_else(|| Error::PdClientError(format!("PD HTTP URL '{uri}' missing authority")))?;
+) -> Result<(StatusCode, Vec<u8>, Option<CachedHttp1Conn>)> {
+    tokio::time::timeout(timeout, execute_on_conn(conn, req))
+        .await
+        .map_err(|_| {
+            Error::PdClientError(format!(
+                "PD HTTP request to '{uri}{path_and_query}' timed out after {timeout:?}"
+            ))
+        })?
+}
+
+async fn handshake_http1<I>(io: I, target_key: String) -> Result<CachedHttp1Conn>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| Error::PdClientError(format!("PD HTTP/1.1 handshake failed: {e}")))?;
+    let conn_guard = AbortOnDrop(tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            debug!(error:% = err; "[pd] http/1.1 connection driver ended with error");
+        }
+    }));
+    Ok(CachedHttp1Conn {
+        target_key,
+        sender,
+        _conn_guard: conn_guard,
+    })
+}
+
+async fn dial_and_execute_http1(
+    uri: &Uri,
+    target_key: &str,
+    req: Request<Empty<Bytes>>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<(StatusCode, Vec<u8>, Option<CachedHttp1Conn>)> {
     let raw_host = uri
         .host()
         .ok_or_else(|| Error::PdClientError(format!("PD HTTP URL '{uri}' missing host")))?;
@@ -202,17 +454,9 @@ async fn send_http1_get(
         .to_owned();
     let default_port = if tls_config.is_some() { 443 } else { 80 };
     let port = uri.port_u16().unwrap_or(default_port);
+    let path_and_query = req.uri().to_string();
+    let target_key = target_key.to_owned();
 
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri(path_and_query)
-        .header(header::HOST, authority.as_str())
-        .header(X_CALLER_ID_HEADER, DEFAULT_CALLER_ID)
-        .header(header::CONNECTION, "close")
-        .body(Empty::<Bytes>::new())
-        .map_err(|e| Error::PdClientError(format!("failed to build PD HTTP request: {e}")))?;
-
-    let tls_config = tls_config.cloned();
     tokio::time::timeout(timeout, async move {
         let stream = TcpStream::connect((connect_host.as_str(), port))
             .await
@@ -223,7 +467,7 @@ async fn send_http1_get(
             })?;
         let _ = stream.set_nodelay(true);
 
-        match tls_config {
+        let conn = match tls_config {
             Some(cfg) => {
                 let server_name = ServerName::try_from(connect_host.clone()).map_err(|e| {
                     Error::PdClientError(format!("invalid TLS server name '{connect_host}': {e}"))
@@ -236,10 +480,11 @@ async fn send_http1_get(
                             "TLS handshake with PD HTTP endpoint {connect_host}:{port} failed: {e}"
                         ))
                     })?;
-                drive_http1_request(TokioIo::new(tls_stream), req).await
+                handshake_http1(TokioIo::new(tls_stream), target_key).await?
             }
-            None => drive_http1_request(TokioIo::new(stream), req).await,
-        }
+            None => handshake_http1(TokioIo::new(stream), target_key).await?,
+        };
+        execute_on_conn(conn, req).await
     })
     .await
     .map_err(|_| {
@@ -249,89 +494,16 @@ async fn send_http1_get(
     })?
 }
 
-// go: pd/client http.client.GetMinResolvedTSByStoresIDs L2
-/// Query PD's HTTP `/pd/api/v1/min-resolved-ts` endpoint across `urls` (trying leader first, then
-/// followers on transport/5xx errors).
-///
-/// - When `store_ids` is empty, queries cluster-level `min_resolved_ts`.
-/// - When `store_ids` is non-empty, passes `?scope=id1,id2,...` and returns both the scope-level
-///   `min_resolved_ts` and per-store `stores_min_resolved_ts`.
-/// - Returns an error when `is_real_time` is `false` (matching Go `pd/client/http/interface.go:1036`).
-pub(crate) async fn get_min_resolved_ts_by_stores_ids(
+#[cfg(test)]
+async fn get_min_resolved_ts_by_stores_ids(
     urls: &[String],
     security_mgr: &SecurityManager,
     timeout: Duration,
     store_ids: &[u64],
 ) -> Result<(u64, HashMap<u64, u64>)> {
-    if urls.is_empty() {
-        return Err(Error::PdClientError(
-            "no PD HTTP endpoints available".to_owned(),
-        ));
-    }
-
-    let path_and_query = build_min_resolved_ts_path(store_ids);
-    let tls_enabled = security_mgr.is_tls_enabled();
-    let tls_config = if tls_enabled {
-        Some(build_rustls_config(security_mgr).await?)
-    } else {
-        None
-    };
-
-    let mut last_err = None;
-    for raw_url in urls {
-        let uri = match normalize_base_url(raw_url, tls_enabled) {
-            Ok(uri) => uri,
-            Err(err) => {
-                debug!(url = raw_url.as_str(), error:% = err; "[pd] skipping invalid HTTP URL");
-                last_err = Some(err);
-                continue;
-            }
-        };
-
-        match send_http1_get(&uri, &path_and_query, tls_config.as_ref(), timeout).await {
-            Ok((status, body)) if status == StatusCode::OK => {
-                let parsed: MinResolvedTsResponse = serde_json::from_slice(&body).map_err(|e| {
-                    Error::PdClientError(format!(
-                        "failed to decode PD min-resolved-ts response from '{uri}': {e}"
-                    ))
-                })?;
-                if !parsed.is_real_time {
-                    return Err(Error::PdClientError(
-                        "min resolved ts is not enabled".to_owned(),
-                    ));
-                }
-                return Ok((
-                    parsed.min_resolved_ts,
-                    parsed.stores_min_resolved_ts.unwrap_or_default(),
-                ));
-            }
-            Ok((status, body)) => {
-                let preview =
-                    String::from_utf8_lossy(&body[..body.len().min(ERROR_BODY_PREVIEW_BYTES)]);
-                let err = Error::PdClientError(format!(
-                    "request pd http api failed with status: '{status}', body: '{}'",
-                    preview.trim()
-                ));
-                if no_need_retry(status) {
-                    return Err(err);
-                }
-                debug!(
-                    url = raw_url.as_str(),
-                    status = status.as_u16(),
-                    error:% = err;
-                    "[pd] http request url failed"
-                );
-                last_err = Some(err);
-            }
-            Err(err) => {
-                debug!(url = raw_url.as_str(), error:% = err; "[pd] http request url failed");
-                last_err = Some(err);
-            }
-        }
-    }
-
-    Err(last_err
-        .unwrap_or_else(|| Error::PdClientError("no PD HTTP endpoints succeeded".to_owned())))
+    PdHttpClient::new()
+        .get_min_resolved_ts_by_stores_ids(urls, security_mgr, timeout, store_ids)
+        .await
 }
 
 #[cfg(test)]
@@ -643,5 +815,255 @@ mod tests {
 
         tls_srv.abort();
         mtls_srv.abort();
+    }
+
+    async fn spawn_keepalive_http_server(
+        ts_value: u64,
+        max_reqs_per_conn: usize,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_c = accepts.clone();
+        let requests_c = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_c.fetch_add(1, Ordering::SeqCst);
+                let requests_c = requests_c.clone();
+                tokio::spawn(async move {
+                    let mut served = 0usize;
+                    let mut buf = [0u8; 4096];
+                    while served < max_reqs_per_conn {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        served += 1;
+                        requests_c.fetch_add(1, Ordering::SeqCst);
+                        let body = format!(
+                            r#"{{"min_resolved_ts":{ts_value},"is_real_time":true,"stores_min_resolved_ts":null}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepts, requests, handle)
+    }
+
+    #[tokio::test]
+    async fn reuses_http1_keepalive_connection_and_mtls_session_across_requests() {
+        // 1. Plaintext HTTP/1.1 keep-alive: 3 requests reuse 1 TCP connection.
+        let (http_addr, tcp_accepts, http_reqs, http_srv) =
+            spawn_keepalive_http_server(111_000, 10).await;
+        let client = PdHttpClient::new();
+        let sec = SecurityManager::default();
+        for _ in 0..3 {
+            let (ts, _) = client
+                .get_min_resolved_ts_by_stores_ids(
+                    &[format!("http://{http_addr}")],
+                    &sec,
+                    Duration::from_secs(2),
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(ts, 111_000);
+        }
+        assert_eq!(http_reqs.load(Ordering::SeqCst), 3);
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+
+        // 2. mTLS HTTPS keep-alive: 3 requests reuse 1 TLS handshake & connection.
+        let temp = tempfile::tempdir().unwrap();
+        let ca_path = temp.path().join("ca.pem");
+        let client_cert_path = temp.path().join("client.pem");
+        let client_key_path = temp.path().join("client-key.pem");
+        std::fs::write(&ca_path, TEST_CA_CERT_PEM).unwrap();
+        std::fs::write(&client_cert_path, TEST_CLIENT_CERT_PEM).unwrap();
+        std::fs::write(&client_key_path, TEST_CLIENT_KEY_PEM).unwrap();
+
+        let provider = crypto_provider();
+        let server_certs: Vec<_> =
+            rustls_pemfile::certs(&mut Cursor::new(TEST_SERVER_CERT_PEM.as_bytes()))
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+        let server_key =
+            rustls_pemfile::private_key(&mut Cursor::new(TEST_SERVER_KEY_PEM.as_bytes()))
+                .unwrap()
+                .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs: Vec<_> = rustls_pemfile::certs(&mut Cursor::new(TEST_CA_CERT_PEM.as_bytes()))
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        roots.add_parsable_certificates(ca_certs);
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(server_certs, server_key)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap().to_string();
+        let tls_handshakes = Arc::new(AtomicUsize::new(0));
+        let tls_reqs = Arc::new(AtomicUsize::new(0));
+        let tls_handshakes_c = tls_handshakes.clone();
+        let tls_reqs_c = tls_reqs.clone();
+        let tls_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = tls_listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let tls_handshakes_c = tls_handshakes_c.clone();
+                let tls_reqs_c = tls_reqs_c.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    tls_handshakes_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = tls_stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        tls_reqs_c.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"min_resolved_ts":222000,"is_real_time":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if tls_stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mtls_client = PdHttpClient::new();
+        let mtls_mgr =
+            SecurityManager::load(&ca_path, &client_cert_path, &client_key_path).unwrap();
+        for _ in 0..3 {
+            let (ts, _) = mtls_client
+                .get_min_resolved_ts_by_stores_ids(
+                    &[format!("https://{tls_addr}")],
+                    &mtls_mgr,
+                    Duration::from_secs(2),
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(ts, 222_000);
+        }
+        assert_eq!(tls_reqs.load(Ordering::SeqCst), 3);
+        assert_eq!(tls_handshakes.load(Ordering::SeqCst), 1);
+
+        http_srv.abort();
+        tls_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnects_after_idle_close_and_switches_on_pd_leader_change() {
+        let sec = SecurityManager::default();
+        let client = PdHttpClient::new();
+
+        // 1. Server closes the socket after 1 request (without sending `Connection: close`):
+        //    the next request transparently reconnects and succeeds.
+        let (leader1_addr, l1_accepts, l1_reqs, l1_srv) =
+            spawn_keepalive_http_server(333_000, 1).await;
+        let (ts, _) = client
+            .get_min_resolved_ts_by_stores_ids(
+                &[format!("http://{leader1_addr}")],
+                &sec,
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts, 333_000);
+        // Yield briefly so the server finishes closing the socket after request 1.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (ts, _) = client
+            .get_min_resolved_ts_by_stores_ids(
+                &[format!("http://{leader1_addr}")],
+                &sec,
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts, 333_000);
+        assert_eq!(l1_reqs.load(Ordering::SeqCst), 2);
+        assert_eq!(l1_accepts.load(Ordering::SeqCst), 2);
+
+        // 2. PD leader switches from leader1 to leader2: client connects to leader2 and then
+        //    reuses leader2's keep-alive connection on subsequent calls.
+        let (leader2_addr, l2_accepts, l2_reqs, l2_srv) =
+            spawn_keepalive_http_server(444_000, 10).await;
+        for _ in 0..2 {
+            let (ts, _) = client
+                .get_min_resolved_ts_by_stores_ids(
+                    &[
+                        format!("http://{leader2_addr}"),
+                        format!("http://{leader1_addr}"),
+                    ],
+                    &sec,
+                    Duration::from_secs(2),
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(ts, 444_000);
+        }
+        assert_eq!(l2_reqs.load(Ordering::SeqCst), 2);
+        assert_eq!(l2_accepts.load(Ordering::SeqCst), 1);
+
+        // 3. Explicit reset (called on PD reconnect) drops the cached socket so the next request
+        //    dials a fresh connection.
+        client.reset().await;
+        let (ts, _) = client
+            .get_min_resolved_ts_by_stores_ids(
+                &[format!("http://{leader2_addr}")],
+                &sec,
+                Duration::from_secs(2),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts, 444_000);
+        assert_eq!(l2_reqs.load(Ordering::SeqCst), 3);
+        assert_eq!(l2_accepts.load(Ordering::SeqCst), 2);
+
+        l1_srv.abort();
+        l2_srv.abort();
     }
 }

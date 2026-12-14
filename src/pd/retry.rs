@@ -96,6 +96,7 @@ pub struct RetryClient<Cl = Cluster> {
     reconnect_state: tokio::sync::Mutex<ReconnectState>,
     cluster_id: u64,
     connection: Connection,
+    http_client: super::http::PdHttpClient,
     timeout: Duration,
 }
 
@@ -122,6 +123,7 @@ impl<Cl> RetryClient<Cl> {
             }),
             cluster_id: 0,
             connection,
+            http_client: super::http::PdHttpClient::new(),
             timeout,
         }
     }
@@ -268,6 +270,7 @@ impl RetryClient<Cluster> {
             reconnect_state,
             cluster_id,
             connection,
+            http_client: super::http::PdHttpClient::new(),
             timeout,
         })
     }
@@ -281,13 +284,14 @@ impl RetryClient<Cluster> {
             let cluster = Arc::clone(&*self.cluster.read().await);
             cluster.http_urls()
         };
-        super::http::get_min_resolved_ts_by_stores_ids(
-            &urls,
-            self.connection.security_mgr().as_ref(),
-            self.timeout,
-            store_ids,
-        )
-        .await
+        self.http_client
+            .get_min_resolved_ts_by_stores_ids(
+                &urls,
+                self.connection.security_mgr().as_ref(),
+                self.timeout,
+                store_ids,
+            )
+            .await
     }
 }
 
@@ -689,6 +693,7 @@ impl Reconnect for RetryClient<Cluster> {
         match self.connection.reconnect(&current, self.timeout).await {
             Ok(next) => {
                 *self.cluster.write().await = Arc::new(next);
+                self.http_client.reset().await;
                 state.last_connected = Instant::now();
                 state.last_failed = None;
                 Ok(())

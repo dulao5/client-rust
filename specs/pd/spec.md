@@ -58,12 +58,12 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 
 ### 3.2 `client-rust` implementation
 
-- `src/pd/safe_ts.rs` (`SafeTsCache`), `src/pd/http.rs` (`get_min_resolved_ts_by_stores_ids`), wired into `RetryClient` (`src/pd/retry.rs`) and `PdRpcClient` (`src/pd/client.rs`):
-  - Implements pure-Rust HTTP/1.1 + rustls (CA-only and mTLS via `SecurityManager`) `GET /pd/api/v1/min-resolved-ts` (cluster-level and `?scope=...` per-store), iterating PD leader client URLs first then follower URLs with `no_need_retry` fast-fail on 400/403/404 and `is_real_time == false` rejection.
+- `src/pd/safe_ts.rs` (`SafeTsCache`), `src/pd/http.rs` (`PdHttpClient::get_min_resolved_ts_by_stores_ids`), wired into `RetryClient` (`src/pd/retry.rs`) and `PdRpcClient` (`src/pd/client.rs`):
+  - Implements pure-Rust HTTP/1.1 + rustls (CA-only and mTLS via `SecurityManager`) `GET /pd/api/v1/min-resolved-ts` (cluster-level and `?scope=...` per-store), reusing an open keep-alive TCP/TLS connection and parsed `rustls::ClientConfig` across periodic refreshes while transparently reconnecting on idle close, TLS rotation, or PD leader changes (`RetryClient::reconnect` resets the cached connection). Iterates PD leader client URLs first then follower URLs with `no_need_retry` fast-fail on 400/403/404 and `is_real_time == false` rejection.
   - Mirrors `updateGlobalTxnScopeTSFromPD` early return when `txn_scope == "global"` (default) and PD returns a valid cluster TS, skipping `store_fetcher`, `StoreSafeTS` gRPCs, and `tidb_tikvclient_safets_*` metric emissions for Go TiDB v8.5.8 `/metrics` parity (`dulao5/tidb-rs#1098`).
   - Falls back to per-store PD HTTP lookup and per-store TiKV `StoreSafeTS` gRPCs on PD error / `is_real_time == false` / `0` / `u64::MAX` or non-global `txn_scope`, tracking per-store `safe_ts`, global/scoped `get_min_safe_ts(txn_scope)`, `safe_ts_for_store(store_id)`, configurable `txn_scope` (`set_txn_scope`), `update_interval` (`set_update_interval`), pause/resume (`set_refresh_enabled`), runtime relocation (`set_runtime`), and on-demand `update_safe_ts()`.
   - Uses `Weak` references and a stop watch channel so background refresh terminates cleanly on client drop without reference cycles.
-  - Covered by HTTP/TLS, unit, failpoint, mock end-to-end, and live-cluster tests (`src/pd/http.rs`, `src/pd/safe_ts.rs`, `src/transaction/client.rs`, `tests/integration_tests.rs`).
+  - Covered by HTTP/HTTPS/mTLS keep-alive, unit, failpoint, and mock PD+TiKV end-to-end tests (`src/pd/http.rs`, `src/pd/safe_ts.rs`, `src/transaction/client.rs`); `SafeTsCache` itself also has live-cluster tests in `tests/integration_tests.rs`.
 
 ---
 
