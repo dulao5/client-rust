@@ -49,6 +49,7 @@ pub use copr_sender::CopRpcContext;
 pub use copr_sender::CopSendOptions;
 pub use copr_sender::CopSendResult;
 pub use copr_sender::CopSender;
+pub use copr_sender::CopStaleRead;
 pub use copr_sender::RegionLocation;
 mod lock;
 pub mod lowering;

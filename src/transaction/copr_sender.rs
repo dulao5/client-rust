@@ -43,7 +43,10 @@
 //! [`CopSender::update_buckets_if_needed`] reloads them (`UpdateBucketsIfNeeded`). The caller
 //! sets `Context.buckets_version`; it is sent as given.
 //!
-//! Differences kept (spec §3.1.4): no stale read, no learner or TiFlash batch cop, and the
+//! Stale reads are opt-in per request ([`CopSender::send_with_stale_read`], [`CopStaleRead`]);
+//! [`CopSender::send`] and [`CopSender::send_with_options`] never send one.
+//!
+//! Differences kept (spec §3.1.4): no learner replica read or TiFlash batch cop, and the
 //! store's estimated wait time is always zero (no load-based selection).
 
 use std::sync::Arc;
@@ -153,6 +156,28 @@ impl CopSendOptions {
         self.replica_read = Some(replica_read);
         self
     }
+}
+
+// go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L2
+// go: client-go tikvrpc.Request.DisableStaleReadMeetLock L2
+/// The stale-read setting of one coprocessor request, as TiDB's `copIteratorWorker` applies it
+/// (`store/copr/coprocessor.go:1375-1379`): `if task.meetLockFallback {
+/// req.DisableStaleReadMeetLock() } else if worker.req.IsStaleness {
+/// req.EnableStaleWithMixedReplicaRead() }`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopStaleRead {
+    /// Not a stale read: the request goes out as [`CopSender::send_with_options`] sends it.
+    #[default]
+    Off,
+    /// `EnableStaleWithMixedReplicaRead`: replica selection in client-go's stale-read mode
+    /// (`Mixed` over all peers, learners included, keeping the `match_labels` of the replica
+    /// read policy). The first attempt is sent with `stale_read = true` (or as a replica read to
+    /// a follower whose labels do not match); after `DataIsNotReady` the leader is tried with a
+    /// plain leader read; later attempts are replica reads.
+    StaleWithMixed,
+    /// `DisableStaleReadMeetLock`: a stale read that met a lock retries as a leader read
+    /// (`ReplicaRead::leader()`, `stale_read = false`).
+    MeetLockFallback,
 }
 
 /// Sends coprocessor RPCs region by region at a snapshot's timestamp (see the module docs).
@@ -406,9 +431,24 @@ impl<PdC: PdClient> CopSender<PdC> {
         &self,
         bo: &mut Backoff,
         ver_id: &RegionVerId,
+        req: coprocessor::Request,
+        timeout: Duration,
+        options: CopSendOptions,
+    ) -> Result<CopSendResult> {
+        self.send_with_stale_read(bo, ver_id, req, timeout, options, CopStaleRead::Off)
+            .await
+    }
+
+    /// Same as [`CopSender::send_with_options`], with the request's stale-read setting
+    /// ([`CopStaleRead`]). With [`CopStaleRead::Off`] it is exactly `send_with_options`.
+    pub async fn send_with_stale_read(
+        &self,
+        bo: &mut Backoff,
+        ver_id: &RegionVerId,
         mut req: coprocessor::Request,
         timeout: Duration,
         options: CopSendOptions,
+        stale_read: CopStaleRead,
     ) -> Result<CopSendResult> {
         if bo.txn_start_ts().is_none() {
             bo.set_txn_start_ts(self.timestamp.version());
@@ -425,9 +465,12 @@ impl<PdC: PdClient> CopSender<PdC> {
         encode_cop_ranges(&mut req.ranges, self.keyspace, KeyMode::Txn);
         encode_store_batch_tasks(&mut req.tasks, self.keyspace, KeyMode::Txn);
 
-        let replica_read = options
+        let mut replica_read = options
             .replica_read
             .unwrap_or_else(|| self.replica_read.clone());
+        if stale_read == CopStaleRead::MeetLockFallback {
+            replica_read.kind = crate::request::replica::ReplicaReadType::Leader;
+        }
         let initial_ctx_deadline_ms = req
             .context
             .as_ref()
@@ -450,7 +493,12 @@ impl<PdC: PdClient> CopSender<PdC> {
                 rpc_ctx: None,
             });
         };
-        let mut selector = ReplicaSelector::new_with_mode(region, true, replica_read.clone());
+        let mut selector = ReplicaSelector::new_with_stale_read(
+            region,
+            true,
+            replica_read.clone(),
+            stale_read == CopStaleRead::StaleWithMixed,
+        );
         load_selector_store_labels(&*self.pd_client, &mut selector).await;
         let mut send_times = 0usize;
         let mut request_source = RequestSourceState::default();
@@ -549,6 +597,10 @@ impl<PdC: PdClient> CopSender<PdC> {
             };
             rpc.inner.context.clone_from(base_ctx);
             rpc.set_target(&region, &target.peer, target.replica_read);
+            if target.stale_read {
+                rpc.set_stale_read(true);
+            }
+            selector.record_sent();
             if *send_times > 0 {
                 // go: client-go locate.RegionRequestSender.SendReqCtx L2
                 // Mirrors `internal/locate/region_request.go:937-939` (`sendTimes > 0`).
@@ -629,7 +681,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 }
             }
 
-            if target.is_fallback && !target.replica_read {
+            if target.is_fallback && !target.replica_read && !target.stale_read {
                 // Only non-replica-read responses prove the peer took a leader request
                 // (`onSendSuccess`); follower reads (`replica_read = true`) never overwrite the
                 // cached region leader.
@@ -831,8 +883,12 @@ impl<PdC: PdClient> CopSender<PdC> {
                     })));
                 };
                 if fresh_region.leader != selector.region().leader {
-                    *selector =
-                        ReplicaSelector::new_with_mode(fresh_region, true, replica_read.clone());
+                    *selector = ReplicaSelector::new_with_stale_read(
+                        fresh_region,
+                        true,
+                        replica_read.clone(),
+                        selector.is_stale_read(),
+                    );
                     load_selector_store_labels(&*self.pd_client, selector).await;
                 }
             }
@@ -2841,6 +2897,82 @@ mod tests {
         assert_eq!(res.resp.data, b"round2-ok");
         assert!(backoff.total_sleep_ms() > sleep_before);
         assert_eq!(recorded.lock().unwrap().len(), 4);
+    }
+
+    /// SR0: `CopStaleRead` as TiDB's `copIteratorWorker` sets it (coprocessor.go:1375-1379).
+    #[tokio::test]
+    async fn test_cop_stale_read_data_is_not_ready_and_meet_lock_fallback() {
+        let region = make_multi_region(14, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let labels = std::collections::HashMap::from([
+            (41, vec![store_label("zone", "west")]),
+            (42, vec![store_label("zone", "east")]),
+            (43, vec![store_label("zone", "west")]),
+        ]);
+        let (_mock_pd, _pd_client, sender, recorded) =
+            setup_cached_sender(vec![region.clone()], labels, None, |attempt, _| {
+                if attempt.stale_read {
+                    region_err(errorpb::Error {
+                        data_is_not_ready: Some(errorpb::DataIsNotReady {
+                            region_id: 14,
+                            peer_id: attempt.peer_id,
+                            safe_ts: 1,
+                        }),
+                        ..Default::default()
+                    })
+                } else {
+                    ok(&format!("store-{}", attempt.store_id))
+                }
+            });
+        // The sender's policy is a follower read; the stale setting overrides it.
+        let sender = sender.with_replica_read(ReplicaRead::follower());
+        let east = CopSendOptions::new()
+            .replica_read(ReplicaRead::leader().with_match_labels([store_label("zone", "east")]));
+        let mut backoff = bo();
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        let send = |stale| {
+            let east = east.clone();
+            let sender = &sender;
+            let ver_id = region.ver_id();
+            async move {
+                sender
+                    .send_with_stale_read(
+                        &mut bo(),
+                        &ver_id,
+                        coprocessor::Request::default(),
+                        crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+                        east,
+                        stale,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let take = || {
+            std::mem::take(&mut *recorded.lock().unwrap())
+                .into_iter()
+                .map(|a| (a.store_id, a.replica_read, a.stale_read))
+                .collect::<Vec<_>>()
+        };
+
+        // Stale + Mixed: the label-matching follower as a stale read; `DataIsNotReady` moves
+        // the request to the leader as a leader read, with no backoff.
+        let res = send(CopStaleRead::StaleWithMixed).await;
+        assert_eq!(res.resp.data, b"store-41");
+        assert_eq!(take(), vec![(42, false, true), (41, false, false)]);
+
+        // Meet-lock fallback: a leader read, whatever the replica read policy.
+        let res = send(CopStaleRead::MeetLockFallback).await;
+        assert_eq!(res.resp.data, b"store-41");
+        assert_eq!(take(), vec![(41, false, false)]);
+
+        // Off: the same as `send_with_options` (here a leader read, no `stale_read`).
+        let res = send(CopStaleRead::Off).await;
+        assert_eq!(res.resp.data, b"store-41");
+        assert_eq!(take(), vec![(41, false, false)]);
+        assert_eq!(backoff.total_sleep_ms(), 0);
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ type replicaStoreInput struct {
 	PeerID   uint64    `json:"peer_id"`
 	IsLeader bool      `json:"is_leader"`
 	Labels   []labelKV `json:"labels,omitempty"`
+	Learner  bool      `json:"learner,omitempty"`
 }
 
 type replicaTargetPair struct {
@@ -50,6 +51,7 @@ type replicaSelectionVec struct {
 type replicaFailoverAttempt struct {
 	StoreID     uint64 `json:"store_id"`
 	ReplicaRead bool   `json:"replica_read"`
+	StaleRead   bool   `json:"stale_read,omitempty"`
 }
 
 type replicaFailoverVec struct {
@@ -81,6 +83,9 @@ func newReplicaMockPD(inputs []replicaStoreInput) *replicaMockPD {
 	var leader *metapb.Peer
 	for _, s := range inputs {
 		p := &metapb.Peer{Id: s.PeerID, StoreId: s.StoreID}
+		if s.Learner {
+			p.Role = metapb.PeerRole_Learner
+		}
 		peers = append(peers, p)
 		if s.IsLeader {
 			leader = p
@@ -140,6 +145,7 @@ func (c *replicaMockKV) SendRequest(_ context.Context, addr string, req *tikvrpc
 	c.attempts = append(c.attempts, replicaFailoverAttempt{
 		StoreID:     c.addrToID[addr],
 		ReplicaRead: req.ReplicaRead,
+		StaleRead:   req.StaleRead,
 	})
 	var fn func() (*tikvrpc.Response, error)
 	if idx < len(c.responses) {
@@ -274,7 +280,10 @@ func sortFailoverAttempts(m map[replicaFailoverAttempt]struct{}) []replicaFailov
 		if out[i].StoreID != out[j].StoreID {
 			return out[i].StoreID < out[j].StoreID
 		}
-		return !out[i].ReplicaRead && out[j].ReplicaRead
+		if out[i].ReplicaRead != out[j].ReplicaRead {
+			return !out[i].ReplicaRead
+		}
+		return !out[i].StaleRead && out[j].StaleRead
 	})
 	return out
 }
@@ -536,5 +545,110 @@ func generateReplicaSelectorVectors() []any {
 		})
 	}
 
+	return append(out, generateStaleReadVectors(storesDistinctZones)...)
+}
+
+// staleReadVec: the attempts of one `SendReqCtx` of a stale read (`req.EnableStaleWithMixedReplicaRead()`,
+// or with `meet_lock` also `req.DisableStaleReadMeetLock()`), as (store, replica_read, stale_read) per attempt.
+// `allowed[i]` is every value attempt i took over the samples.
+type staleReadVec struct {
+	Kind           string                     `json:"kind"`
+	ID             string                     `json:"id"`
+	Baseline       string                     `json:"baseline"`
+	MeetLock       bool                       `json:"meet_lock,omitempty"`
+	Stores         []replicaStoreInput        `json:"stores"`
+	MatchLabels    []labelKV                  `json:"match_labels,omitempty"`
+	InjectedErrors []string                   `json:"injected_errors"`
+	Allowed        [][]replicaFailoverAttempt `json:"allowed"`
+}
+
+func generateStaleReadVectors(storesDistinctZones []replicaStoreInput) []any {
+	storesWithLearner := []replicaStoreInput{
+		{StoreID: 41, PeerID: 101, IsLeader: true, Labels: []labelKV{{Key: "zone", Value: "z1"}}},
+		{StoreID: 42, PeerID: 102, IsLeader: false, Labels: []labelKV{{Key: "zone", Value: "z2"}}},
+		{StoreID: 44, PeerID: 104, IsLeader: false, Labels: []labelKV{{Key: "zone", Value: "z4"}}, Learner: true},
+	}
+	type staleCase struct {
+		ID       string
+		MeetLock bool
+		Stores   []replicaStoreInput
+		Labels   []labelKV
+		Errors   []string
+		Samples  int
+	}
+	cases := []staleCase{
+		{ID: "stale_no_labels_any_peer", Stores: storesDistinctZones, Samples: 150},
+		{ID: "stale_no_labels_learner_is_a_candidate", Stores: storesWithLearner, Samples: 150},
+		{ID: "stale_match_follower_data_is_not_ready_then_leader", Stores: storesDistinctZones, Labels: []labelKV{{Key: "zone", Value: "z2"}}, Errors: []string{"data_is_not_ready"}, Samples: 1},
+		{ID: "stale_match_follower_data_is_not_ready_twice", Stores: storesDistinctZones, Labels: []labelKV{{Key: "zone", Value: "z2"}}, Errors: []string{"data_is_not_ready", "data_is_not_ready"}, Samples: 1},
+		{ID: "stale_match_leader_data_is_not_ready_then_replica_read", Stores: storesDistinctZones, Labels: []labelKV{{Key: "zone", Value: "z1"}}, Errors: []string{"data_is_not_ready"}, Samples: 120},
+		{ID: "stale_match_none_prefers_leader", Stores: storesDistinctZones, Labels: []labelKV{{Key: "zone", Value: "z9"}}, Samples: 1},
+		{ID: "stale_no_labels_data_is_not_ready_learner_then_leader", Stores: storesWithLearner, Labels: []labelKV{{Key: "zone", Value: "z4"}}, Errors: []string{"data_is_not_ready"}, Samples: 1},
+		{ID: "stale_meet_lock_reads_leader", MeetLock: true, Stores: storesDistinctZones, Labels: []labelKV{{Key: "zone", Value: "z2"}}, Samples: 1},
+	}
+
+	var out []any
+	for _, tc := range cases {
+		addrToID := make(map[string]uint64, len(tc.Stores))
+		for _, s := range tc.Stores {
+			addrToID[fmt.Sprintf("127.0.0.1:%d", 20100+s.StoreID)] = s.StoreID
+		}
+		var opts []tikv.StoreSelectorOption
+		if len(tc.Labels) > 0 {
+			opts = append(opts, tikv.WithMatchLabels(toPBLabels(tc.Labels)))
+		}
+		seen := make([]map[replicaFailoverAttempt]struct{}, len(tc.Errors)+1)
+		for i := range seen {
+			seen[i] = make(map[replicaFailoverAttempt]struct{})
+		}
+		for i := 0; i < tc.Samples; i++ {
+			pdCli := newReplicaMockPD(tc.Stores)
+			cache := tikv.NewRegionCache(pdCli)
+			bo := retry.NewBackofferWithVars(context.Background(), 20000, kv.NewVariables(nil))
+			loc, err := cache.LocateKey(bo, []byte("k"))
+			if err != nil {
+				panic(fmt.Sprintf("%s: LocateKey: %v", tc.ID, err))
+			}
+			responders := make([]func() (*tikvrpc.Response, error), 0, len(tc.Errors))
+			for _, e := range tc.Errors {
+				responders = append(responders, makeInjectedResponder(e))
+			}
+			kvCli := &replicaMockKV{addrToID: addrToID, responses: responders}
+			sender := tikv.NewRegionRequestSender(cache, kvCli, noopReadTSValidator{})
+			req := makeReplicaReq(true, kv.ReplicaReadLeader, 0)
+			req.EnableStaleWithMixedReplicaRead()
+			if tc.MeetLock {
+				req.DisableStaleReadMeetLock()
+			}
+			if _, _, _, err := sender.SendReqCtx(bo, req, loc.Region, time.Second, tikvrpc.TiKV, opts...); err != nil {
+				panic(fmt.Sprintf("%s: SendReqCtx: %v", tc.ID, err))
+			}
+			if len(kvCli.attempts) != len(tc.Errors)+1 {
+				panic(fmt.Sprintf("%s: expected %d attempts, got %d", tc.ID, len(tc.Errors)+1, len(kvCli.attempts)))
+			}
+			for j, a := range kvCli.attempts {
+				seen[j][a] = struct{}{}
+			}
+			cache.Close()
+		}
+		allowed := make([][]replicaFailoverAttempt, len(seen))
+		for j, m := range seen {
+			allowed[j] = sortFailoverAttempts(m)
+		}
+		errs := tc.Errors
+		if errs == nil {
+			errs = []string{}
+		}
+		out = append(out, staleReadVec{
+			Kind:           "stale_read_sequence",
+			ID:             tc.ID,
+			Baseline:       baselineCommit,
+			MeetLock:       tc.MeetLock,
+			Stores:         tc.Stores,
+			MatchLabels:    tc.Labels,
+			InjectedErrors: errs,
+			Allowed:        allowed,
+		})
+	}
 	return out
 }

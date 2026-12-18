@@ -56,6 +56,7 @@ use crate::Result;
 
 use super::keyspace::Keyspace;
 use super::replica::ReplicaRead;
+use super::replica::ReplicaReadType;
 use super::replica::ReplicaSelector;
 use super::replica::SelectedReplica;
 
@@ -102,6 +103,32 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         _replica_read: bool,
     ) {
     }
+
+    /// Whether the next replica selection for this plan is for a stale read (see
+    /// [`PlanBuilder::stale_read`](crate::request::PlanBuilder::stale_read)).
+    #[doc(hidden)]
+    fn stale_read(&self) -> bool {
+        false
+    }
+
+    /// [`Plan::set_target`] for an attempt the replica selector chose as a stale read or not:
+    /// with `stale_read` the request goes out with `Context.stale_read = true`. Plans that never
+    /// send stale reads keep the default, which ignores `stale_read`.
+    #[doc(hidden)]
+    fn set_stale_target(
+        &mut self,
+        region: &RegionWithLeader,
+        peer: &metapb::Peer,
+        replica_read: bool,
+        _stale_read: bool,
+    ) {
+        self.set_target(region, peer, replica_read);
+    }
+
+    /// A stale read met a lock: once the lock is resolved, read from the leader without
+    /// `stale_read` (client-go `Request.DisableStaleReadMeetLock`). No-op for other plans.
+    #[doc(hidden)]
+    fn disable_stale_read_meet_lock(&mut self) {}
 
     /// Clear `last_used` on the read-timeout state once the caller has observed the last attempt.
     #[doc(hidden)]
@@ -159,6 +186,54 @@ pub struct Dispatch<Req: KvRequest> {
     /// The caller's `Context.request_source` and the first attempt's read type, kept across
     /// retries for [`patch_request_source`](crate::store::patch_request_source).
     pub(crate) request_source: crate::store::RequestSourceState,
+    /// `Some` for a read sent as a stale read (see [`StaleRead`]).
+    pub(crate) stale_read: Option<StaleRead>,
+}
+
+// go: client-go txnsnapshot.KVSnapshot.SetIsStalenessReadOnly L2
+/// A snapshot read sent as a stale read (client-go `KVSnapshot.isStaleness`, which `Get` and
+/// `BatchGet` turn into `req.EnableStaleWithMixedReplicaRead()`, txnsnapshot/snapshot.go:627,
+/// :821).
+///
+/// After it meets a lock, the read goes to the leader without `stale_read` from then on
+/// (`DisableStaleReadMeetLock`, :895; `isStaleness = false`, :680): `active` is shared by the
+/// clones of one scope, the whole `Get` or one region of a `BatchGet`, as client-go keeps the
+/// flag per `get` call and per `batchGetSingleRegion` call.
+#[derive(Clone, Debug)]
+pub(crate) struct StaleRead {
+    active: Arc<AtomicBool>,
+    per_region: bool,
+    /// The region and peer of the last attempt, so the retry after a lock (which goes out
+    /// without a new replica selection) can be moved to the leader.
+    target: Option<(RegionWithLeader, metapb::Peer)>,
+}
+
+impl StaleRead {
+    pub(crate) fn new(per_region: bool) -> StaleRead {
+        StaleRead {
+            active: Arc::new(AtomicBool::new(true)),
+            per_region,
+            target: None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The state of a request split off for one region: fresh for a `BatchGet`, shared for a
+    /// `Get`.
+    pub(crate) fn for_region(&self) -> StaleRead {
+        if self.per_region {
+            StaleRead::new(true)
+        } else {
+            StaleRead {
+                active: self.active.clone(),
+                per_region: false,
+                target: None,
+            }
+        }
+    }
 }
 
 /// TiDB's `tikv_client_read_timeout`: client-go applies this deadline (as both RPC timeout and
@@ -275,6 +350,70 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         let is_leader = crate::store::is_leader_peer(region, peer);
         self.request
             .patch_request_source(&mut self.request_source, is_leader);
+    }
+
+    fn stale_read(&self) -> bool {
+        self.request.is_read_req() && self.stale_read.as_ref().is_some_and(StaleRead::is_active)
+    }
+
+    fn set_stale_target(
+        &mut self,
+        region: &RegionWithLeader,
+        peer: &metapb::Peer,
+        replica_read: bool,
+        stale_read: bool,
+    ) {
+        let Some(state) = self.stale_read.as_mut() else {
+            self.set_target(region, peer, replica_read);
+            return;
+        };
+        state.target = Some((region.clone(), peer.clone()));
+        let stale_read = stale_read && state.is_active();
+        self.request.set_target(region, peer, replica_read);
+        if stale_read {
+            self.request.set_stale_read(true);
+        }
+        // Patched after `stale_read` is set: a stale first attempt reads as `stale_*`.
+        let is_leader = crate::store::is_leader_peer(region, peer);
+        self.request
+            .patch_request_source(&mut self.request_source, is_leader);
+    }
+
+    // go: client-go tikvrpc.Request.DisableStaleReadMeetLock L2
+    fn disable_stale_read_meet_lock(&mut self) {
+        let Some(state) = self.stale_read.as_mut() else {
+            return;
+        };
+        // Only the first lock turns the read around (`firstLock == nil`, snapshot.go:893;
+        // `if isStaleness`, :680).
+        if !state.active.swap(false, AtomicOrdering::Relaxed) {
+            return;
+        }
+        let is_get = self
+            .request
+            .as_any()
+            .downcast_ref::<kvrpcpb::GetRequest>()
+            .is_some();
+        if is_get {
+            // `DisableStaleReadMeetLock` also sets `ReplicaReadType = Leader`; a BatchGet
+            // rebuilds its request with the snapshot's own replica read type (:610).
+            self.replica_read = ReplicaRead::leader();
+        }
+        // The retry after lock resolution is sent without a new replica selection: target the
+        // leader (or, for a BatchGet with a follower-read policy, the same peer as a plain
+        // replica read) without `stale_read`.
+        let Some((region, peer)) = state.target.clone() else {
+            return;
+        };
+        let peer = match &region.leader {
+            Some(leader) if self.replica_read.kind == ReplicaReadType::Leader => leader.clone(),
+            _ => peer,
+        };
+        let is_leader = crate::store::is_leader_peer(&region, &peer);
+        self.request.set_target(&region, &peer, !is_leader);
+        // The request source is not patched here: the lock retry keeps the first attempt's
+        // read type (a BatchGet re-patches it as a retry in `restart_batch_get`).
+        self.request_source.set_last_leader(is_leader);
     }
 
     fn clear_last_read_timeout(&self) {
@@ -495,6 +634,7 @@ struct CandidateResponse<R> {
     region_store: RegionStore,
     used_fallback: bool,
     replica_read: bool,
+    stale_read: bool,
     sent_with_read_timeout: bool,
 }
 
@@ -507,6 +647,7 @@ where
         region_store: RegionStore,
         used_fallback: bool,
         replica_read: bool,
+        stale_read: bool,
         sent_with_read_timeout: bool,
     ) -> Self {
         let key_errors = response.key_errors();
@@ -518,6 +659,7 @@ where
             region_store,
             used_fallback,
             replica_read,
+            stale_read,
             sent_with_read_timeout,
         }
     }
@@ -541,7 +683,13 @@ where
     }
 
     fn accepted_fallback_leader(&self) -> Option<metapb::Peer> {
-        if !self.used_fallback || self.replica_read || self.region_error.is_some() {
+        // go: client-go locate.replicaSelector.onSendSuccess L2
+        // A stale read does not prove the peer is the leader either (`!req.StaleRead`).
+        if !self.used_fallback
+            || self.replica_read
+            || self.stale_read
+            || self.region_error.is_some()
+        {
             return None;
         }
         self.region_store.region_with_leader.leader.clone()
@@ -782,12 +930,13 @@ where
             }
             let is_read_req = plan.is_read_req();
             let replica_read = plan.replica_read();
+            let stale_read = plan.stale_read();
             // Boxed as the spawned task was: the handler's future is large, and polling it
             // inline on the caller's stack can overflow small stacks (debug builds, tests).
             let result = Box::pin(Self::single_shard_handler(
                 context.clone(),
                 plan,
-                ReplicaSelector::new_with_mode(region, is_read_req, replica_read),
+                ReplicaSelector::new_with_stale_read(region, is_read_req, replica_read, stale_read),
                 backoff,
             ))
             .await;
@@ -823,6 +972,7 @@ where
             }
             let is_read_req = clone.is_read_req();
             let replica_read = clone.replica_read();
+            let stale_read = clone.stale_read();
             let shard_exec_details = exec_details.clone();
             // go: client-go transaction.batchExecutor.startWorker L3
             join_set.spawn(crate::util::exec_details::scope_optional(
@@ -833,7 +983,12 @@ where
                         Self::single_shard_handler(
                             shard_context,
                             clone,
-                            ReplicaSelector::new_with_mode(region, is_read_req, replica_read),
+                            ReplicaSelector::new_with_stale_read(
+                                region,
+                                is_read_req,
+                                replica_read,
+                                stale_read,
+                            ),
                             backoff,
                         )
                         .await,
@@ -901,6 +1056,7 @@ where
         let peer = &target.peer;
         let is_fallback = target.is_fallback;
         let replica_read = target.replica_read && plan.is_read_req();
+        let stale_read = target.stale_read && plan.is_read_req();
         let mut candidate_region = region.clone();
         candidate_region.leader = Some(peer.clone());
 
@@ -932,7 +1088,8 @@ where
             // repair an invalid request.
             return CandidateAttempt::OtherError(error);
         }
-        plan.set_target(region, peer, replica_read);
+        // Without a stale read this is `set_target` (the default `set_stale_target`).
+        plan.set_stale_target(region, peer, replica_read, stale_read);
 
         // Fallback attempts are sequential inside one shard, so at most one
         // concurrency permit is held at a time.
@@ -950,6 +1107,7 @@ where
                 region_store,
                 is_fallback,
                 replica_read,
+                stale_read,
                 sent_with_read_timeout,
             ))),
             // go: client-go locate.RegionRequestSender.GetRPCError L3
@@ -1068,6 +1226,7 @@ where
             .await;
             if !matches!(attempt, CandidateAttempt::MapRegionToStoreError(_)) {
                 selector.record_attempt_duration(attempt_start.elapsed());
+                selector.record_sent();
                 dispatched_in_round += 1;
             }
             match attempt {
@@ -1624,6 +1783,7 @@ where
             region_store,
             used_fallback,
             replica_read,
+            stale_read: _,
             sent_with_read_timeout,
         } = response;
 
@@ -2302,6 +2462,25 @@ macro_rules! forward_target_plan_methods {
             self.inner.set_target(region, peer, replica_read);
         }
 
+        fn stale_read(&self) -> bool {
+            self.inner.stale_read()
+        }
+
+        fn set_stale_target(
+            &mut self,
+            region: &RegionWithLeader,
+            peer: &metapb::Peer,
+            replica_read: bool,
+            stale_read: bool,
+        ) {
+            self.inner
+                .set_stale_target(region, peer, replica_read, stale_read);
+        }
+
+        fn disable_stale_read_meet_lock(&mut self) {
+            self.inner.disable_stale_read_meet_lock();
+        }
+
         fn clear_last_read_timeout(&self) {
             self.inner.clear_last_read_timeout();
         }
@@ -2504,6 +2683,10 @@ where
             // Once a response returned locks, the first selector round is over; post-lock retries
             // must use the default timeout (`snapshot.go:845`).
             inner.consume_read_timeout();
+            // go: client-go txnsnapshot.KVSnapshot.get L3
+            // A stale read reads from the leader after resolving the lock (`snapshot.go:893-897`,
+            // `:679-682`).
+            inner.disable_stale_read_meet_lock();
 
             if self.backoff.is_none() {
                 return Err(Error::ResolveLockError(locks));

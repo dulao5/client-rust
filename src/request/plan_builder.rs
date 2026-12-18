@@ -75,6 +75,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 replica_read: ReplicaRead::leader(),
                 snapshot_runtime_stats: None,
                 request_source: Default::default(),
+                stale_read: None,
             },
             phantom: PhantomData,
         }
@@ -101,6 +102,24 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         if self.plan.request.is_read_req() {
             self.plan.replica_read = replica_read;
         }
+        self
+    }
+
+    // go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L2
+    /// Send this read as a stale read (client-go `KVSnapshot.SetIsStalenessReadOnly`, which a
+    /// snapshot `Get` / `BatchGet` turns into `req.EnableStaleWithMixedReplicaRead()`). With
+    /// `false`, or for a request that is not a read, nothing changes.
+    ///
+    /// Replica selection follows client-go's `replicaSelector` for a stale read (`Mixed` over
+    /// all peers, learners included, keeping the `match_labels` of
+    /// [`replica_read`](Self::replica_read)): the first attempt is a stale read, a
+    /// `DataIsNotReady` moves the read to the leader without `stale_read`. After a lock the read
+    /// goes to the leader without `stale_read` (`DisableStaleReadMeetLock`), for the whole read
+    /// or, with `per_region` (a `BatchGet`), for that region.
+    #[must_use]
+    pub fn stale_read(mut self, stale_read: bool, per_region: bool) -> Self {
+        self.plan.stale_read = (stale_read && self.plan.request.is_read_req())
+            .then(|| crate::request::plan::StaleRead::new(per_region));
         self
     }
 

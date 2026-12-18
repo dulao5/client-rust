@@ -184,6 +184,7 @@ pub use crate::transaction::Client as TransactionClient;
 pub use crate::transaction::CopSendOptions;
 #[doc(inline)]
 pub use crate::transaction::CopSender;
+pub use crate::transaction::CopStaleRead;
 #[doc(inline)]
 pub use crate::transaction::KVScanner;
 #[doc(inline)]

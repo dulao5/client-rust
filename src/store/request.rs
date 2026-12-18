@@ -73,6 +73,11 @@ pub trait Request: Any + Sync + Send + 'static {
         false
     }
     fn clear_replica_read(&mut self) {}
+    // go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L3
+    /// Set `Context.stale_read` after [`Request::set_target`] (which clears it), for an attempt
+    /// the replica selector sends as a stale read. Only reads (`is_read_req`) take it; other
+    /// requests ignore it.
+    fn set_stale_read(&mut self, _stale_read: bool) {}
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion);
     /// Set `Context.resolved_locks` / `Context.committed_locks` (client-go: the request's
     /// `ResolvedLocks` / `CommittedLocks`, filled in `ClientHelper.SendReqCtx`). Requests
@@ -256,6 +261,12 @@ impl RequestSourceState {
         self.last_leader
     }
 
+    /// Record that the next re-attempt without a new replica choice goes to the leader or not
+    /// (a stale read moved to the leader after a lock).
+    pub(crate) fn set_last_leader(&mut self, is_leader: bool) {
+        self.last_leader = is_leader;
+    }
+
     /// Whether an attempt was patched already (client-go `req.ReadType != ""`). A scan page
     /// sends every later attempt as a retry once this holds (`txnsnapshot/scan.go:254-257`).
     pub(crate) fn has_read_type(&self) -> bool {
@@ -379,6 +390,11 @@ macro_rules! impl_request {
                     elapsed,
                     wall_ns,
                 );
+                crate::metrics::stale_read_traffic(
+                    self.context.as_ref(),
+                    || prost::Message::encoded_len(self),
+                    || result.as_ref().ok().map(prost::Message::encoded_len),
+                );
                 result
                     .map(|r| Box::new(r) as Box<dyn Any>)
                     .map_err(Error::from)
@@ -408,6 +424,11 @@ macro_rules! impl_request {
                     context_store_id(self.context.as_ref()),
                     start.elapsed(),
                     wall_ns,
+                );
+                crate::metrics::stale_read_traffic(
+                    self.context.as_ref(),
+                    || prost::Message::encoded_len(self),
+                    || result.as_ref().ok().map(|r| prost::Message::encoded_len(r.get_ref())),
                 );
                 result
                     .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
@@ -453,6 +474,13 @@ macro_rules! impl_request {
             fn clear_replica_read(&mut self) {
                 if let Some(ctx) = self.context.as_mut() {
                     ctx.replica_read = false;
+                }
+            }
+
+            fn set_stale_read(&mut self, stale_read: bool) {
+                if self.is_read_req() {
+                    self.context.get_or_insert_with(kvrpcpb::Context::default).stale_read =
+                        stale_read;
                 }
             }
 

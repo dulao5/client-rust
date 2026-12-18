@@ -6,6 +6,7 @@ use futures::stream::BoxStream;
 
 use super::plan::PreserveShard;
 use super::plan::ReadTimeout;
+use super::plan::StaleRead;
 use crate::pd::PdClient;
 use crate::region::RegionWithLeader;
 use crate::request::plan::CleanupLocks;
@@ -118,6 +119,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         // again (see `ReadTimeout`). Wrappers clone and then apply the shard, so this is the
         // place that sees every region request.
         self.read_timeout = self.read_timeout.as_ref().map(ReadTimeout::for_region);
+        self.stale_read = self.stale_read.as_ref().map(StaleRead::for_region);
     }
 
     fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self
@@ -132,6 +134,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             replica_read: self.replica_read.clone(),
             snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
             request_source: self.request_source.clone(),
+            stale_read: self.stale_read.as_ref().map(StaleRead::for_region),
         }
     }
 

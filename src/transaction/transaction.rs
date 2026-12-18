@@ -391,6 +391,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                     // `tikv_client_read_timeout`, per region (snapshot.go:631).
                     .read_timeout(read_timeout, true)
                     .replica_read(read_ctx.replica_read.clone())
+                    // Per region, as client-go's `isStaleness` in `batchGetSingleRegion`.
+                    .stale_read(read_ctx.stale_read, true)
                     .snapshot_runtime_stats(runtime_stats)
                     // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
                     .resolve_lock_for_read(
@@ -935,6 +937,18 @@ impl<PdC: PdClient> Transaction<PdC> {
         &self.options.replica_read
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetIsStalenessReadOnly L2
+    /// Send subsequent `get` and `batch_get` reads as stale reads (see
+    /// [`TransactionOptions::stale_read`]).
+    pub fn set_stale_read(&mut self, stale_read: bool) {
+        self.options.stale_read = stale_read;
+    }
+
+    /// Whether `get` and `batch_get` are sent as stale reads.
+    pub fn is_stale_read(&self) -> bool {
+        self.options.stale_read
+    }
+
     // go: client-go txnsnapshot.KVSnapshot.SetRuntimeStats L2
     /// Attach or clear an opt-in per-snapshot [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
     /// sink for subsequent `get` and `batch_get` operations (`client-go`
@@ -1470,6 +1484,7 @@ pub(super) struct OwnedReadContext {
     pub resource_group_tag: Vec<u8>,
     pub resource_group_name: String,
     pub replica_read: ReplicaRead,
+    pub stale_read: bool,
 }
 
 impl OwnedReadContext {
@@ -1483,6 +1498,7 @@ impl OwnedReadContext {
             resource_group_tag: options.resource_group_tag.clone(),
             resource_group_name: options.resource_group_name.clone(),
             replica_read: options.replica_read.clone(),
+            stale_read: options.stale_read,
         }
     }
 }
@@ -1569,6 +1585,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         // `tikv_client_read_timeout` (snapshot.go:845).
         .read_timeout(read_timeout, false)
         .replica_read(read_ctx.replica_read)
+        .stale_read(read_ctx.stale_read, false)
         .snapshot_runtime_stats(runtime_stats)
         // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
         .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
@@ -1792,6 +1809,8 @@ pub struct TransactionOptions {
     pub(super) resource_group_name: String,
     /// Replica-read routing policy for transactional reads (`get`, `batch_get`, `scan`, `scanner`).
     pub(super) replica_read: ReplicaRead,
+    /// Send `get` / `batch_get` as stale reads (client-go `KVSnapshot.isStaleness`).
+    pub(super) stale_read: bool,
     /// What to do if the transaction is dropped without an attempt to commit or rollback
     check_level: CheckLevel,
     #[doc(hidden)]
@@ -1828,6 +1847,7 @@ impl TransactionOptions {
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
             replica_read: ReplicaRead::leader(),
+            stale_read: false,
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1851,6 +1871,7 @@ impl TransactionOptions {
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
             replica_read: ReplicaRead::leader(),
+            stale_read: false,
             check_level: CheckLevel::Panic,
             heartbeat_option: HeartbeatOption::FixedTime(DEFAULT_HEARTBEAT_INTERVAL),
         }
@@ -1991,6 +2012,26 @@ impl TransactionOptions {
     #[must_use]
     pub fn replica_read(mut self, replica_read: ReplicaRead) -> TransactionOptions {
         self.replica_read = replica_read;
+        self
+    }
+
+    // go: client-go txnsnapshot.KVSnapshot.SetIsStalenessReadOnly L2
+    /// Send this transaction's `get` and `batch_get` as stale reads (client-go
+    /// `KVSnapshot.SetIsStalenessReadOnly(true)`, which they turn into
+    /// `req.EnableStaleWithMixedReplicaRead()`, `txnsnapshot/snapshot.go:627, :821`). Off by
+    /// default; off, nothing changes. The caller picks a start timestamp TiKV can serve as a
+    /// stale read (e.g. one at or below the stores' safe ts).
+    ///
+    /// The replica selector then works as client-go's for a stale read: `Mixed` over all peers
+    /// (learners included) keeping the `match_labels` of [`replica_read`](Self::replica_read);
+    /// the first attempt carries `Context.stale_read = true` (or is a replica read to a follower
+    /// whose labels do not match); `DataIsNotReady` retries on the leader without `stale_read`;
+    /// a lock makes the read go to the leader without `stale_read` once it is resolved
+    /// (`DisableStaleReadMeetLock`). `scan` and `scanner` are not affected, as in client-go,
+    /// whose `Scanner` never sends stale reads.
+    #[must_use]
+    pub fn stale_read(mut self, stale_read: bool) -> TransactionOptions {
+        self.stale_read = stale_read;
         self
     }
 
@@ -4756,6 +4797,271 @@ mod tests {
         assert!(matches!(max_ts_log.store_id, 44 | 45));
         assert!(max_ts_log.replica_read);
         assert!(!max_ts_log.stale_read);
+    }
+
+    /// SR0: `TransactionOptions::stale_read` makes `get` / `batch_get` stale reads with
+    /// client-go's selector rules; `scan` and a transaction without the option are unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn stale_read_get_and_batch_get_fall_back_to_leader_like_client_go() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Rpc {
+            cmd: &'static str,
+            key: Vec<u8>,
+            store_id: u64,
+            replica_read: bool,
+            stale_read: bool,
+        }
+        let rpcs = Arc::new(Mutex::new(Vec::<Rpc>::new()));
+        let rpcs_hook = Arc::clone(&rpcs);
+        let locked = Arc::new(Mutex::new(std::collections::HashSet::from([
+            b"locked".to_vec(),
+            b"bg-locked".to_vec(),
+        ])));
+        // Leader 41 (z2), follower 44 (z1), learner 45 (z3).
+        let p41 = crate::proto::metapb::Peer {
+            id: 11,
+            store_id: 41,
+            ..Default::default()
+        };
+        let region = crate::region::RegionWithLeader::new(
+            crate::proto::metapb::Region {
+                id: 1,
+                region_epoch: Some(crate::proto::metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![
+                    p41.clone(),
+                    crate::proto::metapb::Peer {
+                        id: 12,
+                        store_id: 44,
+                        ..Default::default()
+                    },
+                    crate::proto::metapb::Peer {
+                        id: 13,
+                        store_id: 45,
+                        role: crate::proto::metapb::PeerRole::Learner as i32,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Some(p41),
+        );
+        let region_for_end = region.clone();
+        let lock_err = |key: &[u8]| kvrpcpb::KeyError {
+            locked: Some(kvrpcpb::LockInfo {
+                primary_lock: key.to_vec(),
+                lock_version: 55,
+                key: key.to_vec(),
+                lock_ttl: 5000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let not_ready = || crate::proto::errorpb::Error {
+            data_is_not_ready: Some(crate::proto::errorpb::DataIsNotReady {
+                region_id: 1,
+                peer_id: 12,
+                safe_ts: 90,
+            }),
+            ..Default::default()
+        };
+
+        let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let record = |cmd, key: &[u8], ctx: Option<&kvrpcpb::Context>| {
+                let ctx = ctx.expect("context");
+                rpcs_hook.lock().unwrap().push(Rpc {
+                    cmd,
+                    key: key.to_vec(),
+                    store_id: ctx.peer.as_ref().expect("peer").store_id,
+                    replica_read: ctx.replica_read,
+                    stale_read: ctx.stale_read,
+                });
+                ctx.stale_read
+            };
+            if let Some(r) = req.downcast_ref::<kvrpcpb::GetRequest>() {
+                let stale = record("get", &r.key, r.context.as_ref());
+                if r.key == b"not-ready" && stale {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        region_error: Some(not_ready()),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if locked.lock().unwrap().remove(&r.key) {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        error: Some(lock_err(&r.key)),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"v".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                record("batch_get", &r.keys[0], r.context.as_ref());
+                let key = r.keys[0].clone();
+                if locked.lock().unwrap().remove(&key) {
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: vec![kvrpcpb::KvPair {
+                            error: Some(lock_err(&key)),
+                            key,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key,
+                        value: b"v".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(r) = req.downcast_ref::<kvrpcpb::ScanRequest>() {
+                record("scan", &r.start_key, r.context.as_ref());
+                return Ok(Box::<kvrpcpb::ScanResponse>::default() as Box<dyn Any>);
+            }
+            if req
+                .downcast_ref::<kvrpcpb::CheckTxnStatusRequest>()
+                .is_some()
+            {
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    commit_version: 90,
+                    action: kvrpcpb::Action::NoAction as i32,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.downcast_ref::<kvrpcpb::ResolveLockRequest>().is_some() {
+                return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+            }
+            unreachable!("unexpected request type")
+        });
+        let pd_client = Arc::new(
+            MockPdClient::new(kv)
+                .with_region_for_key_hook(move |_| Ok(region.clone()))
+                .with_region_for_end_key_hook(move |_| Ok(region_for_end.clone()))
+                .with_store_labels_hook(|store_id| {
+                    let zone = match store_id {
+                        44 => "z1",
+                        45 => "z3",
+                        _ => "z2",
+                    };
+                    Ok(vec![crate::proto::metapb::StoreLabel {
+                        key: "zone".to_owned(),
+                        value: zone.to_owned(),
+                    }])
+                }),
+        );
+        // The labels make the first stale target deterministic: follower 44.
+        let closest = crate::ReplicaRead::leader().with_match_labels(vec![
+            crate::proto::metapb::StoreLabel {
+                key: "zone".to_owned(),
+                value: "z1".to_owned(),
+            },
+        ]);
+        let mut snapshot = Transaction::new(
+            Timestamp::from_version(100),
+            Arc::clone(&pd_client),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .drop_check(super::CheckLevel::None)
+                .replica_read(closest.clone())
+                .stale_read(true),
+            Keyspace::Disable,
+        );
+        assert!(snapshot.is_stale_read());
+
+        let rpc = |cmd, key: &[u8], store_id, replica_read, stale_read| Rpc {
+            cmd,
+            key: key.to_vec(),
+            store_id,
+            replica_read,
+            stale_read,
+        };
+        let take = || std::mem::take(&mut *rpcs.lock().unwrap());
+
+        // Plain stale read: one RPC to the matching follower with `stale_read`.
+        assert_eq!(
+            snapshot.get(b"k".to_vec()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        assert_eq!(take(), vec![rpc("get", b"k", 44, false, true)]);
+
+        // `DataIsNotReady`: retried at once on the leader without `stale_read`.
+        assert_eq!(
+            snapshot.get(b"not-ready".to_vec()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        assert_eq!(
+            take(),
+            vec![
+                rpc("get", b"not-ready", 44, false, true),
+                rpc("get", b"not-ready", 41, false, false),
+            ]
+        );
+
+        // A lock: resolved, then the Get goes to the leader without `stale_read`
+        // (`DisableStaleReadMeetLock`).
+        assert_eq!(
+            snapshot.get(b"locked".to_vec()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        assert_eq!(
+            take(),
+            vec![
+                rpc("get", b"locked", 44, false, true),
+                rpc("get", b"locked", 41, false, false),
+            ]
+        );
+
+        // A BatchGet that meets a lock rebuilds its request with the snapshot's replica read
+        // policy (here `Leader`): a leader read.
+        let pairs: Vec<_> = snapshot
+            .batch_get(vec![b"bg-locked".to_vec()])
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            take(),
+            vec![
+                rpc("batch_get", b"bg-locked", 44, false, true),
+                rpc("batch_get", b"bg-locked", 41, false, false),
+            ]
+        );
+        let pairs: Vec<_> = snapshot
+            .batch_get(vec![b"bg".to_vec()])
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(take(), vec![rpc("batch_get", b"bg", 44, false, true)]);
+
+        // Scans never go out as stale reads (client-go's Scanner does not either).
+        let _: Vec<_> = snapshot
+            .scan(b"a".to_vec()..b"z".to_vec(), 4)
+            .await
+            .unwrap()
+            .collect();
+        let scans = take();
+        assert!(
+            !scans.is_empty() && scans.iter().all(|r| !r.stale_read),
+            "{scans:?}"
+        );
+
+        // Turning the option off: plain leader reads again.
+        snapshot.set_stale_read(false);
+        snapshot.set_replica_read(crate::ReplicaRead::leader());
+        assert!(!snapshot.is_stale_read());
+        assert_eq!(
+            snapshot.get(b"k2".to_vec()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        assert_eq!(take(), vec![rpc("get", b"k2", 41, false, false)]);
     }
 
     #[rstest::rstest]

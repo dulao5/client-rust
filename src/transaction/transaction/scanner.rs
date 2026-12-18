@@ -371,6 +371,8 @@ impl<PdC: PdClient> KVScanner<PdC> {
             resource_group_tag,
             resource_group_name,
             replica_read,
+            // client-go's `Scanner` never sends stale reads (txnsnapshot/scan.go:245).
+            stale_read: false,
         };
 
         KVScanner {
