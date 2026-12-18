@@ -7,6 +7,8 @@ mod retry;
 mod safe_ts;
 mod timestamp;
 
+#[cfg(test)]
+pub(crate) use self::client::kv_client_of_type_with;
 pub use self::client::PdClient;
 pub use self::client::PdRpcClient;
 pub use self::cluster::Cluster;

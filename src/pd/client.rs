@@ -752,6 +752,9 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     region_cache: Arc<RegionCache<CodecRetryClient<RetryClient<Cl>>>>,
     /// Optional Tokio runtime handle for [`StoreLiveness`] background health-check loops.
     liveness_runtime: OnceLock<tokio::runtime::Handle>,
+    /// Optional Tokio runtime handle that opens TiKV store connections, so that their
+    /// background tasks (see [`PdRpcClient::set_connection_runtime`]) run there.
+    connection_runtime: Arc<OnceLock<tokio::runtime::Handle>>,
     /// See [`PdClient::store_liveness`]; built on first use.
     store_liveness: OnceLock<StoreLiveness>,
     /// See [`PdClient::lock_resolver_state`].
@@ -1247,6 +1250,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             enable_codec,
             region_cache,
             liveness_runtime: OnceLock::new(),
+            connection_runtime: Arc::new(OnceLock::new()),
             store_liveness: OnceLock::new(),
             lock_resolver: LockResolverState::default(),
             low_resolution_ts: OnceLock::new(),
@@ -1309,6 +1313,22 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         true
     }
 
+    /// Configure the Tokio runtime handle on which TiKV store connections are opened.
+    ///
+    /// Opening a connection starts its background tasks on the current runtime: the gRPC
+    /// channel's connection driver and request buffer, and the `BatchCommands` send and receive
+    /// loops. Without a handle that is the runtime of whichever request first reaches the store
+    /// (or first reaches it again after its connection was dropped), so every later request to
+    /// that store, from any runtime, needs that runtime's threads to make progress. With a
+    /// handle, these tasks always run on it.
+    ///
+    /// Returns `true` if the handle was installed, or `false` if a handle was already set.
+    /// Connections opened before the call keep their tasks where they are: call this right
+    /// after constructing the client, before any request.
+    pub fn set_connection_runtime(&self, handle: tokio::runtime::Handle) -> bool {
+        self.connection_runtime.set(handle).is_ok()
+    }
+
     // go: pd/client pd.client.Close L3
     /// Stop any running [`StoreLiveness`] background health-check loops.
     pub fn shutdown_liveness(&self) {
@@ -1335,8 +1355,9 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         store_type: StoreType,
     ) -> Result<Arc<KvC::KvClient>> {
         kv_client_of_type_with(
-            self.kv_connect.as_ref(),
+            &self.kv_connect,
             &self.kv_client_cache,
+            self.connection_runtime.get(),
             address,
             store_type,
         )
@@ -1375,10 +1396,12 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
             let weak_region_cache = Arc::downgrade(&self.region_cache);
             let weak_kv_connect = Arc::downgrade(&self.kv_connect);
             let weak_kv_client_cache = Arc::downgrade(&self.kv_client_cache);
+            let connection_runtime = Arc::clone(&self.connection_runtime);
             let cache = SafeTsCache::with_fetcher(Arc::new(move || {
                 let weak_region_cache = weak_region_cache.clone();
                 let weak_kv_connect = weak_kv_connect.clone();
                 let weak_kv_client_cache = weak_kv_client_cache.clone();
+                let connection_runtime = Arc::clone(&connection_runtime);
                 async move {
                     let (Some(region_cache), Some(kv_connect), Some(kv_client_cache)) = (
                         weak_region_cache.upgrade(),
@@ -1393,8 +1416,9 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
                     let mut stores = Vec::with_capacity(pb_stores.len());
                     for store in pb_stores {
                         let client = kv_client_of_type_with(
-                            kv_connect.as_ref(),
+                            &kv_connect,
                             &kv_client_cache,
+                            connection_runtime.get(),
                             &store.address,
                             StoreType::of_store(&store),
                         )
@@ -1426,9 +1450,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
 // go: client-go client.RPCClient.SendRequest L3
 // go: client-go client.RPCClient.createConnArray L3
 // go: client-go client.RPCClient.getConnArray L3
-async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
-    kv_connect: &KvC,
+pub(crate) async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
+    kv_connect: &Arc<KvC>,
     kv_client_cache: &RwLock<HashMap<String, Arc<KvC::KvClient>>>,
+    connection_runtime: Option<&tokio::runtime::Handle>,
     address: &str,
     store_type: StoreType,
 ) -> Result<Arc<KvC::KvClient>> {
@@ -1436,7 +1461,24 @@ async fn kv_client_of_type_with<KvC: KvConnect + Send + Sync + 'static>(
         return Ok(cached.clone());
     }
     info!(endpoint = address; "connect to tikv endpoint");
-    match kv_connect.connect_store(address, store_type).await {
+    let connected = match connection_runtime {
+        // Connect in a task on `connection_runtime`: the connection's background tasks are
+        // spawned on the runtime that opens it (see `PdRpcClient::set_connection_runtime`).
+        Some(handle) => {
+            let kv_connect = Arc::clone(kv_connect);
+            let address = address.to_owned();
+            match handle
+                .spawn(async move { kv_connect.connect_store(&address, store_type).await })
+                .await
+            {
+                Ok(res) => res,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => Err(Error::JoinError(e)),
+            }
+        }
+        None => kv_connect.connect_store(address, store_type).await,
+    };
+    match connected {
         Ok(client) => {
             let client = Arc::new(client);
             kv_client_cache

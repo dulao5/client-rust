@@ -171,6 +171,17 @@ impl Client {
         self
     }
 
+    /// Configure the Tokio runtime handle on which TiKV store connections are opened, so that
+    /// their background tasks (gRPC connection drivers, `BatchCommands` send and receive loops)
+    /// run there rather than on the runtime of the first request to each store.
+    ///
+    /// Call this immediately after constructing the client, before any request.
+    #[must_use]
+    pub fn with_connection_runtime(self, handle: tokio::runtime::Handle) -> Self {
+        self.pd.set_connection_runtime(handle);
+        self
+    }
+
     // go: client-go tikv.KVStore.Close L3
     /// Stop any running background store-liveness health-check loops.
     pub fn shutdown_liveness(&self) {
