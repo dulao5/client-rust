@@ -329,36 +329,17 @@ impl RetryClient<Cluster> {
     }
 
     /// List resource groups from PD's `ResourceManager` service (`WithRUStats = false`).
+    ///
+    /// Matches Go `pd/client` (`resource_manager_client.go:89-111`): executes a single RPC
+    /// without retry/reconnect so both `resp.error` and gRPC errors fail fast instead of
+    /// stalling `INFORMATION_SCHEMA.RESOURCE_GROUPS`.
     pub(crate) async fn list_resource_groups(
         self: Arc<Self>,
     ) -> Result<Vec<resource_manager::ResourceGroup>> {
         let stats = pd_stats("list_resource_groups");
-        let mut last_err = Ok(());
-        for attempt in 0..LEADER_CHANGE_RETRY {
-            let res = {
-                let cluster = Arc::clone(&*self.cluster.read().await);
-                cluster.list_resource_groups(self.timeout).await
-            };
-            match stats.done(res) {
-                Ok(groups) => return Ok(groups),
-                Err(e) if is_unimplemented_error(&e) => return Err(e),
-                Err(e) => last_err = Err(e),
-            }
-
-            let mut reconnect_count = MAX_REQUEST_COUNT;
-            while let Err(e) = self.reconnect(RECONNECT_INTERVAL_SEC).await {
-                reconnect_count -= 1;
-                if reconnect_count == 0 {
-                    return Err(e);
-                }
-                sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
-            }
-            if attempt + 1 < LEADER_CHANGE_RETRY {
-                sleep(retry_backoff(attempt)).await;
-            }
-        }
-        last_err?;
-        unreachable!();
+        let cluster = Arc::clone(&*self.cluster.read().await);
+        let res = cluster.list_resource_groups(self.timeout).await;
+        stats.done(res)
     }
 }
 

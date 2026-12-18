@@ -257,7 +257,8 @@ impl DiagClient {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::task::Context;
     use std::task::Poll;
@@ -287,6 +288,7 @@ mod tests {
         http_addr: String,
         stores: Vec<metapb::Store>,
         region: metapb::Region,
+        get_members_calls: Arc<AtomicUsize>,
     }
 
     impl NamedService for MockPdService {
@@ -315,6 +317,7 @@ mod tests {
             Box::pin(async move {
                 match path.as_str() {
                     "/pdpb.PD/GetMembers" => {
+                        this.get_members_calls.fetch_add(1, Ordering::SeqCst);
                         let mut grpc =
                             tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
                         struct H(MockPdService);
@@ -471,7 +474,9 @@ mod tests {
     #[derive(Clone)]
     struct MockResourceManagerService {
         groups: Vec<resource_manager::ResourceGroup>,
-        fail_with_error: Arc<AtomicBool>,
+        /// 0 = ok, 1 = resp.error, 2 = gRPC Unavailable.
+        mode: Arc<AtomicU8>,
+        calls: Arc<AtomicUsize>,
     }
 
     impl NamedService for MockResourceManagerService {
@@ -496,12 +501,13 @@ mod tests {
 
         fn call(&mut self, req: http::Request<B>) -> Self::Future {
             let groups = self.groups.clone();
-            let fail = self.fail_with_error.load(Ordering::SeqCst);
+            let mode = self.mode.load(Ordering::SeqCst);
+            self.calls.fetch_add(1, Ordering::SeqCst);
             let path = req.uri().path().to_owned();
             Box::pin(async move {
                 let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
                 if path == "/resource_manager.ResourceManager/ListResourceGroups" {
-                    struct H(Vec<resource_manager::ResourceGroup>, bool);
+                    struct H(Vec<resource_manager::ResourceGroup>, u8);
                     impl UnaryService<resource_manager::ListResourceGroupsRequest> for H {
                         type Response = resource_manager::ListResourceGroupsResponse;
                         type Future = std::future::Ready<
@@ -512,23 +518,28 @@ mod tests {
                             req: tonic::Request<resource_manager::ListResourceGroupsRequest>,
                         ) -> Self::Future {
                             assert!(!req.into_inner().with_ru_stats);
-                            let resp = if self.1 {
-                                resource_manager::ListResourceGroupsResponse {
-                                    error: Some(resource_manager::Error {
-                                        message: "rm unavailable".to_owned(),
-                                    }),
-                                    groups: Vec::new(),
-                                }
-                            } else {
-                                resource_manager::ListResourceGroupsResponse {
-                                    error: None,
-                                    groups: self.0.clone(),
-                                }
-                            };
-                            std::future::ready(Ok(tonic::Response::new(resp)))
+                            match self.1 {
+                                1 => std::future::ready(Ok(tonic::Response::new(
+                                    resource_manager::ListResourceGroupsResponse {
+                                        error: Some(resource_manager::Error {
+                                            message: "rm unavailable".to_owned(),
+                                        }),
+                                        groups: Vec::new(),
+                                    },
+                                ))),
+                                2 => std::future::ready(Err(tonic::Status::unavailable(
+                                    "rm transport error",
+                                ))),
+                                _ => std::future::ready(Ok(tonic::Response::new(
+                                    resource_manager::ListResourceGroupsResponse {
+                                        error: None,
+                                        groups: self.0.clone(),
+                                    },
+                                ))),
+                            }
                         }
                     }
-                    return Ok(grpc.unary(H(groups, fail), req).await);
+                    return Ok(grpc.unary(H(groups, mode), req).await);
                 }
                 Ok(http::Response::builder()
                     .status(200)
@@ -778,12 +789,15 @@ mod tests {
             }],
             ..Default::default()
         };
-        let rm_fail = Arc::new(AtomicBool::new(false));
+        let get_members_calls = Arc::new(AtomicUsize::new(0));
+        let rm_mode = Arc::new(AtomicU8::new(0));
+        let rm_calls = Arc::new(AtomicUsize::new(0));
         let pd_service = MockPdService {
             addr: pd_addr.clone(),
             http_addr: http_addr.clone(),
             stores: stores.clone(),
             region,
+            get_members_calls: get_members_calls.clone(),
         };
         let rm_service = MockResourceManagerService {
             groups: vec![resource_manager::ResourceGroup {
@@ -791,7 +805,8 @@ mod tests {
                 priority: 8,
                 ..Default::default()
             }],
-            fail_with_error: rm_fail.clone(),
+            mode: rm_mode.clone(),
+            calls: rm_calls.clone(),
         };
         let pd_srv = tokio::spawn(async move {
             let _ = Server::builder()
@@ -877,13 +892,40 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(body, br#"{"count":2}"#);
 
-        // list_resource_groups (success & PD error)
+        // list_resource_groups (success, PD resp.error, and gRPC error all make 1 call with 0 reconnects)
         let groups = diag.list_resource_groups().await.unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].name, "default");
-        rm_fail.store(true, Ordering::SeqCst);
+        assert_eq!(rm_calls.load(Ordering::SeqCst), 1);
+
+        let members_before_rm_err = get_members_calls.load(Ordering::SeqCst);
+        rm_mode.store(1, Ordering::SeqCst);
         let rm_err = diag.list_resource_groups().await.unwrap_err();
         assert!(rm_err.to_string().contains("rm unavailable"));
+        assert_eq!(
+            rm_calls.load(Ordering::SeqCst),
+            2,
+            "resp.error must fail fast on a single RPC without retrying"
+        );
+        assert_eq!(
+            get_members_calls.load(Ordering::SeqCst),
+            members_before_rm_err,
+            "resp.error must not trigger PD reconnect"
+        );
+
+        rm_mode.store(2, Ordering::SeqCst);
+        let grpc_err = diag.list_resource_groups().await.unwrap_err();
+        assert!(grpc_err.to_string().contains("rm transport error"));
+        assert_eq!(
+            rm_calls.load(Ordering::SeqCst),
+            3,
+            "gRPC error must fail fast on a single RPC without retrying"
+        );
+        assert_eq!(
+            get_members_calls.load(Ordering::SeqCst),
+            members_before_rm_err,
+            "gRPC error must not trigger PD reconnect"
+        );
 
         // get_lock_wait_info & get_ti_flash_system_table
         let lock_waits = diag

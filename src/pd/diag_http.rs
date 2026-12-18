@@ -42,6 +42,9 @@ use crate::Result;
 const X_CALLER_ID_HEADER: &str = "X-Caller-ID";
 const DEFAULT_CALLER_ID: &str = "client-rust";
 const MAX_CACHED_CONNS: usize = 64;
+/// Matches Go `http.DefaultTransport.IdleConnTimeout` (90s) so connections silently dropped
+/// by NAT/firewalls are not reused indefinitely.
+const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(90);
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -53,19 +56,38 @@ impl Drop for AbortOnDrop {
 
 struct CachedDiagConn {
     sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    last_used: tokio::time::Instant,
     _conn_guard: AbortOnDrop,
 }
 
 /// Independent per-address HTTP/1.1 + rustls client used exclusively by [`crate::DiagClient`].
-#[derive(Default)]
 pub(crate) struct DiagHttpClient {
     conns: tokio::sync::Mutex<HashMap<String, CachedDiagConn>>,
     tls_config: tokio::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
+    idle_conn_timeout: Duration,
+}
+
+impl Default for DiagHttpClient {
+    fn default() -> Self {
+        Self {
+            conns: tokio::sync::Mutex::new(HashMap::new()),
+            tls_config: tokio::sync::Mutex::new(None),
+            idle_conn_timeout: IDLE_CONN_TIMEOUT,
+        }
+    }
 }
 
 impl DiagHttpClient {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    fn with_idle_timeout(idle_conn_timeout: Duration) -> Self {
+        Self {
+            idle_conn_timeout,
+            ..Self::default()
+        }
     }
 
     /// Execute an HTTP/1.1 `GET` against PD endpoints (`urls` ordered leader-first, then
@@ -186,9 +208,6 @@ impl DiagHttpClient {
                         error:% = err;
                         "[diag-http] cached HTTP/1.1 connection failed; dialing fresh connection"
                     );
-                    if security_mgr.is_tls_enabled() {
-                        *self.tls_config.lock().await = None;
-                    }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(err);
                     }
@@ -200,16 +219,9 @@ impl DiagHttpClient {
         let tls_config = self.get_tls_config(security_mgr).await?;
         let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (status, resp_body, reusable) =
-            match dial_and_execute_http1(&uri, req, tls_config, remaining).await {
-                Ok(res) => res,
-                Err(err) => {
-                    if security_mgr.is_tls_enabled() {
-                        *self.tls_config.lock().await = None;
-                    }
-                    return Err(err);
-                }
-            };
+        let (status, resp_body, reusable) = self
+            .dial_and_execute_http1(&uri, req, tls_config, remaining)
+            .await?;
         if let Some(conn) = reusable {
             self.put_cached_conn(target_key, conn).await;
         }
@@ -234,7 +246,7 @@ impl DiagHttpClient {
     async fn take_cached_conn(&self, target_key: &str) -> Option<CachedDiagConn> {
         let mut guard = self.conns.lock().await;
         let cached = guard.remove(target_key)?;
-        if !cached.sender.is_closed() {
+        if !cached.sender.is_closed() && cached.last_used.elapsed() <= self.idle_conn_timeout {
             Some(cached)
         } else {
             None
@@ -244,15 +256,92 @@ impl DiagHttpClient {
     async fn put_cached_conn(&self, target_key: String, conn: CachedDiagConn) {
         let mut guard = self.conns.lock().await;
         if guard.len() >= MAX_CACHED_CONNS && !guard.contains_key(&target_key) {
-            guard.retain(|_, c| !c.sender.is_closed());
+            let max_idle = self.idle_conn_timeout;
+            guard.retain(|_, c| !c.sender.is_closed() && c.last_used.elapsed() <= max_idle);
             if guard.len() >= MAX_CACHED_CONNS {
-                if let Some(evict_key) = guard.keys().next().cloned() {
+                if let Some(evict_key) = guard
+                    .iter()
+                    .min_by_key(|(_, c)| c.last_used)
+                    .map(|(k, _)| k.clone())
+                {
                     guard.remove(&evict_key);
                 }
             }
         }
         guard.insert(target_key, conn);
     }
+
+    async fn dial_and_execute_http1(
+        &self,
+        uri: &Uri,
+        req: Request<Full<Bytes>>,
+        tls_config: Option<Arc<rustls::ClientConfig>>,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
+        let raw_host = uri.host().ok_or_else(|| {
+            Error::PdClientError(format!("diagnostic HTTP URL '{uri}' missing host"))
+        })?;
+        let connect_host = raw_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .to_owned();
+        let default_port = if tls_config.is_some() { 443 } else { 80 };
+        let port = uri.port_u16().unwrap_or(default_port);
+        let path_and_query = req.uri().to_string();
+
+        tokio::time::timeout(timeout, async {
+            let stream = TcpStream::connect((connect_host.as_str(), port))
+                .await
+                .map_err(|e| {
+                    Error::PdClientError(format!(
+                        "failed to connect to diagnostic HTTP endpoint {connect_host}:{port}: {e}"
+                    ))
+                })?;
+            let _ = stream.set_nodelay(true);
+
+            let conn = match tls_config {
+                Some(cfg) => {
+                    let server_name =
+                        ServerName::try_from(connect_host.clone()).map_err(|e| {
+                            Error::PdClientError(format!(
+                                "invalid TLS server name '{connect_host}': {e}"
+                            ))
+                        })?;
+                    let tls_stream = match TlsConnector::from(cfg)
+                        .connect(server_name, stream)
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            // Invalidate cached TLS config only on TLS handshake failures so
+                            // rotated certs are reloaded without penalizing healthy nodes on
+                            // unrelated TCP/timeout failures.
+                            *self.tls_config.lock().await = None;
+                            return Err(Error::PdClientError(format!(
+                                "TLS handshake with diagnostic HTTP endpoint {connect_host}:{port} failed: {e}"
+                            )));
+                        }
+                    };
+                    handshake_http1(TokioIo::new(tls_stream)).await?
+                }
+                None => handshake_http1(TokioIo::new(stream)).await?,
+            };
+            execute_on_conn(conn, req).await
+        })
+        .await
+        .map_err(|_| {
+            let url = format_request_url(uri, &path_and_query);
+            Error::PdClientError(format!(
+                "diagnostic HTTP request to '{url}' timed out after {timeout:?}"
+            ))
+        })?
+    }
+}
+
+fn format_request_url(uri: &Uri, path_and_query: &str) -> String {
+    let base = uri.to_string();
+    format!("{}{}", base.trim_end_matches('/'), path_and_query)
 }
 
 fn normalize_path(path: &str) -> String {
@@ -267,9 +356,15 @@ fn normalize_path(path: &str) -> String {
 
 fn normalize_node_url(raw: &str, tls: bool) -> Result<Uri> {
     let trimmed = raw.trim();
-    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let without_scheme = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &trimmed[7..]
     } else {
         trimmed
@@ -364,6 +459,10 @@ fn build_diag_get_request(
         let val = HeaderValue::from_str(v).map_err(|e| {
             Error::PdClientError(format!("invalid diagnostic HTTP header value '{k}': {e}"))
         })?;
+        if name == header::CONTENT_LENGTH && body.is_some() {
+            // Avoid emitting duplicate Content-Length headers; we set the exact length below.
+            continue;
+        }
         if name == header::HOST {
             has_host = true;
         } else if name.as_str().eq_ignore_ascii_case(X_CALLER_ID_HEADER) {
@@ -422,13 +521,14 @@ async fn execute_on_conn(
     let peer_close = response_requests_close(resp.headers());
     // Diagnostic responses (e.g. `/pd/api/v1/regions` on large clusters) can exceed 16 MiB, so do
     // not impose `PdHttpClient`'s 16 MiB cap; callers bound duration with `timeout`.
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| Error::PdClientError(format!("failed to read diagnostic HTTP body: {e}")))?
-        .to_bytes()
-        .to_vec();
+    let body = Vec::from(
+        resp.into_body()
+            .collect()
+            .await
+            .map_err(|e| Error::PdClientError(format!("failed to read diagnostic HTTP body: {e}")))?
+            .to_bytes(),
+    );
+    conn.last_used = tokio::time::Instant::now();
     let reusable =
         (!peer_close && !status.is_server_error() && !conn.sender.is_closed()).then_some(conn);
     Ok((status, body, reusable))
@@ -444,8 +544,9 @@ async fn execute_on_conn_with_timeout(
     tokio::time::timeout(timeout, execute_on_conn(conn, req))
         .await
         .map_err(|_| {
+            let url = format_request_url(uri, path_and_query);
             Error::PdClientError(format!(
-                "diagnostic HTTP request to '{uri}{path_and_query}' timed out after {timeout:?}"
+                "diagnostic HTTP request to '{url}' timed out after {timeout:?}"
             ))
         })?
 }
@@ -462,63 +563,9 @@ where
     });
     Ok(CachedDiagConn {
         sender,
+        last_used: tokio::time::Instant::now(),
         _conn_guard: AbortOnDrop(handle),
     })
-}
-
-async fn dial_and_execute_http1(
-    uri: &Uri,
-    req: Request<Full<Bytes>>,
-    tls_config: Option<Arc<rustls::ClientConfig>>,
-    timeout: Duration,
-) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
-    let raw_host = uri
-        .host()
-        .ok_or_else(|| Error::PdClientError(format!("diagnostic HTTP URL '{uri}' missing host")))?;
-    let connect_host = raw_host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(raw_host)
-        .to_owned();
-    let default_port = if tls_config.is_some() { 443 } else { 80 };
-    let port = uri.port_u16().unwrap_or(default_port);
-    let path_and_query = req.uri().to_string();
-
-    tokio::time::timeout(timeout, async move {
-        let stream = TcpStream::connect((connect_host.as_str(), port))
-            .await
-            .map_err(|e| {
-                Error::PdClientError(format!(
-                    "failed to connect to diagnostic HTTP endpoint {connect_host}:{port}: {e}"
-                ))
-            })?;
-        let _ = stream.set_nodelay(true);
-
-        let conn = match tls_config {
-            Some(cfg) => {
-                let server_name = ServerName::try_from(connect_host.clone()).map_err(|e| {
-                    Error::PdClientError(format!("invalid TLS server name '{connect_host}': {e}"))
-                })?;
-                let tls_stream = TlsConnector::from(cfg)
-                    .connect(server_name, stream)
-                    .await
-                    .map_err(|e| {
-                        Error::PdClientError(format!(
-                            "TLS handshake with diagnostic HTTP endpoint {connect_host}:{port} failed: {e}"
-                        ))
-                    })?;
-                handshake_http1(TokioIo::new(tls_stream)).await?
-            }
-            None => handshake_http1(TokioIo::new(stream)).await?,
-        };
-        execute_on_conn(conn, req).await
-    })
-    .await
-    .map_err(|_| {
-        Error::PdClientError(format!(
-            "diagnostic HTTP request to '{uri}{path_and_query}' timed out after {timeout:?}"
-        ))
-    })?
 }
 
 #[cfg(test)]
@@ -642,7 +689,10 @@ mod tests {
             .http_get_node(
                 &addr,
                 "/pd/api/v1/hotspot/regions/history",
-                &[("PD-Allow-follower-handle", "true")],
+                &[
+                    ("PD-Allow-follower-handle", "true"),
+                    ("Content-Length", "999"),
+                ],
                 Some(req_body),
                 &sec,
                 Duration::from_secs(2),
@@ -661,6 +711,7 @@ mod tests {
         assert!(headers_lower.contains("pd-allow-follower-handle: true"));
         assert!(headers_lower.contains("content-type: application/json"));
         assert!(headers_lower.contains("x-caller-id: client-rust"));
+        assert_eq!(headers_lower.matches("content-length:").count(), 1);
         assert_eq!(recorded[0].2, req_body);
 
         srv.abort();
@@ -911,7 +962,136 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("timed out"), "unexpected: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "unexpected: {msg}");
+        assert!(
+            !msg.contains("//pd/api/v1/status"),
+            "timeout URL must not contain double slash: {msg}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn normalize_node_url_non_ascii_returns_err_without_panic() {
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+        for bad in ["abcdefg€:1", "abcdef€:1", "€€€:80", "http://€:80"] {
+            assert!(
+                normalize_node_url(bad, false).is_err(),
+                "expected Err for {bad}"
+            );
+            assert!(
+                normalize_node_url(bad, true).is_err(),
+                "expected Err (tls) for {bad}"
+            );
+            assert!(
+                client
+                    .http_get_node(bad, "/status", &[], None, &sec, Duration::from_millis(100))
+                    .await
+                    .is_err(),
+                "http_get_node must return Err without panicking for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_conn_write_failure_triggers_redial() {
+        // Server accepts conn 0, serves req 1 with keep-alive, and keeps conn 0 open until req 2
+        // actually arrives on conn 0 — then drops conn 0 without replying. This guarantees
+        // `take_cached_conn` returns the live cached conn and `execute_on_conn_with_timeout`
+        // fails mid-request, exercising the cached-conn-failed -> fresh-dial fallback branch.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conn0_reqs = Arc::new(AtomicUsize::new(0));
+        let conns_c = conns.clone();
+        let conn0_reqs_c = conn0_reqs.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = conns_c.fetch_add(1, Ordering::SeqCst);
+                let conn0_reqs_c = conn0_reqs_c.clone();
+                tokio::spawn(async move {
+                    if conn_idx == 0 {
+                        if read_one_http1_request(&mut stream).await.is_some() {
+                            conn0_reqs_c.fetch_add(1, Ordering::SeqCst);
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nconn-0";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        }
+                        // Wait for req 2 on the same live keep-alive socket, then drop abruptly.
+                        if read_one_http1_request(&mut stream).await.is_some() {
+                            conn0_reqs_c.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                        }
+                    } else if read_one_http1_request(&mut stream).await.is_some() {
+                        let body = format!("conn-{conn_idx}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+        let (st1, body1) = client
+            .http_get_node(&addr, "/status", &[], None, &sec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!((st1, body1), (200, b"conn-0".to_vec()));
+
+        // Immediately send req 2 while conn 0 is still open in the cache.
+        let (st2, body2) = client
+            .http_get_node(&addr, "/status", &[], None, &sec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!((st2, body2), (200, b"conn-1".to_vec()));
+        assert_eq!(
+            conn0_reqs.load(Ordering::SeqCst),
+            2,
+            "second request must attempt cached conn 0 before redialing"
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_cached_connection_expires_and_redials() {
+        let (addr, conns, reqs, _, srv) =
+            spawn_keepalive_server("200 OK", Arc::new(b"ok".to_vec()), false).await;
+        let client = DiagHttpClient::with_idle_timeout(Duration::from_millis(50));
+        let sec = SecurityManager::default();
+
+        let (st1, _) = client
+            .http_get_node(&addr, "/status", &[], None, &sec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(st1, 200);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        // Wait longer than `idle_conn_timeout` while server keeps conn 0 open.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let (st2, _) = client
+            .http_get_node(&addr, "/status", &[], None, &sec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            2,
+            "idle-expired cached connection must be discarded in favor of a fresh dial"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
 
         srv.abort();
     }
