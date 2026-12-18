@@ -83,6 +83,7 @@ use crate::request::plan::GrpcErrorAction;
 use crate::request::replica::ReplicaRead;
 use crate::request::replica::ReplicaSelector;
 use crate::request::replica::SelectedReplica;
+use crate::request::replica::StaleSelect;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
@@ -497,7 +498,15 @@ impl<PdC: PdClient> CopSender<PdC> {
             region,
             true,
             replica_read.clone(),
-            stale_read == CopStaleRead::StaleWithMixed,
+            // TiDB builds a new `req` per cop task attempt (`handleTaskOnce`,
+            // pkg/store/copr/coprocessor.go:1375-1379): a re-split task is a stale read again
+            // unless it met a lock, so the stale mode comes from the caller, not from an earlier
+            // `send_with_stale_read`.
+            if stale_read == CopStaleRead::StaleWithMixed {
+                StaleSelect::Stale
+            } else {
+                StaleSelect::Off
+            },
         );
         load_selector_store_labels(&*self.pd_client, &mut selector).await;
         let mut send_times = 0usize;
@@ -883,12 +892,10 @@ impl<PdC: PdClient> CopSender<PdC> {
                     })));
                 };
                 if fresh_region.leader != selector.region().leader {
-                    *selector = ReplicaSelector::new_with_stale_read(
-                        fresh_region,
-                        true,
-                        replica_read.clone(),
-                        selector.is_stale_read(),
-                    );
+                    // Keeps the stale-read progress: client-go keeps one selector per
+                    // `SendReqCtx` (internal/locate/region_request.go:833-838), so this is
+                    // not a new first (stale) attempt.
+                    selector.rebuild_for_region(fresh_region, replica_read.clone());
                     load_selector_store_labels(&*self.pd_client, selector).await;
                 }
             }

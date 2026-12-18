@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +60,7 @@ use super::replica::ReplicaRead;
 use super::replica::ReplicaReadType;
 use super::replica::ReplicaSelector;
 use super::replica::SelectedReplica;
+use super::replica::StaleSelect;
 
 /// A plan for how to execute a request. A user builds up a plan with various
 /// options, then exectutes it.
@@ -104,11 +106,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     ) {
     }
 
-    /// Whether the next replica selection for this plan is for a stale read (see
-    /// [`PlanBuilder::stale_read`](crate::request::PlanBuilder::stale_read)).
+    /// Where this plan is in a stale read (see
+    /// [`PlanBuilder::stale_read`](crate::request::PlanBuilder::stale_read)); decides how the
+    /// next replica selector is built.
     #[doc(hidden)]
-    fn stale_read(&self) -> bool {
-        false
+    fn stale_read_phase(&self) -> StaleReadPhase {
+        StaleReadPhase::Off
     }
 
     /// [`Plan::set_target`] for an attempt the replica selector chose as a stale read or not:
@@ -195,40 +198,101 @@ pub struct Dispatch<Req: KvRequest> {
 /// `BatchGet` turn into `req.EnableStaleWithMixedReplicaRead()`, txnsnapshot/snapshot.go:627,
 /// :821).
 ///
-/// After it meets a lock, the read goes to the leader without `stale_read` from then on
-/// (`DisableStaleReadMeetLock`, :895; `isStaleness = false`, :680): `active` is shared by the
-/// clones of one scope, the whole `Get` or one region of a `BatchGet`, as client-go keeps the
-/// flag per `get` call and per `batchGetSingleRegion` call.
+/// The phase is shared by the clones of one scope, the whole `Get` or one region of a
+/// `BatchGet`, as client-go keeps `req` per `get` call and per `batchGetSingleRegion` call:
+///
+/// - [`StaleReadPhase::Active`]: `req.StaleRead` is set; the next selector is a stale one.
+/// - [`StaleReadPhase::Cleared`]: a stale selector sent a non-stale attempt, which clears
+///   `req.StaleRead` (replica_selector.go:173-174, :195, :202). A `Get` reuses that `req` for
+///   the next `SendReqCtx` (snapshot.go:832-860), so its next selector is a `Mixed` one without
+///   stale reads.
+/// - [`StaleReadPhase::MetLock`]: the read met a lock and goes to the leader without
+///   `stale_read` from then on (`DisableStaleReadMeetLock`, :895; `isStaleness = false`, :680).
 #[derive(Clone, Debug)]
 pub(crate) struct StaleRead {
-    active: Arc<AtomicBool>,
+    shared: Arc<StaleReadShared>,
     per_region: bool,
     /// The region and peer of the last attempt, so the retry after a lock (which goes out
     /// without a new replica selection) can be moved to the leader.
     target: Option<(RegionWithLeader, metapb::Peer)>,
 }
 
+#[derive(Debug)]
+struct StaleReadShared {
+    /// One of the `PHASE_*` constants.
+    phase: AtomicU8,
+    /// The peer the retry after the lock was sent to.
+    lock_peer: std::sync::Mutex<Option<metapb::Peer>>,
+}
+
+const PHASE_ACTIVE: u8 = 0;
+const PHASE_CLEARED: u8 = 1;
+const PHASE_MET_LOCK: u8 = 2;
+
+/// See [`StaleRead`].
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum StaleReadPhase {
+    /// Not a stale read.
+    Off,
+    /// `req.StaleRead` is set.
+    Active,
+    /// A stale selector cleared `req.StaleRead` (`ReplicaReadType` stays `Mixed`).
+    Cleared,
+    /// The read met a lock; the retry after resolving it went to this peer.
+    MetLock(Option<metapb::Peer>),
+}
+
+impl StaleReadPhase {
+    /// The selector mode for the next `SendReqCtx` of a request in this phase.
+    pub(crate) fn select_mode(&self) -> StaleSelect {
+        match self {
+            StaleReadPhase::Active => StaleSelect::Stale,
+            StaleReadPhase::Cleared => StaleSelect::Cleared,
+            StaleReadPhase::Off | StaleReadPhase::MetLock(_) => StaleSelect::Off,
+        }
+    }
+}
+
 impl StaleRead {
     pub(crate) fn new(per_region: bool) -> StaleRead {
         StaleRead {
-            active: Arc::new(AtomicBool::new(true)),
+            shared: Arc::new(StaleReadShared {
+                phase: AtomicU8::new(PHASE_ACTIVE),
+                lock_peer: std::sync::Mutex::new(None),
+            }),
             per_region,
             target: None,
         }
     }
 
-    fn is_active(&self) -> bool {
-        self.active.load(AtomicOrdering::Relaxed)
+    fn phase_code(&self) -> u8 {
+        self.shared.phase.load(AtomicOrdering::Relaxed)
     }
 
-    /// The state of a request split off for one region: fresh for a `BatchGet`, shared for a
-    /// `Get`.
+    fn phase(&self) -> StaleReadPhase {
+        match self.phase_code() {
+            PHASE_ACTIVE => StaleReadPhase::Active,
+            PHASE_CLEARED => StaleReadPhase::Cleared,
+            _ => StaleReadPhase::MetLock(
+                self.shared
+                    .lock_peer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
+        }
+    }
+
+    /// The state of a request split off for one region: fresh for a `BatchGet` (client-go
+    /// builds a new `req` per `batchGetSingleRegion`, snapshot.go:610-627), shared for a `Get`
+    /// (one `req` for the whole call).
     pub(crate) fn for_region(&self) -> StaleRead {
         if self.per_region {
             StaleRead::new(true)
         } else {
             StaleRead {
-                active: self.active.clone(),
+                shared: self.shared.clone(),
                 per_region: false,
                 target: None,
             }
@@ -316,6 +380,15 @@ impl ReadTimeout {
     }
 }
 
+impl<Req: KvRequest> Dispatch<Req> {
+    fn is_get_request(&self) -> bool {
+        self.request
+            .as_any()
+            .downcast_ref::<kvrpcpb::GetRequest>()
+            .is_some()
+    }
+}
+
 #[async_trait]
 impl<Req: KvRequest> Plan for Dispatch<Req> {
     type Result = Req::Response;
@@ -335,11 +408,16 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     }
 
     fn replica_read(&self) -> ReplicaRead {
-        if self.request.is_read_req() {
-            self.replica_read.clone()
-        } else {
-            ReplicaRead::leader()
+        if !self.request.is_read_req() {
+            return ReplicaRead::leader();
         }
+        if self.is_get_request() && matches!(self.stale_read_phase(), StaleReadPhase::MetLock(_)) {
+            // `DisableStaleReadMeetLock` also sets `ReplicaReadType = Leader` on the `Get`
+            // request, which client-go reuses for later `SendReqCtx` calls; a BatchGet rebuilds
+            // its request with the snapshot's own replica read type (snapshot.go:610).
+            return ReplicaRead::leader();
+        }
+        self.replica_read.clone()
     }
 
     fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
@@ -352,8 +430,11 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             .patch_request_source(&mut self.request_source, is_leader);
     }
 
-    fn stale_read(&self) -> bool {
-        self.request.is_read_req() && self.stale_read.as_ref().is_some_and(StaleRead::is_active)
+    fn stale_read_phase(&self) -> StaleReadPhase {
+        match &self.stale_read {
+            Some(state) if self.request.is_read_req() => state.phase(),
+            _ => StaleReadPhase::Off,
+        }
     }
 
     fn set_stale_target(
@@ -368,7 +449,18 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             return;
         };
         state.target = Some((region.clone(), peer.clone()));
-        let stale_read = stale_read && state.is_active();
+        let active = state.phase_code() == PHASE_ACTIVE;
+        if active && !stale_read {
+            // The selector sent a non-stale attempt, which clears `req.StaleRead` for good
+            // (replica_selector.go:173-174, :195, :202).
+            let _ = state.shared.phase.compare_exchange(
+                PHASE_ACTIVE,
+                PHASE_CLEARED,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            );
+        }
+        let stale_read = stale_read && active;
         self.request.set_target(region, peer, replica_read);
         if stale_read {
             self.request.set_stale_read(true);
@@ -381,22 +473,22 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     // go: client-go tikvrpc.Request.DisableStaleReadMeetLock L2
     fn disable_stale_read_meet_lock(&mut self) {
+        let is_get = self.is_get_request();
         let Some(state) = self.stale_read.as_mut() else {
             return;
         };
         // Only the first lock turns the read around (`firstLock == nil`, snapshot.go:893;
         // `if isStaleness`, :680).
-        if !state.active.swap(false, AtomicOrdering::Relaxed) {
+        if state
+            .shared
+            .phase
+            .swap(PHASE_MET_LOCK, AtomicOrdering::Relaxed)
+            == PHASE_MET_LOCK
+        {
             return;
         }
-        let is_get = self
-            .request
-            .as_any()
-            .downcast_ref::<kvrpcpb::GetRequest>()
-            .is_some();
         if is_get {
-            // `DisableStaleReadMeetLock` also sets `ReplicaReadType = Leader`; a BatchGet
-            // rebuilds its request with the snapshot's own replica read type (:610).
+            // `DisableStaleReadMeetLock` also sets `ReplicaReadType = Leader`.
             self.replica_read = ReplicaRead::leader();
         }
         // The retry after lock resolution is sent without a new replica selection: target the
@@ -409,6 +501,11 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             Some(leader) if self.replica_read.kind == ReplicaReadType::Leader => leader.clone(),
             _ => peer,
         };
+        *state
+            .shared
+            .lock_peer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(peer.clone());
         let is_leader = crate::store::is_leader_peer(&region, &peer);
         self.request.set_target(&region, &peer, !is_leader);
         // The request source is not patched here: the lock retry keeps the first attempt's
@@ -930,13 +1027,18 @@ where
             }
             let is_read_req = plan.is_read_req();
             let replica_read = plan.replica_read();
-            let stale_read = plan.stale_read();
+            let stale_select = plan.stale_read_phase().select_mode();
             // Boxed as the spawned task was: the handler's future is large, and polling it
             // inline on the caller's stack can overflow small stacks (debug builds, tests).
             let result = Box::pin(Self::single_shard_handler(
                 context.clone(),
                 plan,
-                ReplicaSelector::new_with_stale_read(region, is_read_req, replica_read, stale_read),
+                ReplicaSelector::new_with_stale_read(
+                    region,
+                    is_read_req,
+                    replica_read,
+                    stale_select,
+                ),
                 backoff,
             ))
             .await;
@@ -972,7 +1074,7 @@ where
             }
             let is_read_req = clone.is_read_req();
             let replica_read = clone.replica_read();
-            let stale_read = clone.stale_read();
+            let stale_select = clone.stale_read_phase().select_mode();
             let shard_exec_details = exec_details.clone();
             // go: client-go transaction.batchExecutor.startWorker L3
             join_set.spawn(crate::util::exec_details::scope_optional(
@@ -987,7 +1089,7 @@ where
                                 region,
                                 is_read_req,
                                 replica_read,
-                                stale_read,
+                                stale_select,
                             ),
                             backoff,
                         )
@@ -1201,7 +1303,7 @@ where
         let mut saw_deadline_timeout = false;
         let mut dispatched_in_round = 0usize;
 
-        while let Some(target) = selector.next(|store_id| {
+        while let Some(mut target) = selector.next(|store_id| {
             pd_client
                 .store_liveness()
                 .map_or(Liveness::Reachable, |l| l.get(store_id))
@@ -1228,6 +1330,18 @@ where
                 selector.record_attempt_duration(attempt_start.elapsed());
                 selector.record_sent();
                 dispatched_in_round += 1;
+            }
+            if selector.has_stale_state() {
+                if let StaleReadPhase::MetLock(lock_peer) = plan.stale_read_phase() {
+                    // go: client-go tikvrpc.Request.DisableStaleReadMeetLock L2
+                    // The read met a lock and was re-sent to `lock_peer` without `stale_read`:
+                    // client-go returns from this `SendReqCtx` and sends the retry with a new
+                    // one, whose selector is no stale selector (snapshot.go:893-897, :679-682).
+                    selector.leave_stale_after_lock(plan.replica_read(), lock_peer.as_ref());
+                    if let Some(current) = selector.current_selected() {
+                        target = current;
+                    }
+                }
             }
             match attempt {
                 CandidateAttempt::MapRegionToStoreError(error) => {
@@ -2462,8 +2576,8 @@ macro_rules! forward_target_plan_methods {
             self.inner.set_target(region, peer, replica_read);
         }
 
-        fn stale_read(&self) -> bool {
-            self.inner.stale_read()
+        fn stale_read_phase(&self) -> StaleReadPhase {
+            self.inner.stale_read_phase()
         }
 
         fn set_stale_target(
