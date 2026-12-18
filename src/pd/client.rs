@@ -949,8 +949,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
     ) -> Result<Vec<RegionWithLeader>> {
+        // client-go scanRegions calls handleRegionInfos(..., true): leaderless regions are dropped
+        // (never returned or cached), and an all-leaderless batch backs off and retries.
         self.region_cache
-            .load_regions_in_key_range(Some(bo), start_key, end_key, false)
+            .load_regions_in_key_range(Some(bo), start_key, end_key, true)
             .await
     }
 
