@@ -165,6 +165,8 @@ pub use crate::raw::ColumnFamily;
 #[doc(inline)]
 pub use crate::region::RegionVerId;
 #[doc(inline)]
+pub use crate::region::RegionWithLeader;
+#[doc(inline)]
 pub use crate::request::ReplicaRead;
 #[doc(inline)]
 pub use crate::request::ReplicaReadType;
@@ -184,6 +186,8 @@ pub use crate::transaction::Client as TransactionClient;
 pub use crate::transaction::CopSendOptions;
 #[doc(inline)]
 pub use crate::transaction::CopSender;
+#[doc(inline)]
+pub use crate::transaction::DiagClient;
 #[doc(inline)]
 pub use crate::transaction::KVScanner;
 #[doc(inline)]

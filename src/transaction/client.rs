@@ -471,6 +471,16 @@ impl Client {
             .is_some_and(SafeTsCache::is_refresh_enabled)
     }
 
+    /// Return a read-only [`DiagClient`](super::DiagClient) facade for cluster diagnostics (PD
+    /// gRPC/HTTP, per-node TLS HTTP, `ResourceManager`, `GetLockWaitInfo`, `GetTiFlashSystemTable`,
+    /// and direct gRPC channels).
+    ///
+    /// Diagnostic HTTP calls use an independent per-address HTTP/1.1 client isolated from
+    /// `SafeTsCache`'s `PdHttpClient`.
+    pub fn diag_client(&self) -> super::DiagClient {
+        super::DiagClient::new(self.pd.clone())
+    }
+
     /// Fetch MVCC debug metadata for `key` (`MvccGetByKey`).
     ///
     /// Encodes `key` for the client's configured keyspace (`KeyMode::Txn`), locates the single

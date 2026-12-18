@@ -726,6 +726,92 @@ impl Request for kvrpcpb::StoreSafeTsRequest {
     fn set_api_version(&mut self, _api_version: kvrpcpb::ApiVersion) {}
 }
 
+// go: client-go tikvrpc.Request.LockWaitInfo L2
+#[async_trait]
+impl Request for kvrpcpb::GetLockWaitInfoRequest {
+    async fn dispatch(
+        &self,
+        client: &TikvClient<Channel>,
+        timeout: Duration,
+    ) -> Result<Box<dyn Any>> {
+        let mut req = self.clone().into_request();
+        req.set_timeout(timeout);
+        client
+            .clone()
+            .get_lock_wait_info(req)
+            .await
+            .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
+            .map_err(Error::from)
+    }
+
+    fn label(&self) -> &'static str {
+        "get_lock_wait_info"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn set_target(
+        &mut self,
+        _region: &RegionWithLeader,
+        _peer: &metapb::Peer,
+        _replica_read: bool,
+    ) {
+    }
+
+    fn set_leader(&mut self, _leader: &RegionWithLeader) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_api_version(&mut self, _api_version: kvrpcpb::ApiVersion) {}
+}
+
+// go: client-go tikvrpc.Request.TiFlashSystemTable L2
+#[async_trait]
+impl Request for kvrpcpb::TiFlashSystemTableRequest {
+    async fn dispatch(
+        &self,
+        client: &TikvClient<Channel>,
+        timeout: Duration,
+    ) -> Result<Box<dyn Any>> {
+        let mut req = self.clone().into_request();
+        req.set_timeout(timeout);
+        client
+            .clone()
+            .get_ti_flash_system_table(req)
+            .await
+            .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
+            .map_err(Error::from)
+    }
+
+    fn label(&self) -> &'static str {
+        "get_ti_flash_system_table"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn default_timeout(&self) -> Duration {
+        Duration::from_secs(300)
+    }
+
+    fn set_target(
+        &mut self,
+        _region: &RegionWithLeader,
+        _peer: &metapb::Peer,
+        _replica_read: bool,
+    ) {
+    }
+
+    fn set_leader(&mut self, _leader: &RegionWithLeader) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_api_version(&mut self, _api_version: kvrpcpb::ApiVersion) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +983,15 @@ mod tests {
         assert!(!kvrpcpb::PessimisticLockRequest::default().is_read_req());
         assert!(!kvrpcpb::RawPutRequest::default().is_read_req());
         assert!(!kvrpcpb::StoreSafeTsRequest::default().is_read_req());
+
+        let lock_wait = kvrpcpb::GetLockWaitInfoRequest::default();
+        assert!(!lock_wait.is_read_req());
+        assert_eq!(lock_wait.label(), "get_lock_wait_info");
+        assert_eq!(lock_wait.default_timeout(), READ_TIMEOUT_SHORT);
+
+        let tiflash_sys = kvrpcpb::TiFlashSystemTableRequest::default();
+        assert!(!tiflash_sys.is_read_req());
+        assert_eq!(tiflash_sys.label(), "get_ti_flash_system_table");
+        assert_eq!(tiflash_sys.default_timeout(), Duration::from_secs(300));
     }
 }

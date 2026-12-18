@@ -243,6 +243,17 @@ impl KvRpcClient {
         }
         &self.rpc_clients[self.next.fetch_add(1, Ordering::Relaxed) % n]
     }
+
+    /// Dispatch a unary request with an explicit RPC timeout (used by diagnostic store RPCs such
+    /// as `GetLockWaitInfo` and `GetTiFlashSystemTable`).
+    pub(crate) async fn dispatch_with_timeout(
+        &self,
+        request: &dyn Request,
+        timeout: Duration,
+    ) -> Result<Box<dyn Any>> {
+        let _kv_wait = crate::util::exec_details::KvWaitGuard::new();
+        request.dispatch(self.pick(), timeout).await
+    }
 }
 
 // go: client-go tikvrpc.CallRPC L2

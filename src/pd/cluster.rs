@@ -19,6 +19,7 @@ use super::timestamp::TimestampOracle;
 use crate::internal_err;
 use crate::proto::keyspacepb;
 use crate::proto::pdpb;
+use crate::proto::resource_manager;
 use crate::util::log::GoDuration;
 use crate::Error;
 use crate::Result;
@@ -30,6 +31,8 @@ pub struct Cluster {
     id: u64,
     client: pdpb::pd_client::PdClient<Channel>,
     keyspace_client: keyspacepb::keyspace_client::KeyspaceClient<Channel>,
+    resource_manager_client:
+        resource_manager::resource_manager_client::ResourceManagerClient<Channel>,
     members: pdpb::GetMembersResponse,
     tso: TimestampOracle,
 }
@@ -156,9 +159,41 @@ impl Cluster {
     }
 
     pub async fn get_all_stores(&self, timeout: Duration) -> Result<pdpb::GetAllStoresResponse> {
-        let req = pd_request!(self.id, pdpb::GetAllStoresRequest);
+        self.get_all_stores_with_options(false, timeout).await
+    }
+
+    pub async fn get_all_stores_with_options(
+        &self,
+        exclude_tombstone: bool,
+        timeout: Duration,
+    ) -> Result<pdpb::GetAllStoresResponse> {
+        let mut req = pd_request!(self.id, pdpb::GetAllStoresRequest);
+        req.exclude_tombstone_stores = exclude_tombstone;
         let mut client = self.client.clone();
         req.send(&mut client, timeout).await
+    }
+
+    pub async fn get_members(&self, timeout: Duration) -> Result<pdpb::GetMembersResponse> {
+        let req = pd_request!(self.id, pdpb::GetMembersRequest);
+        let mut client = self.client.clone();
+        req.send(&mut client, timeout).await
+    }
+
+    pub async fn list_resource_groups(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<resource_manager::ResourceGroup>> {
+        let mut req = tonic::Request::new(resource_manager::ListResourceGroupsRequest {
+            with_ru_stats: false,
+            keyspace_id: None,
+        });
+        req.set_timeout(timeout);
+        let mut client = self.resource_manager_client.clone();
+        let resp = client.list_resource_groups(req).await?.into_inner();
+        if let Some(err) = resp.error {
+            return Err(Error::PdClientError(err.message));
+        }
+        Ok(resp.groups)
     }
 
     pub async fn get_timestamp(&self) -> Result<Timestamp> {
@@ -286,17 +321,21 @@ impl Connection {
             self.validate_endpoints(endpoints, timeout)
         })
         .await?;
-        let (client, keyspace_client, members) =
-            init_retry(max_retries, retry_interval, || async {
-                match self.try_connect_leader(&members, timeout).await {
-                    Ok(v) => Ok(v),
-                    Err(e) => {
-                        warn!(error:% = e; "[pd] failed to update member");
-                        Err(e)
-                    }
+        let ConnectedPdClients {
+            client,
+            keyspace_client,
+            resource_manager_client,
+            members,
+        } = init_retry(max_retries, retry_interval, || async {
+            match self.try_connect_leader(&members, timeout).await {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    warn!(error:% = e; "[pd] failed to update member");
+                    Err(e)
                 }
-            })
-            .await?;
+            }
+        })
+        .await?;
         let id = members.header.as_ref().unwrap().cluster_id;
         info!("cluster-id" = id; "[pd] init cluster id");
         let tso = TimestampOracle::new(id, &client)?;
@@ -304,6 +343,7 @@ impl Connection {
             id,
             client,
             keyspace_client,
+            resource_manager_client,
             members,
             tso,
         };
@@ -316,13 +356,18 @@ impl Connection {
     pub async fn reconnect(&self, cluster: &Cluster, timeout: Duration) -> Result<Cluster> {
         warn!("updating pd client");
         let start = Instant::now();
-        let (client, keyspace_client, members) =
-            self.try_connect_leader(&cluster.members, timeout).await?;
+        let ConnectedPdClients {
+            client,
+            keyspace_client,
+            resource_manager_client,
+            members,
+        } = self.try_connect_leader(&cluster.members, timeout).await?;
         let tso = TimestampOracle::new(cluster.id, &client)?;
         let next = Cluster {
             id: cluster.id,
             client,
             keyspace_client,
+            resource_manager_client,
             members,
             tso,
         };
@@ -346,8 +391,8 @@ impl Connection {
                 return Err(Error::PdClientError(format!("duplicated PD endpoint {ep}")));
             }
 
-            let (_, _, resp) = match self.connect(ep, timeout).await {
-                Ok(resp) => resp,
+            let resp = match self.connect(ep, timeout).await {
+                Ok(connected) => connected.members,
                 // Ignore failed PD node and let `init_retry` retry across transient failures /
                 // TLS mismatches (matching Go `pd/client` `initClusterID`).
                 Err(e) => {
@@ -388,23 +433,18 @@ impl Connection {
     }
 
     // go: pd/client servicediscovery.pdServiceDiscovery.getMembers L2
-    async fn connect(
-        &self,
-        addr: &str,
-        timeout: Duration,
-    ) -> Result<(
-        pdpb::pd_client::PdClient<Channel>,
-        keyspacepb::keyspace_client::KeyspaceClient<Channel>,
-        pdpb::GetMembersResponse,
-    )> {
+    async fn connect(&self, addr: &str, timeout: Duration) -> Result<ConnectedPdClients> {
         let ch = self
             .security_mgr
             .connect_with_timeout(addr, timeout, |ch| ch)
             .await?;
         let mut client = pdpb::pd_client::PdClient::new(ch.clone())
             .max_decoding_message_size(self.max_decoding_message_size);
-        let keyspace_client = keyspacepb::keyspace_client::KeyspaceClient::new(ch)
+        let keyspace_client = keyspacepb::keyspace_client::KeyspaceClient::new(ch.clone())
             .max_decoding_message_size(self.max_decoding_message_size);
+        let resource_manager_client =
+            resource_manager::resource_manager_client::ResourceManagerClient::new(ch)
+                .max_decoding_message_size(self.max_decoding_message_size);
         let mut req = tonic::Request::new(pdpb::GetMembersRequest::default());
         req.set_timeout(timeout);
         let resp: pdpb::GetMembersResponse = client.get_members(req).await?.into_inner();
@@ -423,7 +463,12 @@ impl Connection {
                 "unexpected no PD leader in GetMembers response".to_owned(),
             ));
         }
-        Ok((client, keyspace_client, resp))
+        Ok(ConnectedPdClients {
+            client,
+            keyspace_client,
+            resource_manager_client,
+            members: resp,
+        })
     }
 
     async fn try_connect(
@@ -431,14 +476,10 @@ impl Connection {
         addr: &str,
         cluster_id: u64,
         timeout: Duration,
-    ) -> Result<(
-        pdpb::pd_client::PdClient<Channel>,
-        keyspacepb::keyspace_client::KeyspaceClient<Channel>,
-        pdpb::GetMembersResponse,
-    )> {
-        let (client, keyspace_client, r) = self.connect(addr, timeout).await?;
-        Connection::validate_cluster_id(addr, &r, cluster_id)?;
-        Ok((client, keyspace_client, r))
+    ) -> Result<ConnectedPdClients> {
+        let connected = self.connect(addr, timeout).await?;
+        Connection::validate_cluster_id(addr, &connected.members, cluster_id)?;
+        Ok(connected)
     }
 
     fn validate_cluster_id(
@@ -468,11 +509,7 @@ impl Connection {
         &self,
         previous: &pdpb::GetMembersResponse,
         timeout: Duration,
-    ) -> Result<(
-        pdpb::pd_client::PdClient<Channel>,
-        keyspacepb::keyspace_client::KeyspaceClient<Channel>,
-        pdpb::GetMembersResponse,
-    )> {
+    ) -> Result<ConnectedPdClients> {
         let previous_leader = previous
             .leader
             .as_ref()
@@ -499,16 +536,18 @@ impl Connection {
         let mut resp = None;
         while let Some((ep, res)) = probes.next().await {
             match res {
-                Ok((client, keyspace_client, r)) => {
+                Ok(connected) => {
                     // Fast path: if this responding endpoint is already the current leader,
                     // reuse the established connection immediately without a second RPC.
-                    if r.leader
+                    if connected
+                        .members
+                        .leader
                         .as_ref()
                         .is_some_and(|l| l.client_urls.iter().any(|u| u == ep))
                     {
-                        return Ok((client, keyspace_client, r));
+                        return Ok(connected);
                     }
-                    resp = Some(r);
+                    resp = Some(connected.members);
                     break;
                 }
                 Err(e) => {
@@ -545,6 +584,15 @@ impl Connection {
             endpoints.join(", ")
         )))
     }
+}
+
+#[derive(Debug)]
+struct ConnectedPdClients {
+    client: pdpb::pd_client::PdClient<Channel>,
+    keyspace_client: keyspacepb::keyspace_client::KeyspaceClient<Channel>,
+    resource_manager_client:
+        resource_manager::resource_manager_client::ResourceManagerClient<Channel>,
+    members: pdpb::GetMembersResponse,
 }
 
 type GrpcResult<T> = std::result::Result<T, tonic::Status>;
@@ -649,6 +697,16 @@ impl PdMessage for pdpb::GetAllStoresRequest {
 }
 
 #[async_trait]
+impl PdMessage for pdpb::GetMembersRequest {
+    type Client = pdpb::pd_client::PdClient<Channel>;
+    type Response = pdpb::GetMembersResponse;
+
+    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
+        Ok(client.get_members(req).await?.into_inner())
+    }
+}
+
+#[async_trait]
 impl PdMessage for pdpb::UpdateGcSafePointRequest {
     type Client = pdpb::pd_client::PdClient<Channel>;
     type Response = pdpb::UpdateGcSafePointResponse;
@@ -707,6 +765,12 @@ impl PdResponse for pdpb::BatchScanRegionsResponse {
 }
 
 impl PdResponse for pdpb::GetAllStoresResponse {
+    fn header(&self) -> Option<&pdpb::ResponseHeader> {
+        self.header.as_ref()
+    }
+}
+
+impl PdResponse for pdpb::GetMembersResponse {
     fn header(&self) -> Option<&pdpb::ResponseHeader> {
         self.header.as_ref()
     }

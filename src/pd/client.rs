@@ -19,6 +19,7 @@ use crate::kv::codec::{self, BytesEncoder};
 use crate::pd::is_unimplemented_error;
 use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
+use crate::pd::DiagHttpClient;
 use crate::pd::LowResolutionTs;
 use crate::pd::RetryClient;
 use crate::pd::SafeTsCache;
@@ -745,6 +746,9 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     low_resolution_ts: OnceLock<LowResolutionTs>,
     /// See [`PdClient::safe_ts_cache`]; built on first use.
     safe_ts_cache: OnceLock<SafeTsCache>,
+    /// Independent diagnostic HTTP/1.1 client for [`crate::DiagClient`]; never shared with
+    /// [`RetryClient`]'s `SafeTsCache` [`super::http::PdHttpClient`].
+    diag_http: OnceLock<Arc<DiagHttpClient>>,
 }
 
 #[async_trait]
@@ -1219,12 +1223,40 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             lock_resolver: LockResolverState::default(),
             low_resolution_ts: OnceLock::new(),
             safe_ts_cache: OnceLock::new(),
+            diag_http: OnceLock::new(),
         })
     }
 
     /// Return the PD cluster ID captured during handshake (0 extra RPCs).
     pub fn cluster_id(&self) -> u64 {
         self.pd.cluster_id()
+    }
+
+    pub(crate) fn pd_retry_client(&self) -> &Arc<RetryClient<Cl>> {
+        &self.pd
+    }
+
+    pub(crate) async fn get_cached_tikv_stores(&self) -> Vec<metapb::Store> {
+        self.region_cache.get_cached_tikv_stores().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_through_all_stores_for_test(&self) -> Result<Vec<metapb::Store>>
+    where
+        RetryClient<Cl>: RetryClientTrait + 'static,
+    {
+        self.region_cache.read_through_all_stores().await
+    }
+
+    pub(crate) fn security_mgr(&self) -> &Arc<SecurityManager> {
+        self.pd.security_mgr()
+    }
+
+    pub(crate) fn diag_http_client(&self) -> Arc<DiagHttpClient> {
+        Arc::clone(
+            self.diag_http
+                .get_or_init(|| Arc::new(DiagHttpClient::new())),
+        )
     }
 
     /// Configure the Tokio runtime handle used for [`RegionCache`] background GC, [`StoreLiveness`],
@@ -1269,7 +1301,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
 
     /// The client of the store at `address`; a store address belongs to one engine, so the
     /// cache is keyed by the address alone.
-    async fn kv_client_of_type(
+    pub(crate) async fn kv_client_of_type(
         &self,
         address: &str,
         store_type: StoreType,

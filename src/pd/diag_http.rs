@@ -1,0 +1,984 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Independent pure-Rust HTTP/1.1 + rustls client for diagnostic APIs (`DiagClient`).
+//!
+//! Deliberately isolated from `SafeTsCache`'s single-slot [`super::http::PdHttpClient`]:
+//! - pools keep-alive connections **per target address** (bounded) so multi-host diagnostic
+//!   queries (e.g. `CLUSTER_INFO`, `CLUSTER_CONFIG`, `TIDB_HOT_REGIONS_HISTORY`) never evict
+//!   `SafeTsCache`'s periodic keep-alive connection or reset its TLS config cache;
+//! - uses `http_body_util::Full<Bytes>` so `GET` requests can carry JSON bodies (e.g.
+//!   `/pd/api/v1/hotspot/regions/history`) and arbitrary custom headers (e.g.
+//!   `PD-Allow-follower-handle: true`);
+//! - imposes no 16 MiB response body limit (matching Go's diagnostic HTTP client for large
+//!   `/pd/api/v1/regions` responses);
+//! - returns `(status_code, body)` for any HTTP response (including non-200 statuses such as
+//!   404 on `/pd/api/v2/ms/members/*`) instead of converting non-200 into an error.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::header;
+use http::header::HeaderName;
+use http::header::HeaderValue;
+use http::Method;
+use http::Request;
+use http::StatusCode;
+use http::Uri;
+use http_body_util::BodyExt;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use log::debug;
+use rustls_pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::common::security::SecurityManager;
+use crate::Error;
+use crate::Result;
+
+const X_CALLER_ID_HEADER: &str = "X-Caller-ID";
+const DEFAULT_CALLER_ID: &str = "client-rust";
+const MAX_CACHED_CONNS: usize = 64;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct CachedDiagConn {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    _conn_guard: AbortOnDrop,
+}
+
+/// Independent per-address HTTP/1.1 + rustls client used exclusively by [`crate::DiagClient`].
+#[derive(Default)]
+pub(crate) struct DiagHttpClient {
+    conns: tokio::sync::Mutex<HashMap<String, CachedDiagConn>>,
+    tls_config: tokio::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
+}
+
+impl DiagHttpClient {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Execute an HTTP/1.1 `GET` against PD endpoints (`urls` ordered leader-first, then
+    /// followers).
+    ///
+    /// Returns `Ok((status, body))` immediately for any non-5xx HTTP response (e.g. `200`, `400`,
+    /// `403`, `404`). On transport errors or 5xx responses, fails over to the remaining URLs
+    /// within the shared `timeout` budget. If all URLs fail, returns the last 5xx HTTP response
+    /// if one was received, otherwise the last transport/timeout error.
+    pub(crate) async fn pd_http_get(
+        &self,
+        urls: &[String],
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        security_mgr: &SecurityManager,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        if urls.is_empty() {
+            return Err(Error::PdClientError(
+                "no PD HTTP endpoints available".to_owned(),
+            ));
+        }
+
+        let path_and_query = normalize_path(path);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_5xx: Option<(u16, Vec<u8>)> = None;
+        let mut last_err: Option<Error> = None;
+
+        for (idx, raw_url) in urls.iter().enumerate() {
+            if idx > 0 && tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match self
+                .http_get_node_with_deadline(
+                    raw_url,
+                    &path_and_query,
+                    headers,
+                    body,
+                    security_mgr,
+                    deadline,
+                )
+                .await
+            {
+                Ok((status, resp_body)) if status < 500 => return Ok((status, resp_body)),
+                Ok((status, resp_body)) => {
+                    last_5xx = Some((status, resp_body));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(resp) = last_5xx {
+            return Ok(resp);
+        }
+        Err(last_err.unwrap_or_else(|| {
+            Error::PdClientError(format!(
+                "PD diagnostic HTTP GET '{path_and_query}' failed across all endpoints"
+            ))
+        }))
+    }
+
+    /// Execute an HTTP/1.1 `GET` directly against a single node address (`host:port` or
+    /// `http(s)://host:port`) without failing over to other hosts.
+    pub(crate) async fn http_get_node(
+        &self,
+        addr: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        security_mgr: &SecurityManager,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
+        let path_and_query = normalize_path(path);
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.http_get_node_with_deadline(
+            addr,
+            &path_and_query,
+            headers,
+            body,
+            security_mgr,
+            deadline,
+        )
+        .await
+    }
+
+    async fn http_get_node_with_deadline(
+        &self,
+        addr: &str,
+        path_and_query: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        security_mgr: &SecurityManager,
+        deadline: tokio::time::Instant,
+    ) -> Result<(u16, Vec<u8>)> {
+        let uri = normalize_node_url(addr, security_mgr.is_tls_enabled())?;
+        let authority = uri.authority().ok_or_else(|| {
+            Error::PdClientError(format!("diagnostic HTTP URL '{uri}' missing authority"))
+        })?;
+        let target_key = uri.to_string();
+
+        // 1. Fast path: reuse an open keep-alive HTTP/1.1 connection for this exact address.
+        if let Some(cached) = self.take_cached_conn(&target_key).await {
+            let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match execute_on_conn_with_timeout(cached, req, &uri, path_and_query, remaining).await {
+                Ok((status, resp_body, reusable)) => {
+                    if let Some(conn) = reusable {
+                        self.put_cached_conn(target_key, conn).await;
+                    }
+                    return Ok((status.as_u16(), resp_body));
+                }
+                Err(err) => {
+                    debug!(
+                        url = target_key.as_str(),
+                        error:% = err;
+                        "[diag-http] cached HTTP/1.1 connection failed; dialing fresh connection"
+                    );
+                    if security_mgr.is_tls_enabled() {
+                        *self.tls_config.lock().await = None;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // 2. Cold / retry path: dial a fresh TCP (and optional rustls TLS) connection.
+        let tls_config = self.get_tls_config(security_mgr).await?;
+        let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (status, resp_body, reusable) =
+            match dial_and_execute_http1(&uri, req, tls_config, remaining).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if security_mgr.is_tls_enabled() {
+                        *self.tls_config.lock().await = None;
+                    }
+                    return Err(err);
+                }
+            };
+        if let Some(conn) = reusable {
+            self.put_cached_conn(target_key, conn).await;
+        }
+        Ok((status.as_u16(), resp_body))
+    }
+
+    async fn get_tls_config(
+        &self,
+        security_mgr: &SecurityManager,
+    ) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        if !security_mgr.is_tls_enabled() {
+            return Ok(None);
+        }
+        if let Some(cfg) = self.tls_config.lock().await.as_ref() {
+            return Ok(Some(Arc::clone(cfg)));
+        }
+        let cfg = build_rustls_config(security_mgr).await?;
+        *self.tls_config.lock().await = Some(Arc::clone(&cfg));
+        Ok(Some(cfg))
+    }
+
+    async fn take_cached_conn(&self, target_key: &str) -> Option<CachedDiagConn> {
+        let mut guard = self.conns.lock().await;
+        let cached = guard.remove(target_key)?;
+        if !cached.sender.is_closed() {
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
+    async fn put_cached_conn(&self, target_key: String, conn: CachedDiagConn) {
+        let mut guard = self.conns.lock().await;
+        if guard.len() >= MAX_CACHED_CONNS && !guard.contains_key(&target_key) {
+            guard.retain(|_, c| !c.sender.is_closed());
+            if guard.len() >= MAX_CACHED_CONNS {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
+            }
+        }
+        guard.insert(target_key, conn);
+    }
+}
+
+fn normalize_path(path: &str) -> String {
+    if path.is_empty() {
+        "/".to_owned()
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    }
+}
+
+fn normalize_node_url(raw: &str, tls: bool) -> Result<Uri> {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = without_scheme.trim_end_matches('/');
+    if authority.is_empty() {
+        return Err(Error::PdClientError(format!(
+            "invalid diagnostic HTTP URL: {raw}"
+        )));
+    }
+    let scheme = if tls { "https" } else { "http" };
+    let uri: Uri = format!("{scheme}://{authority}")
+        .parse()
+        .map_err(|e| Error::PdClientError(format!("invalid diagnostic HTTP URL '{raw}': {e}")))?;
+    if uri.host().is_none() {
+        return Err(Error::PdClientError(format!(
+            "diagnostic HTTP URL '{raw}' is missing host"
+        )));
+    }
+    Ok(uri)
+}
+
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+async fn build_rustls_config(security_mgr: &SecurityManager) -> Result<Arc<rustls::ClientConfig>> {
+    let materials = security_mgr.load_tls_materials().await?;
+
+    let mut roots = rustls::RootCertStore::empty();
+    let mut ca_reader = Cursor::new(&materials.ca);
+    let ca_certs: Vec<_> = rustls_pemfile::certs(&mut ca_reader)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| Error::PdClientError(format!("failed to parse diagnostic CA PEM: {e}")))?;
+    let (added, _) = roots.add_parsable_certificates(ca_certs);
+    if added == 0 {
+        return Err(Error::PdClientError(
+            "no valid CA certificates found for diagnostic HTTPS client".to_owned(),
+        ));
+    }
+
+    let provider = crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::PdClientError(format!("failed to configure TLS versions: {e}")))?
+        .with_root_certificates(roots);
+
+    let mut cfg = match materials.identity {
+        Some((cert_pem, key_pem)) => {
+            let mut cert_reader = Cursor::new(&cert_pem);
+            let cert_chain: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| {
+                    Error::PdClientError(format!("failed to parse client certificate PEM: {e}"))
+                })?;
+            let mut key_reader = Cursor::new(&key_pem);
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| {
+                    Error::PdClientError(format!("failed to parse client private key PEM: {e}"))
+                })?
+                .ok_or_else(|| {
+                    Error::PdClientError("no private key found in client key PEM".to_owned())
+                })?;
+            builder
+                .with_client_auth_cert(cert_chain, key)
+                .map_err(|e| {
+                    Error::PdClientError(format!("failed to configure mTLS client identity: {e}"))
+                })?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+fn build_diag_get_request(
+    path_and_query: &str,
+    authority: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<Request<Full<Bytes>>> {
+    let mut builder = Request::builder().method(Method::GET).uri(path_and_query);
+    let mut has_host = false;
+    let mut has_caller_id = false;
+    let mut has_content_type = false;
+
+    for &(k, v) in headers {
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+            Error::PdClientError(format!("invalid diagnostic HTTP header name '{k}': {e}"))
+        })?;
+        let val = HeaderValue::from_str(v).map_err(|e| {
+            Error::PdClientError(format!("invalid diagnostic HTTP header value '{k}': {e}"))
+        })?;
+        if name == header::HOST {
+            has_host = true;
+        } else if name.as_str().eq_ignore_ascii_case(X_CALLER_ID_HEADER) {
+            has_caller_id = true;
+        } else if name == header::CONTENT_TYPE {
+            has_content_type = true;
+        }
+        builder = builder.header(name, val);
+    }
+
+    if !has_host {
+        builder = builder.header(header::HOST, authority);
+    }
+    if !has_caller_id {
+        builder = builder.header(X_CALLER_ID_HEADER, DEFAULT_CALLER_ID);
+    }
+
+    let payload = match body {
+        Some(bytes) => {
+            if !has_content_type {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+            }
+            builder = builder.header(header::CONTENT_LENGTH, bytes.len());
+            Full::new(Bytes::copy_from_slice(bytes))
+        }
+        None => Full::new(Bytes::new()),
+    };
+
+    builder
+        .body(payload)
+        .map_err(|e| Error::PdClientError(format!("failed to build diagnostic HTTP request: {e}")))
+}
+
+fn response_requests_close(headers: &http::HeaderMap) -> bool {
+    headers.get_all(header::CONNECTION).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
+}
+
+async fn execute_on_conn(
+    mut conn: CachedDiagConn,
+    req: Request<Full<Bytes>>,
+) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
+    conn.sender.ready().await.map_err(|e| {
+        Error::PdClientError(format!("diagnostic HTTP/1.1 connection not ready: {e}"))
+    })?;
+    let resp = conn
+        .sender
+        .send_request(req)
+        .await
+        .map_err(|e| Error::PdClientError(format!("diagnostic HTTP request failed: {e}")))?;
+    let status = resp.status();
+    let peer_close = response_requests_close(resp.headers());
+    // Diagnostic responses (e.g. `/pd/api/v1/regions` on large clusters) can exceed 16 MiB, so do
+    // not impose `PdHttpClient`'s 16 MiB cap; callers bound duration with `timeout`.
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| Error::PdClientError(format!("failed to read diagnostic HTTP body: {e}")))?
+        .to_bytes()
+        .to_vec();
+    let reusable =
+        (!peer_close && !status.is_server_error() && !conn.sender.is_closed()).then_some(conn);
+    Ok((status, body, reusable))
+}
+
+async fn execute_on_conn_with_timeout(
+    conn: CachedDiagConn,
+    req: Request<Full<Bytes>>,
+    uri: &Uri,
+    path_and_query: &str,
+    timeout: Duration,
+) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
+    tokio::time::timeout(timeout, execute_on_conn(conn, req))
+        .await
+        .map_err(|_| {
+            Error::PdClientError(format!(
+                "diagnostic HTTP request to '{uri}{path_and_query}' timed out after {timeout:?}"
+            ))
+        })?
+}
+
+async fn handshake_http1<IO>(io: IO) -> Result<CachedDiagConn>
+where
+    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| Error::PdClientError(format!("diagnostic HTTP/1.1 handshake failed: {e}")))?;
+    let handle = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(CachedDiagConn {
+        sender,
+        _conn_guard: AbortOnDrop(handle),
+    })
+}
+
+async fn dial_and_execute_http1(
+    uri: &Uri,
+    req: Request<Full<Bytes>>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
+    let raw_host = uri
+        .host()
+        .ok_or_else(|| Error::PdClientError(format!("diagnostic HTTP URL '{uri}' missing host")))?;
+    let connect_host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_owned();
+    let default_port = if tls_config.is_some() { 443 } else { 80 };
+    let port = uri.port_u16().unwrap_or(default_port);
+    let path_and_query = req.uri().to_string();
+
+    tokio::time::timeout(timeout, async move {
+        let stream = TcpStream::connect((connect_host.as_str(), port))
+            .await
+            .map_err(|e| {
+                Error::PdClientError(format!(
+                    "failed to connect to diagnostic HTTP endpoint {connect_host}:{port}: {e}"
+                ))
+            })?;
+        let _ = stream.set_nodelay(true);
+
+        let conn = match tls_config {
+            Some(cfg) => {
+                let server_name = ServerName::try_from(connect_host.clone()).map_err(|e| {
+                    Error::PdClientError(format!("invalid TLS server name '{connect_host}': {e}"))
+                })?;
+                let tls_stream = TlsConnector::from(cfg)
+                    .connect(server_name, stream)
+                    .await
+                    .map_err(|e| {
+                        Error::PdClientError(format!(
+                            "TLS handshake with diagnostic HTTP endpoint {connect_host}:{port} failed: {e}"
+                        ))
+                    })?;
+                handshake_http1(TokioIo::new(tls_stream)).await?
+            }
+            None => handshake_http1(TokioIo::new(stream)).await?,
+        };
+        execute_on_conn(conn, req).await
+    })
+    .await
+    .map_err(|_| {
+        Error::PdClientError(format!(
+            "diagnostic HTTP request to '{uri}{path_and_query}' timed out after {timeout:?}"
+        ))
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::common::security::tests::{
+        TEST_CA_CERT_PEM, TEST_CLIENT_CERT_PEM, TEST_CLIENT_KEY_PEM, TEST_SERVER_CERT_PEM,
+        TEST_SERVER_KEY_PEM,
+    };
+
+    async fn read_one_http1_request<S: AsyncReadExt + Unpin>(
+        stream: &mut S,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut content_length = 0usize;
+        for line in header_str.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let first_line = header_str.lines().next().unwrap_or_default().to_owned();
+        let body = buf[body_start..buf.len().min(body_start + content_length)].to_vec();
+        Some((first_line, header_str, body))
+    }
+
+    async fn spawn_keepalive_server(
+        status: &'static str,
+        body: Arc<Vec<u8>>,
+        close_after_first: bool,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<(String, String, Vec<u8>)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conns_c = conns.clone();
+        let reqs_c = reqs.clone();
+        let seen_c = seen.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_c.fetch_add(1, Ordering::SeqCst);
+                let reqs_c = reqs_c.clone();
+                let seen_c = seen_c.clone();
+                let body_c = body.clone();
+                tokio::spawn(async move {
+                    while let Some(req) = read_one_http1_request(&mut stream).await {
+                        reqs_c.fetch_add(1, Ordering::SeqCst);
+                        seen_c.lock().unwrap().push(req);
+                        let conn_hdr = if close_after_first {
+                            "close"
+                        } else {
+                            "keep-alive"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                            body_c.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if stream.write_all(&body_c).await.is_err() {
+                            break;
+                        }
+                        if close_after_first {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, conns, reqs, seen, handle)
+    }
+
+    #[tokio::test]
+    async fn get_with_json_body_and_custom_headers() {
+        let (addr, _, _, seen, srv) =
+            spawn_keepalive_server("200 OK", Arc::new(b"{\"history\":[]}".to_vec()), false).await;
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+        let req_body = br#"{"start_time":1000,"end_time":2000}"#;
+
+        let (status, resp) = client
+            .http_get_node(
+                &addr,
+                "/pd/api/v1/hotspot/regions/history",
+                &[("PD-Allow-follower-handle", "true")],
+                Some(req_body),
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(resp, b"{\"history\":[]}");
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0]
+            .0
+            .starts_with("GET /pd/api/v1/hotspot/regions/history HTTP/1.1"));
+        let headers_lower = recorded[0].1.to_ascii_lowercase();
+        assert!(headers_lower.contains("pd-allow-follower-handle: true"));
+        assert!(headers_lower.contains("content-type: application/json"));
+        assert!(headers_lower.contains("x-caller-id: client-rust"));
+        assert_eq!(recorded[0].2, req_body);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn large_response_body_exceeding_16mib_succeeds() {
+        // 17 MiB payload: strictly exceeds `PdHttpClient`'s 16 MiB cap.
+        let payload = Arc::new(vec![b'x'; 17 * 1024 * 1024]);
+        let (addr, _, _, _, srv) = spawn_keepalive_server("200 OK", payload.clone(), false).await;
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+
+        let (status, resp) = client
+            .http_get_node(
+                &addr,
+                "/pd/api/v1/regions",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(resp.len(), payload.len());
+        assert_eq!(resp[0], b'x');
+        assert_eq!(resp[resp.len() - 1], b'x');
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pd_http_get_non_5xx_does_not_failover_and_5xx_fails_over() {
+        let (not_found_addr, _, nf_reqs, _, nf_srv) =
+            spawn_keepalive_server("404 Not Found", Arc::new(b"missing".to_vec()), false).await;
+        let (err500_addr, _, e500_reqs, _, e500_srv) = spawn_keepalive_server(
+            "503 Service Unavailable",
+            Arc::new(b"not leader".to_vec()),
+            false,
+        )
+        .await;
+        let (ok_addr, _, ok_reqs, _, ok_srv) =
+            spawn_keepalive_server("200 OK", Arc::new(b"{\"ok\":true}".to_vec()), false).await;
+
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+
+        // 404 on leader stops immediately without calling follower.
+        let (status, body) = client
+            .pd_http_get(
+                &[not_found_addr.clone(), ok_addr.clone()],
+                "/pd/api/v2/ms/members/tso",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 404);
+        assert_eq!(body, b"missing");
+        assert_eq!(nf_reqs.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_reqs.load(Ordering::SeqCst), 0);
+
+        // 503 on leader fails over to healthy follower.
+        let (status, body) = client
+            .pd_http_get(
+                &[err500_addr.clone(), ok_addr.clone()],
+                "/pd/api/v1/stores",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"ok\":true}");
+        assert_eq!(e500_reqs.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_reqs.load(Ordering::SeqCst), 1);
+
+        // All endpoints returning 5xx surfaces the 5xx status/body.
+        let (status, body) = client
+            .pd_http_get(
+                std::slice::from_ref(&err500_addr),
+                "/pd/api/v1/stores",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(body, b"not leader");
+
+        nf_srv.abort();
+        e500_srv.abort();
+        ok_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn per_address_connection_pool_isolated_across_nodes() {
+        let (addr_a, conns_a, reqs_a, _, srv_a) =
+            spawn_keepalive_server("200 OK", Arc::new(b"A".to_vec()), false).await;
+        let (addr_b, conns_b, reqs_b, _, srv_b) =
+            spawn_keepalive_server("200 OK", Arc::new(b"B".to_vec()), false).await;
+        // Reserve a dead port to simulate an unreachable node C.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap().to_string();
+        drop(dead_listener);
+
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+
+        // Warm node A and node B.
+        assert_eq!(
+            client
+                .http_get_node(&addr_a, "/config", &[], None, &sec, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            (200, b"A".to_vec())
+        );
+        assert_eq!(
+            client
+                .http_get_node(&addr_b, "/config", &[], None, &sec, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            (200, b"B".to_vec())
+        );
+        assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+        assert_eq!(conns_b.load(Ordering::SeqCst), 1);
+
+        // Failing request to dead node C must NOT evict node A or node B's keep-alive connections.
+        assert!(client
+            .http_get_node(
+                &dead_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2)
+            )
+            .await
+            .is_err());
+
+        // Second requests to A and B must reuse their existing TCP connections.
+        assert_eq!(
+            client
+                .http_get_node(&addr_a, "/config", &[], None, &sec, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            (200, b"A".to_vec())
+        );
+        assert_eq!(
+            client
+                .http_get_node(&addr_b, "/config", &[], None, &sec, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            (200, b"B".to_vec())
+        );
+        assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+        assert_eq!(conns_b.load(Ordering::SeqCst), 1);
+        assert_eq!(reqs_a.load(Ordering::SeqCst), 2);
+        assert_eq!(reqs_b.load(Ordering::SeqCst), 2);
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_cached_connection_transparently_redials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_c = conns.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = conns_c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if read_one_http1_request(&mut stream).await.is_some() {
+                        let body = format!("conn-{conn_idx}");
+                        // Advertise keep-alive on conn 0, then abruptly drop the socket without
+                        // serving a second request so the client's cached connection becomes stale.
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        if conn_idx == 0 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            drop(stream);
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+        let (st1, body1) = client
+            .http_get_node(&addr, "/status", &[], None, &sec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(st1, 200);
+        assert_eq!(body1, b"conn-0");
+
+        // Wait for the server to drop the idle keep-alive socket.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let (st2, body2) = client
+            .http_get_node(&addr, "/status", &[], None, &sec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(body2, b"conn-1");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn timeout_enforced_against_hung_node() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+        let err = client
+            .http_get_node(
+                &addr,
+                "/pd/api/v1/status",
+                &[],
+                None,
+                &sec,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "unexpected: {err}");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mtls_diag_http_get_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("client.pem");
+        let key_path = dir.path().join("client-key.pem");
+        std::fs::write(&ca_path, TEST_CA_CERT_PEM).unwrap();
+        std::fs::write(&cert_path, TEST_CLIENT_CERT_PEM).unwrap();
+        std::fs::write(&key_path, TEST_CLIENT_KEY_PEM).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs: Vec<_> = rustls_pemfile::certs(&mut Cursor::new(TEST_CA_CERT_PEM))
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        roots.add_parsable_certificates(ca_certs);
+        let server_certs: Vec<_> = rustls_pemfile::certs(&mut Cursor::new(TEST_SERVER_CERT_PEM))
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let server_key = rustls_pemfile::private_key(&mut Cursor::new(TEST_SERVER_KEY_PEM))
+            .unwrap()
+            .unwrap();
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(server_certs, server_key)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let _ = read_one_http1_request(&mut tls).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmtls";
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let sec = SecurityManager::load(&ca_path, &cert_path, &key_path).unwrap();
+        let client = DiagHttpClient::new();
+        let (status, body) = client
+            .http_get_node(
+                &addr,
+                "/pd/api/v1/status",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"mtls");
+
+        srv.abort();
+    }
+}

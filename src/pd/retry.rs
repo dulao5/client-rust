@@ -20,6 +20,7 @@ use crate::proto::keyspacepb;
 use crate::proto::metapb;
 use crate::proto::pdpb::Timestamp;
 use crate::proto::pdpb::{self};
+use crate::proto::resource_manager;
 use crate::region::RegionId;
 use crate::region::RegionWithLeader;
 use crate::region::StoreId;
@@ -104,6 +105,10 @@ impl<Cl> RetryClient<Cl> {
     /// Return the PD cluster ID captured during initial cluster connection.
     pub fn cluster_id(&self) -> u64 {
         self.cluster_id
+    }
+
+    pub(crate) fn security_mgr(&self) -> &Arc<SecurityManager> {
+        self.connection.security_mgr()
     }
 }
 
@@ -280,10 +285,7 @@ impl RetryClient<Cluster> {
         &self,
         store_ids: &[u64],
     ) -> Result<(u64, std::collections::HashMap<u64, u64>)> {
-        let urls = {
-            let cluster = Arc::clone(&*self.cluster.read().await);
-            cluster.http_urls()
-        };
+        let urls = self.http_urls().await;
         self.http_client
             .get_min_resolved_ts_by_stores_ids(
                 &urls,
@@ -292,6 +294,71 @@ impl RetryClient<Cluster> {
                 store_ids,
             )
             .await
+    }
+
+    /// Return PD member HTTP client URLs ordered with the current leader first, followed by
+    /// other cluster members (deduplicated, 0 network RPCs).
+    pub(crate) async fn http_urls(&self) -> Vec<String> {
+        let cluster = Arc::clone(&*self.cluster.read().await);
+        cluster.http_urls()
+    }
+
+    /// Fetch the current PD member list from the PD cluster, reconnecting on transient failures.
+    pub(crate) async fn get_members(self: Arc<Self>) -> Result<pdpb::GetMembersResponse> {
+        retry_uncounted!(self, "get_members", |cluster| async {
+            cluster.get_members(self.timeout).await
+        })
+    }
+
+    /// Fetch all stores from PD, optionally asking PD to exclude tombstone stores.
+    pub(crate) async fn get_all_stores_with_options(
+        self: Arc<Self>,
+        exclude_tombstone: bool,
+    ) -> Result<Vec<metapb::Store>> {
+        retry!(
+            self,
+            "get_all_stores",
+            PdCmd::GetAllStores,
+            |cluster| async {
+                cluster
+                    .get_all_stores_with_options(exclude_tombstone, self.timeout)
+                    .await
+                    .map(|resp| resp.stores)
+            }
+        )
+    }
+
+    /// List resource groups from PD's `ResourceManager` service (`WithRUStats = false`).
+    pub(crate) async fn list_resource_groups(
+        self: Arc<Self>,
+    ) -> Result<Vec<resource_manager::ResourceGroup>> {
+        let stats = pd_stats("list_resource_groups");
+        let mut last_err = Ok(());
+        for attempt in 0..LEADER_CHANGE_RETRY {
+            let res = {
+                let cluster = Arc::clone(&*self.cluster.read().await);
+                cluster.list_resource_groups(self.timeout).await
+            };
+            match stats.done(res) {
+                Ok(groups) => return Ok(groups),
+                Err(e) if is_unimplemented_error(&e) => return Err(e),
+                Err(e) => last_err = Err(e),
+            }
+
+            let mut reconnect_count = MAX_REQUEST_COUNT;
+            while let Err(e) = self.reconnect(RECONNECT_INTERVAL_SEC).await {
+                reconnect_count -= 1;
+                if reconnect_count == 0 {
+                    return Err(e);
+                }
+                sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
+            }
+            if attempt + 1 < LEADER_CHANGE_RETRY {
+                sleep(retry_backoff(attempt)).await;
+            }
+        }
+        last_err?;
+        unreachable!();
     }
 }
 
