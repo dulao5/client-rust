@@ -1725,6 +1725,92 @@ mod tests {
         let client = connect(&addr, usize::MAX).await;
         assert!(client.batch.is_some());
     }
+    /// Opens a store connection from a task on `opener`, blocks the only worker thread of
+    /// `opener`, then sends a request on that connection from `caller` and returns whether it
+    /// got its response within `wait`.
+    fn request_with_blocked_opener(
+        connection_runtime: Option<&tokio::runtime::Handle>,
+        caller: &tokio::runtime::Runtime,
+        addr: &str,
+        wait: Duration,
+    ) -> bool {
+        let opener = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let connect = Arc::new(TikvConnect::new(
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(10),
+            usize::MAX,
+        ));
+        let cache = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        let connection_runtime = connection_runtime.cloned();
+        let addr = addr.to_owned();
+        let client = caller
+            .block_on(opener.spawn(async move {
+                crate::pd::kv_client_of_type_with(
+                    &connect,
+                    &cache,
+                    connection_runtime.as_ref(),
+                    &addr,
+                    StoreType::TiKV,
+                )
+                .await
+                .unwrap()
+            }))
+            .unwrap();
+        // A task that holds the opener's only worker thread until released, as a session
+        // does that blocks its thread.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        opener.spawn(async move {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+        let answered = caller.block_on(async {
+            matches!(
+                tokio::time::timeout(wait, value_of(client.as_ref(), &get("a"))).await,
+                Ok(Ok(v)) if v == b"a"
+            )
+        });
+        drop(release_tx);
+        opener.shutdown_background();
+        answered
+    }
+
+    /// A store connection opened with a connection runtime runs its tasks (the channel's
+    /// connection driver and buffer, the `BatchCommands` send and receive loops) there, so
+    /// requests from other runtimes do not depend on the threads of the runtime that opened
+    /// it. Without one they do: the request waits until those threads are free.
+    #[test]
+    fn store_connection_tasks_run_on_the_connection_runtime() {
+        let connection = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr = connection.block_on(start_fake(FakeTikv::default()));
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(
+            !request_with_blocked_opener(None, &caller, &addr, Duration::from_millis(300)),
+            "without a connection runtime the request should need the opener's threads"
+        );
+        assert!(
+            request_with_blocked_opener(
+                Some(connection.handle()),
+                &caller,
+                &addr,
+                Duration::from_secs(10)
+            ),
+            "the request needed the threads of the runtime that opened the connection"
+        );
+    }
+
     /// The receive loop's guard fails the waiting requests when the loop ends, also by a
     /// panic (simulated here by dropping the guard).
     #[tokio::test]
