@@ -51,6 +51,8 @@ pub use copr_sender::CopSendResult;
 pub use copr_sender::CopSender;
 pub use copr_sender::CopStaleRead;
 pub use copr_sender::RegionLocation;
+mod diag;
+pub use diag::DiagClient;
 mod lock;
 pub mod lowering;
 mod requests;

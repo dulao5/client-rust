@@ -1195,6 +1195,43 @@ impl<Client> RegionCache<Client> {
         }
     }
 
+    /// Return all non-tombstone TiKV stores currently cached in `RegionCache`'s in-memory
+    /// `store_cache` (0 PD RPCs), sorted by `store.id`.
+    ///
+    /// ### Exact membership and comparison with `client-go` `RegionCache.GetStoresByType(TiKV)`
+    ///
+    /// In `client-go` (`internal/locate/region_cache.go:2061-2065`), `GetStoresByType(TiKV)`
+    /// filters cached stores by `s.getResolveState() == resolved && s.StoreType() == TiKV`.
+    /// Unlike `client-go`, `client-rust`'s `RegionCache` does not store a 4-state `resolveState`
+    /// (`unresolved` / `resolved` / `needCheck` / `tombstone`) on each store entry; instead:
+    /// - **`unresolved`** entries never enter `store_cache` (`apply_store_entry_locked` rejects
+    ///   non-tombstone metadata with an empty address), and empty-address entries are filtered out
+    ///   here as well;
+    /// - **`needCheck`** corresponds in `client-rust` to [`RegionCache::invalidate_store_cache`],
+    ///   which removes the store from `store_cache` until it is re-fetched from PD, so invalidated
+    ///   stores are likewise excluded;
+    /// - **`tombstone`** entries (`StoreState::Tombstone` or `NodeState::Removed`) are retained in
+    ///   `store_cache` for epoch tracking and excluded here via `is_valid_tikv_store`;
+    /// - **Engine filter**: stores labeled `engine=tiflash` or `engine=tiflash_compute` are
+    ///   excluded via `is_valid_tikv_store`;
+    /// - **`StoreState::Up` and `StoreState::Offline`** TiKV stores with non-empty addresses are
+    ///   both included (matching `client-go`, where `initByStoreMeta` marks both `Up` and
+    ///   `Offline` stores `resolved`).
+    ///
+    /// Before any region/store lookup or background `store_refresh_round` populates `store_cache`,
+    /// this returns an empty `Vec` without issuing any PD RPC.
+    // go: client-go locate.RegionCache.GetStoresByType L2
+    pub(crate) async fn get_cached_tikv_stores(&self) -> Vec<metapb::Store> {
+        let guard = self.core.store_cache.read().await;
+        let mut stores: Vec<metapb::Store> = guard
+            .values()
+            .filter(|store| is_valid_tikv_store(store) && !store.address.is_empty())
+            .map(|store| (**store).clone())
+            .collect();
+        stores.sort_by_key(|s| s.id);
+        stores
+    }
+
     #[cfg(test)]
     async fn run_gc_round_for_test(&self, cursor: &mut Key, limit: usize) -> usize {
         self.core.gc_round(cursor, limit).await
@@ -6372,5 +6409,133 @@ mod test {
             Some((2, vec![vec![], vec![3], vec![6], vec![]]))
         );
         assert_eq!(pd.get_region_count.load(SeqCst), 1);
+    }
+
+    // Mirrors client-go `RegionCache.GetStoresByType(tikvrpc.TiKV)`
+    // (`internal/locate/region_cache.go:2061-2065`) while explicitly exercising the cases where
+    // `client-rust` represents resolve states via cache presence/metadata rather than a 4-state
+    // `resolveState` enum:
+    // - empty cache -> empty result, 0 PD RPCs;
+    // - Up and Offline TiKV stores with non-empty addresses -> included (sorted by store ID);
+    // - TiFlash and TiFlashCompute stores -> excluded;
+    // - Tombstone and NodeState::Removed stores -> excluded;
+    // - empty-address store (analogous to `unresolved`) -> excluded;
+    // - invalidated store (analogous to `needCheck`) -> excluded until re-resolved.
+    #[tokio::test]
+    async fn get_cached_tikv_stores_matches_client_go_get_stores_by_type_tikv() {
+        use std::time::Duration;
+
+        use super::RegionCacheConfig;
+        use super::ENGINE_LABEL_KEY;
+        use super::ENGINE_LABEL_TIFLASH;
+        use super::ENGINE_LABEL_TIFLASH_COMPUTE;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::with_config(
+            pd.clone(),
+            RegionCacheConfig {
+                gc_interval: Duration::ZERO,
+                store_refresh_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+
+        // 1. Cold cache: returns empty with 0 PD RPCs.
+        assert!(cache.get_cached_tikv_stores().await.is_empty());
+        assert_eq!(pd.get_all_stores_count.load(SeqCst), 0);
+        assert_eq!(pd.get_store_count.load(SeqCst), 0);
+
+        // 2. Populate store_cache with a full mix of store states and engines.
+        let up_tikv_1 = metapb::Store {
+            id: 10,
+            address: "10.0.0.10:20160".to_owned(),
+            state: metapb::StoreState::Up as i32,
+            ..Default::default()
+        };
+        let offline_tikv_2 = metapb::Store {
+            id: 5,
+            address: "10.0.0.5:20160".to_owned(),
+            state: metapb::StoreState::Offline as i32,
+            ..Default::default()
+        };
+        let tiflash = metapb::Store {
+            id: 20,
+            address: "10.0.0.20:3930".to_owned(),
+            state: metapb::StoreState::Up as i32,
+            labels: vec![metapb::StoreLabel {
+                key: ENGINE_LABEL_KEY.to_owned(),
+                value: ENGINE_LABEL_TIFLASH.to_owned(),
+            }],
+            ..Default::default()
+        };
+        let tiflash_compute = metapb::Store {
+            id: 21,
+            address: "10.0.0.21:3930".to_owned(),
+            state: metapb::StoreState::Up as i32,
+            labels: vec![metapb::StoreLabel {
+                key: ENGINE_LABEL_KEY.to_owned(),
+                value: ENGINE_LABEL_TIFLASH_COMPUTE.to_owned(),
+            }],
+            ..Default::default()
+        };
+        let tombstone_tikv = metapb::Store {
+            id: 30,
+            address: "10.0.0.30:20160".to_owned(),
+            state: metapb::StoreState::Tombstone as i32,
+            ..Default::default()
+        };
+        let removed_tikv = metapb::Store {
+            id: 31,
+            address: "10.0.0.31:20160".to_owned(),
+            state: metapb::StoreState::Up as i32,
+            node_state: metapb::NodeState::Removed as i32,
+            ..Default::default()
+        };
+        let empty_addr_tikv = metapb::Store {
+            id: 40,
+            address: String::new(),
+            state: metapb::StoreState::Up as i32,
+            ..Default::default()
+        };
+
+        cache
+            .core
+            .apply_store_updates(
+                vec![
+                    Arc::new(up_tikv_1.clone()),
+                    Arc::new(offline_tikv_2.clone()),
+                    Arc::new(tiflash),
+                    Arc::new(tiflash_compute),
+                    Arc::new(tombstone_tikv),
+                    Arc::new(removed_tikv),
+                    Arc::new(empty_addr_tikv),
+                ],
+                true,
+            )
+            .await;
+
+        let got = cache.get_cached_tikv_stores().await;
+        let ids: Vec<u64> = got.iter().map(|s| s.id).collect();
+        // Both Up (10) and Offline (5) TiKV stores are returned, sorted by ID.
+        assert_eq!(ids, vec![5, 10]);
+        assert_eq!(pd.get_all_stores_count.load(SeqCst), 0);
+        assert_eq!(pd.get_store_count.load(SeqCst), 0);
+
+        // 3. Invalidating a store (analogous to client-go `needCheck`) excludes it immediately.
+        cache.invalidate_store_cache(10).await;
+        let got_after_invalidate = cache.get_cached_tikv_stores().await;
+        let ids_after_invalidate: Vec<u64> = got_after_invalidate.iter().map(|s| s.id).collect();
+        assert_eq!(ids_after_invalidate, vec![5]);
+
+        // 4. Transitioning a cached store to Tombstone excludes it while keeping it in store_cache.
+        let mut store5_tombstone = offline_tikv_2;
+        store5_tombstone.state = metapb::StoreState::Tombstone as i32;
+        cache
+            .core
+            .apply_store_updates(vec![Arc::new(store5_tombstone)], true)
+            .await;
+        assert!(cache.get_cached_tikv_stores().await.is_empty());
+        assert_eq!(pd.get_all_stores_count.load(SeqCst), 0);
+        assert_eq!(pd.get_store_count.load(SeqCst), 0);
     }
 }

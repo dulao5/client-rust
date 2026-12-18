@@ -1,5 +1,6 @@
 mod client;
 mod cluster;
+mod diag_http;
 mod http;
 mod low_resolution_ts;
 mod retry;
@@ -10,6 +11,7 @@ pub use self::client::PdClient;
 pub use self::client::PdRpcClient;
 pub use self::cluster::Cluster;
 pub use self::cluster::Connection;
+pub(crate) use self::diag_http::DiagHttpClient;
 pub use self::low_resolution_ts::LowResolutionTs;
 pub(crate) use self::retry::is_store_not_found_error;
 pub(crate) use self::retry::is_unimplemented_error;
