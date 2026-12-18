@@ -373,6 +373,20 @@ pub trait PdClient: Send + Sync + 'static {
         self.batch_locate_key_ranges_with_backoff(bo, ranges).await
     }
 
+    /// client-go `RegionCache.LoadRegionsInKeyRange(bo, startKey, endKey)`: every region
+    /// overlapping `[start_key, end_key)` (empty `end_key` = `+inf`), listed from PD (not from
+    /// the cache) and cached. Clients without a region cache locate the range instead.
+    // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2 (opt-in; region-cache-less clients locate the range)
+    async fn load_regions_in_key_range(
+        &self,
+        bo: &mut Backoff,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+    ) -> Result<Vec<RegionWithLeader>> {
+        self.batch_locate_key_ranges_with_backoff(bo, &[(start_key, end_key)])
+            .await
+    }
+
     /// client-go `RegionCache.OnBucketVersionNotMatch`: replace the cached buckets of `ver_id`
     /// when `version` is newer. Clients without a region cache do nothing.
     // go: client-go locate.RegionCache.OnBucketVersionNotMatch L2
@@ -929,6 +943,20 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         };
         self.region_cache
             .batch_locate_key_ranges(Some(bo), ranges, opts)
+            .await
+    }
+
+    // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2
+    async fn load_regions_in_key_range(
+        &self,
+        bo: &mut Backoff,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+    ) -> Result<Vec<RegionWithLeader>> {
+        // client-go scanRegions calls handleRegionInfos(..., true): leaderless regions are dropped
+        // (never returned or cached), and an all-leaderless batch backs off and retries.
+        self.region_cache
+            .load_regions_in_key_range(Some(bo), start_key, end_key, true)
             .await
     }
 

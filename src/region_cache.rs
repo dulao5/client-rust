@@ -2093,7 +2093,6 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// Batch load up to `count` regions covering `[start_key, end_key)` via `ScanRegions` and
     /// insert them into the cache under a single write-lock acquisition.
     // go: client-go locate.RegionCache.BatchLoadRegionsWithKeyRange L2
-    #[cfg(test)]
     pub(crate) async fn batch_load_regions_with_key_range(
         &self,
         bo: Option<&mut Backoff>,
@@ -2130,7 +2129,6 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// List and cache all regions overlapping `[start_key, end_key)` (empty `end_key` = `+inf`),
     /// paginating in batches of [`DEFAULT_REGIONS_PER_BATCH`].
     // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2
-    #[cfg(test)]
     pub(crate) async fn load_regions_in_key_range(
         &self,
         mut bo: Option<&mut Backoff>,
@@ -4804,6 +4802,51 @@ mod test {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_load_regions_in_key_range_drops_leaderless_regions() -> Result<()> {
+        // need_leader = true (what PdRpcClient::load_regions_in_key_range passes, like client-go
+        // scanRegions -> handleRegionInfos(..., true)): the leaderless region 2 is neither returned
+        // nor cached.
+        let retry = Arc::new(MockRetryClient::default());
+        {
+            let mut map = retry.regions.lock().await;
+            map.insert(1, region_with_ver(1, vec![], vec![10], 1, Some(41)));
+            map.insert(2, region_with_ver(2, vec![10], vec![20], 1, None));
+            map.insert(3, region_with_ver(3, vec![20], vec![], 1, Some(41)));
+        }
+        let cache = RegionCache::new(retry.clone());
+        let loaded = cache
+            .load_regions_in_key_range(None, vec![], vec![], true)
+            .await?;
+        let ids: Vec<u64> = loaded.iter().map(|r| r.id()).collect();
+        assert_eq!(ids, vec![1, 3]);
+        assert!(cache
+            .try_find_cached_region_by_key(&[15], false)
+            .await
+            .is_none());
+
+        // need_leader = false keeps the leaderless region.
+        let cache_any = RegionCache::new(retry.clone());
+        let any = cache_any
+            .load_regions_in_key_range(None, vec![], vec![], false)
+            .await?;
+        assert_eq!(any.len(), 3);
+
+        // Every returned region leaderless: an error (retried under a backoff), never a result.
+        let retry_all_nl = Arc::new(MockRetryClient::default());
+        retry_all_nl
+            .regions
+            .lock()
+            .await
+            .insert(1, region_with_ver(1, vec![], vec![], 1, None));
+        let cache_all_nl = RegionCache::new(retry_all_nl.clone());
+        assert!(cache_all_nl
+            .load_regions_in_key_range(None, vec![], vec![], true)
+            .await
+            .is_err());
+        Ok(())
     }
 
     #[test]
