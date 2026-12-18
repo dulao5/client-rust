@@ -49,6 +49,7 @@
 //! Differences kept (spec §3.1.4): no learner replica read or TiFlash batch cop, and the
 //! store's estimated wait time is always zero (no load-based selection).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -446,29 +447,39 @@ impl<PdC: PdClient> CopSender<PdC> {
     /// target attempt. `timeout` is the RPC timeout; a `max_execution_duration_ms` (or `timeout`)
     /// below `READ_TIMEOUT_SHORT` (30 s) enables immediate short-timeout failover across replicas
     /// before returning a pseudo `EpochNotMatch` for an outer default-timeout retry.
-    pub async fn send(
-        &self,
-        bo: &mut Backoff,
-        ver_id: &RegionVerId,
+    pub fn send<'a>(
+        &'a self,
+        bo: &'a mut Backoff,
+        ver_id: &'a RegionVerId,
         req: coprocessor::Request,
         timeout: Duration,
-    ) -> Result<CopSendResult> {
-        self.send_with_options(bo, ver_id, req, timeout, CopSendOptions::default())
-            .await
+    ) -> impl Future<Output = Result<CopSendResult>> + 'a {
+        self.send_with_stale_read(
+            bo,
+            ver_id,
+            req,
+            timeout,
+            CopSendOptions::default(),
+            CopStaleRead::Off,
+        )
     }
 
     /// Same as [`CopSender::send`], with per-request [`CopSendOptions`] overrides (e.g.
     /// per-query `ReplicaRead` policy).
-    pub async fn send_with_options(
-        &self,
-        bo: &mut Backoff,
-        ver_id: &RegionVerId,
+    ///
+    /// Not an `async fn` on purpose: it returns [`CopSender::send_with_stale_read`]'s future
+    /// itself. An `async fn` wrapper keeps its own copy of the arguments (the ~750-byte
+    /// `coprocessor::Request` among them) next to the inner future for its whole life, which
+    /// made this future ~800 bytes larger than the one it wraps.
+    pub fn send_with_options<'a>(
+        &'a self,
+        bo: &'a mut Backoff,
+        ver_id: &'a RegionVerId,
         req: coprocessor::Request,
         timeout: Duration,
         options: CopSendOptions,
-    ) -> Result<CopSendResult> {
+    ) -> impl Future<Output = Result<CopSendResult>> + 'a {
         self.send_with_stale_read(bo, ver_id, req, timeout, options, CopStaleRead::Off)
-            .await
     }
 
     /// Same as [`CopSender::send_with_options`], with the request's stale-read setting
@@ -5646,5 +5657,30 @@ mod tests {
         assert_eq!(enm.current_regions[0].id, 702);
         assert_eq!(enm.current_regions[0].start_key, b"m");
         assert_eq!(enm.current_regions[0].end_key, b"t");
+    }
+
+    /// `send` and `send_with_options` return `send_with_stale_read`'s future, not an `async fn`
+    /// wrapper around it that would keep a second copy of the arguments (the ~750-byte
+    /// `coprocessor::Request`) alive across the await. Callers keep this future within jemalloc's
+    /// thread-cache size classes.
+    #[test]
+    fn test_send_wrappers_add_no_future_size() {
+        fn future_size<'a, F, Fut>(_: F) -> usize
+        where
+            F: FnOnce(&'a CopSender, &'a mut Backoff, &'a RegionVerId, coprocessor::Request) -> Fut,
+            Fut: std::future::Future,
+        {
+            std::mem::size_of::<Fut>()
+        }
+        let timeout = crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT;
+        let stale = future_size(|s, bo, v, r| {
+            s.send_with_stale_read(bo, v, r, timeout, CopSendOptions::new(), CopStaleRead::Off)
+        });
+        let options = future_size(|s, bo, v, r| {
+            s.send_with_options(bo, v, r, timeout, CopSendOptions::new())
+        });
+        let send = future_size(|s, bo, v, r| s.send(bo, v, r, timeout));
+        assert_eq!(options, stale);
+        assert_eq!(send, stale);
     }
 }
