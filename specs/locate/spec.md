@@ -261,13 +261,13 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 ### 8.2 `client-rust` implementation & known differences
 
 - `src/request/replica.rs` (`ReplicaSelector`, `calculate_score`, `is_labels_match`, `on_not_leader`, `on_read_timeout`, `on_data_is_not_ready`, `on_stale_command`, `switch_to_leader_mode*`):
-  - Verified by **26 differential vectors** in `tests/vectors/client_go_v2/replica_selector.jsonl` (`govec_replay_replica_selector_vectors`: 17 initial selection/label-scoring cases + 9 error failover sequences).
+  - Verified by **26 differential vectors** in `tests/vectors/client_go_v2/replica_selector.jsonl` (`govec_replay_replica_selector_vectors`: 17 initial selection/label-scoring cases + 9 error failover sequences), plus 8 stale-read sequences (§12).
   - `on_data_is_not_ready` mirrors `client-go`'s `maxAttempt = 2` for non-leader followers (`data_is_not_ready` flag) so a uniquely label-matched follower gets one retry before cascading to other followers and the leader, while remaining strictly bounded.
 - **Known differences**:
   1. **Non-sticky `replica_read` after follower `NotLeader` hint**: In `client-go`, when a follower read receives `NotLeader(leader)` and `onNotLeader` switches to `ReplicaReadLeader`, `nextForReplicaReadLeader` does not reset `req.ReplicaRead` back to `false` (leaving `replica_read = true` on the leader retry). `client-rust` freshly computes `replica_read = false` when retrying the hinted leader.
   2. **Deterministic voter order on Leader-mode `NotLeader(nil)` fallback**: Outside short read-timeout deadline failover, `client-rust` (`select_next_idx_leader`) walks remaining voters deterministically in region peer order (`replica_read = false`) rather than selecting randomly among tied followers as `client-go`'s `ReplicaSelectMixedStrategy` does.
   3. **Slow-store EWMA scoring (`FLAG_NOT_SLOW`)**: `client-rust` sets `FLAG_NOT_SLOW` unconditionally because per-store `healthStatus.IsSlow()` is not yet tracked.
-  4. **Learner peers**: `client-rust` excludes learner peers from `for_each_selectable_peer` (and omits `ReplicaReadType::Learner`), whereas `client-go` supports `ReplicaReadLearner`.
+  4. **Learner peers**: `client-rust` excludes learner peers from `for_each_selectable_peer` (and omits `ReplicaReadType::Learner`), whereas `client-go` supports `ReplicaReadLearner`. Stale reads (§12) do select learners, as client-go does.
 
 ---
 
@@ -388,3 +388,26 @@ Line-by-line audit of all **359** functions in `client-go/internal/locate` (319 
 1. **Background task**: the bucket reload runs on the current Tokio runtime; outside a runtime it is skipped (client-go always has goroutines).
 2. **API v2 keyspace**: region bounds are decoded from the keyspace at `CopSender::locate_key_ranges_with_options`, so bucket keys are decoded there too (`decode_bucket_keys`), including keys stored from a `BucketVersionNotMatch` error, which client-go keeps raw. TiDB does not use keyspaces with this client; not observable there.
 3. **Inheritance source**: `RegionCacheMap::insert_region` also removes intersecting regions that start before the new start key; only those at or after it are candidates for inheritance, matching client-go's `AscendGreaterOrEqual` walk.
+
+## 12. Stale Read (opt-in)
+
+### 12.1 `client-go` behavior
+
+- `KVSnapshot.SetIsStalenessReadOnly(true)` makes `Get` and `BatchGet` call `req.EnableStaleWithMixedReplicaRead()` (`StaleRead = true`, `ReplicaReadType = Mixed`, `ReplicaRead = false`; `tikvrpc/tikvrpc.go:335-339`, `txnsnapshot/snapshot.go:627, :821`). The `Scanner` never does (`txnsnapshot/scan.go:245`). TiDB's coprocessor does the same per request, or `DisableStaleReadMeetLock()` (`StaleRead = false`, `ReplicaReadType = Leader`) once a task met a lock (`store/copr/coprocessor.go:1375-1379`).
+- `replicaSelector` with `isStaleRead` (`internal/locate/replica_selector.go:167-213`): attempt 1 is the `Mixed` scorer over every TiKV peer but witnesses, learners included, sent as a stale read, except to a non-leader whose store does not match the labels (a replica read); attempt 2 is the leader as a leader read if it was not tried yet and is a leader candidate; later attempts are the `Mixed` scorer as replica reads. `DataIsNotReady` marks the replica (`maxAttempt = 2` for a non-leader) and retries at once with no backoff (`region_request.go:2056-2070`).
+- After a lock, `Get` sends the rest of the read with `DisableStaleReadMeetLock()` (`snapshot.go:893-897`) and a `BatchGet` region rebuilds its request without stale (`:679-682`), so both read from the leader (with the default `Leader` policy).
+- Metrics: `stale_read` label on the RPC families; `stale_read_counter{result=hit|miss}` per `SendReqCtx` still marked stale at the end (`region_request.go:1415-1421`); `stale_read_req_counter` / `stale_read_bytes` per RPC (`internal/client/metrics_collector.go`).
+
+### 12.2 `client-rust` implementation
+
+- `TransactionOptions::stale_read(bool)` (read-only transactions only; a writing transaction ignores it), `Snapshot::{set_stale_read, is_stale_read}`; `PlanBuilder::stale_read(bool, per_region)`; `CopSender::send_with_stale_read(.., CopStaleRead)` with `CopStaleRead::{Off, StaleWithMixed, MeetLockFallback}`. All default off; off, every request is built and routed as before.
+- `ReplicaSelector::new_with_stale_read` / `next_stale` (`src/request/replica.rs`); `SelectedReplica::stale_read` is set on the request after `set_target` (`Request::set_stale_read`) and before `patch_request_source`. A stale attempt to a non-leader never updates the cached leader (`onSendSuccess`'s `!req.StaleRead`).
+- `Dispatch::stale_read` (`StaleRead`) is client-go's `req` for the read: shared by a whole `Get` (client-go reuses one `req` across `SendReqCtx` calls, `snapshot.go:832-860`) and fresh per `BatchGet` region request (rebuilt with `EnableStaleWithMixedReplicaRead` per `batchGetSingleRegion`, `:610-627`). Its phase (`Plan::stale_read_phase`) picks the next selector: `Active` → stale selector; `Cleared` (a stale selector sent a non-stale attempt, which clears `req.StaleRead`) → `Mixed` selector over all peers without stale attempts (`StaleSelect::Cleared`); `MetLock` → the plain selector, with the `Leader` policy for a `Get`.
+- After a lock, `ResolveLock` calls `Plan::disable_stale_read_meet_lock`, which sets `MetLock` and moves the lock retry to the leader (a `Get` also switches its policy to `Leader`, as `DisableStaleReadMeetLock`). The round loop then replaces the region's stale selector with the plain one client-go's next `SendReqCtx` builds (`ReplicaSelector::leave_stale_after_lock`, the retried peer counted as attempted), so later region errors in that round are handled without stale or `Mixed` attempts.
+- `CopSender` builds the selector from the caller's `CopStaleRead` on each call, as TiDB builds a new `req` per cop task attempt (`store/copr/coprocessor.go:1375-1379`): a re-split task is stale again unless it met a lock. Its in-call rebuild after `ServerIsBusy` with a new leader (`ReplicaSelector::rebuild_for_region`) keeps the stale-read progress, as client-go keeps one selector per `SendReqCtx` (`internal/locate/region_request.go:833-838`).
+- Metrics: `stale_read_counter` from `ReplicaSelector`'s drop; `stale_read_req_counter` / `stale_read_bytes` at dispatch from the encoded sizes.
+- Verified by 8 `stale_read_sequence` vectors in `replica_selector.jsonl` (generated with `SendReqCtx` from client-go) and the unit tests in `replica.rs`, `transaction.rs` and `copr_sender.rs`.
+
+### 12.3 Known differences
+
+1. **Access location**: the fork does not resolve `req.AccessLocation` (zone label vs. the client's zone), so `stale_read_req_counter` / `stale_read_bytes` count all traffic as `local`, as client-go does for `AccessUnknown`.

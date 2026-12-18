@@ -148,6 +148,18 @@ impl Snapshot {
         self.transaction.replica_read()
     }
 
+    // go: client-go txnsnapshot.KVSnapshot.SetIsStalenessReadOnly L2
+    /// Send subsequent `get` and `batch_get` reads as stale reads (see
+    /// [`TransactionOptions::stale_read`](crate::TransactionOptions::stale_read)).
+    pub fn set_stale_read(&mut self, stale_read: bool) {
+        self.transaction.set_stale_read(stale_read);
+    }
+
+    /// Whether `get` and `batch_get` are sent as stale reads.
+    pub fn is_stale_read(&self) -> bool {
+        self.transaction.is_stale_read()
+    }
+
     // go: client-go txnsnapshot.KVSnapshot.SetRuntimeStats L2
     /// Attach or clear an opt-in per-snapshot [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
     /// sink for subsequent `get` and `batch_get` operations (`client-go`

@@ -8,6 +8,7 @@
 //! [`ReplicaReadType::Follower`], [`ReplicaReadType::Mixed`], and [`ReplicaReadType::PreferLeader`]
 //! with optional store-label matching (`ReplicaSelectMixedStrategy` / `calculateScore`).
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
@@ -191,10 +192,24 @@ pub(crate) struct SelectedReplica {
     pub(crate) is_fallback: bool,
     /// Whether the request should set `Context.replica_read`.
     pub(crate) replica_read: bool,
+    /// Whether the request should set `Context.stale_read` (only ever `true` for a selector
+    /// built with [`ReplicaSelector::new_with_stale_read`]).
+    pub(crate) stale_read: bool,
 }
 
 // go: client-go locate.buildTiKVReplicas L2
-fn for_each_selectable_peer(region: &RegionWithLeader, mut visit: impl FnMut(&metapb::Peer, bool)) {
+fn for_each_selectable_peer(region: &RegionWithLeader, visit: impl FnMut(&metapb::Peer, bool)) {
+    for_each_peer(region, false, visit)
+}
+
+/// [`for_each_selectable_peer`], also visiting learner peers when `include_learners` (stale
+/// reads: client-go `buildTiKVReplicas` keeps every TiKV peer but witnesses, and
+/// `calculateScore` gives a learner the same `NormalPeer` score as a follower).
+fn for_each_peer(
+    region: &RegionWithLeader,
+    include_learners: bool,
+    mut visit: impl FnMut(&metapb::Peer, bool),
+) {
     let leader_store_id = region.leader.as_ref().map(|leader| leader.store_id);
     let mut leader_visited = false;
 
@@ -213,7 +228,7 @@ fn for_each_selectable_peer(region: &RegionWithLeader, mut visit: impl FnMut(&me
             }
             continue;
         }
-        if peer.is_witness || peer.role == metapb::PeerRole::Learner as i32 {
+        if peer.is_witness || (!include_learners && peer.role == metapb::PeerRole::Learner as i32) {
             continue;
         }
         visit(peer, false);
@@ -229,9 +244,16 @@ fn for_each_selectable_peer(region: &RegionWithLeader, mut visit: impl FnMut(&me
 }
 
 fn build_replicas(region: &RegionWithLeader) -> (Vec<Replica>, Option<usize>) {
+    build_replicas_with(region, false)
+}
+
+fn build_replicas_with(
+    region: &RegionWithLeader,
+    include_learners: bool,
+) -> (Vec<Replica>, Option<usize>) {
     let mut replicas = Vec::with_capacity(region.region.peers.len() + 1);
     let mut leader_idx = None;
-    for_each_selectable_peer(region, |peer, is_leader| {
+    for_each_peer(region, include_learners, |peer, is_leader| {
         if is_leader {
             leader_idx = Some(replicas.len());
         }
@@ -284,6 +306,39 @@ pub(crate) struct ReplicaSelector {
     busy_count: u8,
     follower_probe_done: bool,
     followers_only_round: bool,
+    /// Stale-read state; `None` unless built with [`Self::new_with_stale_read`].
+    stale: Option<StaleSelectState>,
+}
+
+/// The stale-read part of client-go's `replicaSelector`: `isStaleRead`, `attempts` (calls of
+/// `next`), and the `req.StaleRead` flag the selector keeps rewriting on the request.
+#[derive(Clone, Debug, Default)]
+struct StaleSelectState {
+    /// client-go `replicaSelector.attempts`.
+    attempts: u32,
+    /// client-go `req.StaleRead` after the last `next`: sticky across a switch to Leader mode
+    /// (`nextForReplicaReadLeader` leaves it alone unless it falls back on a deadline).
+    req_stale_read: bool,
+    /// Requests sent with this selector (client-go `sendReqState.vars.sendTimes`), for the
+    /// `stale_read_counter` hit/miss outcome.
+    sent: u32,
+    /// client-go `isStaleRead == false` on a request whose `ReplicaReadType` is still `Mixed`
+    /// from `EnableStaleWithMixedReplicaRead`: a `Get` whose reused `req` had `StaleRead`
+    /// cleared by an earlier selector ([`StaleSelect::Cleared`]).
+    cleared: bool,
+}
+
+/// How [`ReplicaSelector::new_with_stale_read`] treats the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaleSelect {
+    /// Not a stale read: [`ReplicaSelector::new_with_mode`].
+    Off,
+    /// After `EnableStaleWithMixedReplicaRead` (`isStaleRead`).
+    Stale,
+    /// A request that was a stale read but whose `req.StaleRead` an earlier selector cleared,
+    /// so `ReplicaReadType = Mixed` with `isStaleRead = false` (client-go reuses the `Get`
+    /// request across `SendReqCtx` calls, txnsnapshot/snapshot.go:832-860).
+    Cleared,
 }
 
 impl ReplicaSelector {
@@ -333,7 +388,129 @@ impl ReplicaSelector {
             busy_count: 0,
             follower_probe_done: false,
             followers_only_round: false,
+            stale: None,
         }
+    }
+
+    // go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L2
+    // go: client-go locate.newReplicaSelector L2
+    /// Build a selector for a read that may be sent as a stale read.
+    ///
+    /// Without `stale_read` (or for a non-read request) this is exactly
+    /// [`Self::new_with_mode`]. With it, the selector works as client-go's `replicaSelector`
+    /// for a request after `EnableStaleWithMixedReplicaRead` (`tikvrpc/tikvrpc.go:335-339`):
+    /// `Mixed` mode over every peer but witnesses, learners included, keeping the
+    /// `match_labels` of `replica_read` (client-go `WithMatchLabels`); see [`Self::next`] for
+    /// how each attempt sets `stale_read` and `replica_read`.
+    ///
+    /// With [`StaleSelect::Cleared`] it is the same `Mixed` selector over every peer, but no
+    /// attempt is a stale read and there is no second-attempt leader step (client-go
+    /// `nextForReplicaReadMixed` with `isStaleRead == false`).
+    pub(crate) fn new_with_stale_read(
+        region: RegionWithLeader,
+        is_read_req: bool,
+        replica_read: ReplicaRead,
+        mode: StaleSelect,
+    ) -> Self {
+        if mode == StaleSelect::Off || !is_read_req {
+            return Self::new_with_mode(region, is_read_req, replica_read);
+        }
+        let mixed = ReplicaRead::mixed().with_match_labels(replica_read.match_labels);
+        let mut selector = Self::new_with_mode(region, true, mixed);
+        let (replicas, leader_idx) = build_replicas_with(&selector.region, true);
+        selector.replicas = replicas;
+        selector.leader_idx = leader_idx;
+        selector.stale = Some(StaleSelectState {
+            cleared: mode == StaleSelect::Cleared,
+            ..Default::default()
+        });
+        selector
+    }
+
+    /// Whether this selector was built for a stale read (client-go `replicaSelector.isStaleRead`).
+    #[cfg(test)]
+    pub(crate) fn is_stale_read(&self) -> bool {
+        self.stale.as_ref().is_some_and(|s| !s.cleared)
+    }
+
+    /// Whether this selector was built by [`Self::new_with_stale_read`] in a stale mode
+    /// ([`StaleSelect::Stale`] or [`StaleSelect::Cleared`]).
+    pub(crate) fn has_stale_state(&self) -> bool {
+        self.stale.is_some()
+    }
+
+    // go: client-go tikvrpc.Request.DisableStaleReadMeetLock L2
+    // go: client-go locate.newReplicaSelector L2
+    /// A stale read met a lock and was re-sent to `lock_peer` with `replica_read` (the
+    /// leader for a `Get`): from now on this selector is the one client-go's next `SendReqCtx`
+    /// builds for that request (`isStaleRead == false`, `ReplicaReadType` = `replica_read`),
+    /// with `lock_peer` already attempted once, as that `SendReqCtx` sent the retry.
+    pub(crate) fn leave_stale_after_lock(
+        &mut self,
+        replica_read: ReplicaRead,
+        lock_peer: Option<&metapb::Peer>,
+    ) {
+        // Dropping the old selector counts its stale-read hit or miss, as the old `SendReqCtx`
+        // returned the lock with `req.StaleRead` still set (region_request.go:1415-1421).
+        let labels: HashMap<StoreId, Vec<metapb::StoreLabel>> = self
+            .replicas
+            .iter()
+            .map(|r| (r.peer.store_id, r.labels.clone()))
+            .collect();
+        *self = Self::new_with_mode(self.region.clone(), self.is_read_req, replica_read);
+        self.ensure_replicas();
+        // Keep the store labels loaded for the old selector (`load_selector_store_labels`).
+        for replica in &mut self.replicas {
+            if let Some(labels) = labels.get(&replica.peer.store_id) {
+                replica.labels = labels.clone();
+            }
+        }
+        if let Some(peer) = lock_peer {
+            if let Some(idx) = self
+                .replicas
+                .iter()
+                .position(|r| r.peer.id == peer.id && r.peer.store_id == peer.store_id)
+            {
+                let replica = &mut self.replicas[idx];
+                replica.attempts = 1;
+                replica.attempted_in_round = true;
+                self.current_idx = Some(idx);
+            }
+        }
+    }
+
+    /// The replica of the last selection (`current_idx`), as sent without a stale read.
+    pub(crate) fn current_selected(&self) -> Option<SelectedReplica> {
+        let replica = &self.replicas[self.current_idx?];
+        Some(SelectedReplica {
+            peer: replica.peer.clone(),
+            is_fallback: !replica.is_leader,
+            replica_read: self.is_read_req && !replica.is_leader,
+            stale_read: false,
+        })
+    }
+
+    /// Rebuild this selector for `region` (a reloaded region with a new leader) with policy
+    /// `replica_read`, as [`Self::new_with_stale_read`] would, but keeping the stale-read
+    /// progress. client-go keeps one selector per `SendReqCtx` (`region_request.go:833-838`),
+    /// so the stale-read attempt count and `req.StaleRead` carry over rather than starting a
+    /// new stale read. Without stale state this is exactly [`Self::new_with_mode`].
+    pub(crate) fn rebuild_for_region(
+        &mut self,
+        region: RegionWithLeader,
+        replica_read: ReplicaRead,
+    ) {
+        let stale = self.stale.take();
+        let mode = match &stale {
+            None => StaleSelect::Off,
+            Some(state) if state.cleared => StaleSelect::Cleared,
+            Some(_) => StaleSelect::Stale,
+        };
+        let mut fresh = Self::new_with_stale_read(region, self.is_read_req, replica_read, mode);
+        if stale.is_some() {
+            fresh.stale = stale;
+        }
+        *self = fresh;
     }
 
     fn ensure_replicas(&mut self) {
@@ -706,11 +883,15 @@ impl ReplicaSelector {
                             peer: leader.clone(),
                             is_fallback: false,
                             replica_read: false,
+                            stale_read: false,
                         });
                     }
                 }
             }
             self.ensure_replicas();
+        }
+        if self.stale.is_some() {
+            return self.next_stale(&mut liveness);
         }
         // go: client-go locate.replicaSelector.nextForReplicaReadMixed L2
         let idx = if self.is_non_leader_mode() {
@@ -733,7 +914,96 @@ impl ReplicaSelector {
             peer: replica.peer.clone(),
             is_fallback: !replica.is_leader,
             replica_read,
+            stale_read: false,
         })
+    }
+
+    // go: client-go locate.replicaSelector.nextForReplicaReadMixed L1
+    // go: client-go locate.replicaSelector.nextForReplicaReadLeader L2
+    /// [`Self::next`] of a stale-read selector (`replica_selector.go:113-213`):
+    ///
+    /// - 1st attempt: the `Mixed` scorer picks any peer (leader, follower or learner). It is
+    ///   sent as a stale read (`stale_read = true`, `replica_read = false`), except to a
+    ///   follower whose store does not match `match_labels`, which gets a replica read
+    ///   (`stale_read = false`, `replica_read = true`, "for compatible with old version").
+    /// - 2nd attempt (after `DataIsNotReady` or another retryable error): the leader as a
+    ///   leader read (`stale_read = false`, `replica_read = false`) if it was not tried yet and
+    ///   is a leader candidate (`isLeaderCandidate`).
+    /// - later attempts: the `Mixed` scorer, as a replica read to a non-leader
+    ///   (`stale_read = false`, `replica_read = !is_leader`).
+    ///
+    /// After a switch to `Leader` mode (`NotLeader` with a hint), the leader strategy is used
+    /// and `stale_read` keeps its last value, as client-go leaves `req.StaleRead` alone there.
+    fn next_stale(
+        &mut self,
+        liveness: &mut impl FnMut(StoreId) -> Liveness,
+    ) -> Option<SelectedReplica> {
+        let attempts = {
+            let stale = self.stale.as_mut().expect("stale selector");
+            stale.attempts = stale.attempts.saturating_add(1);
+            stale.attempts
+        };
+        // client-go `isStaleRead` (false for a `Cleared` selector).
+        let is_stale_read = self.stale.as_ref().is_some_and(|s| !s.cleared);
+        let mut chosen: Option<(usize, bool, bool)> = None;
+        if !self.is_non_leader_mode() {
+            let idx = self.select_next_idx_leader(liveness)?;
+            let replica_read =
+                self.is_read_req && !self.replicas[idx].is_leader && self.leader_has_deadline();
+            let req_stale = self.stale.as_ref().is_some_and(|s| s.req_stale_read);
+            chosen = Some((idx, replica_read, req_stale && !replica_read));
+        }
+        if chosen.is_none() && is_stale_read && attempts == 2 {
+            // go: client-go locate.ReplicaSelectLeaderStrategy.next L2
+            // go: client-go locate.isLeaderCandidate L2
+            if let Some(idx) = self.leader_idx {
+                let leader = &self.replicas[idx];
+                if leader.attempts == 0
+                    && !leader.flags.deadline
+                    && !leader.flags.not_leader
+                    && liveness(leader.peer.store_id) == Liveness::Reachable
+                {
+                    chosen = Some((idx, false, false));
+                }
+            }
+        }
+        let (idx, replica_read, stale_read) = match chosen {
+            Some(chosen) => chosen,
+            None => {
+                let idx = self.select_next_idx_mixed(liveness)?;
+                let replica = &self.replicas[idx];
+                if is_stale_read && attempts == 1 {
+                    if !replica.is_leader
+                        && !is_labels_match(&replica.labels, &self.replica_read.match_labels)
+                    {
+                        (idx, true, false)
+                    } else {
+                        (idx, false, true)
+                    }
+                } else {
+                    (idx, !replica.is_leader, false)
+                }
+            }
+        };
+        let stale = self.stale.as_mut().expect("stale selector");
+        stale.req_stale_read = stale_read;
+        let replica = &mut self.replicas[idx];
+        replica.attempted_in_round = true;
+        replica.attempts = replica.attempts.saturating_add(1);
+        self.current_idx = Some(idx);
+        Some(SelectedReplica {
+            peer: replica.peer.clone(),
+            is_fallback: !replica.is_leader,
+            replica_read,
+            stale_read,
+        })
+    }
+
+    /// Count one request sent with this selector, for the `stale_read_counter` outcome.
+    pub(crate) fn record_sent(&mut self) {
+        if let Some(stale) = self.stale.as_mut() {
+            stale.sent = stale.sent.saturating_add(1);
+        }
     }
 
     // go: client-go locate.regionStore.switchNextTiKVPeer L2
@@ -995,6 +1265,19 @@ impl ReplicaSelector {
             }
         } else {
             self.on_stale_command();
+        }
+    }
+}
+
+impl Drop for ReplicaSelector {
+    // go: client-go locate.RegionRequestSender.SendReqCtx L3
+    /// client-go `SendReqCtx` counts a request still marked stale when it returns as a stale
+    /// read `hit` if it was sent once and a `miss` otherwise (`region_request.go:1415-1421`).
+    fn drop(&mut self) {
+        if let Some(stale) = &self.stale {
+            if stale.req_stale_read && stale.sent > 0 {
+                crate::metrics::stale_read_result(stale.sent == 1);
+            }
         }
     }
 }
@@ -1856,6 +2139,7 @@ mod tests {
         let raw = include_str!("../../tests/vectors/client_go_v2/replica_selector.jsonl");
         let mut selection_count = 0usize;
         let mut failover_count = 0usize;
+        let mut stale_count = 0usize;
 
         let parse_rr = |s: &str| match s {
             "leader" => ReplicaReadType::Leader,
@@ -1882,10 +2166,13 @@ mod tests {
             let mut store_labels: std::collections::HashMap<u64, Vec<metapb::StoreLabel>> =
                 std::collections::HashMap::new();
             for s in v["stores"].as_array().unwrap() {
-                let p = peer(
+                let mut p = peer(
                     s["peer_id"].as_u64().unwrap(),
                     s["store_id"].as_u64().unwrap(),
                 );
+                if s["learner"].as_bool().unwrap_or(false) {
+                    p.role = metapb::PeerRole::Learner as i32;
+                }
                 if s["is_leader"].as_bool().unwrap() {
                     leader = Some(p.clone());
                 }
@@ -1901,6 +2188,74 @@ mod tests {
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
             let id = v["id"].as_str().unwrap();
+            if v["kind"] == "stale_read_sequence" {
+                // One `SendReqCtx` of a request after `EnableStaleWithMixedReplicaRead()` (and
+                // `DisableStaleReadMeetLock()` with `meet_lock`): attempt i must take a value
+                // client-go took for it, and every value client-go took must show up.
+                stale_count += 1;
+                let (region, store_labels) = build_region_and_labels(&v);
+                let match_labels = parse_labels(v.get("match_labels").and_then(|x| x.as_array()));
+                let meet_lock = v["meet_lock"].as_bool().unwrap_or(false);
+                let errs = v["injected_errors"].as_array().unwrap();
+                let allowed: Vec<std::collections::BTreeSet<(u64, bool, bool)>> = v["allowed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|set| {
+                        set.as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|t| {
+                                (
+                                    t["store_id"].as_u64().unwrap(),
+                                    t["replica_read"].as_bool().unwrap(),
+                                    t["stale_read"].as_bool().unwrap_or(false),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let samples = if allowed.iter().any(|set| set.len() > 1) {
+                    200
+                } else {
+                    1
+                };
+                let mut seen = vec![std::collections::BTreeSet::new(); allowed.len()];
+                for _ in 0..samples {
+                    // `DisableStaleReadMeetLock`: Leader, no stale read (`CopStaleRead`).
+                    let mut sel = ReplicaSelector::new_with_stale_read(
+                        region.clone(),
+                        true,
+                        ReplicaRead::leader().with_match_labels(match_labels.clone()),
+                        if meet_lock {
+                            StaleSelect::Off
+                        } else {
+                            StaleSelect::Stale
+                        },
+                    );
+                    if sel.needs_store_labels() {
+                        sel.set_store_labels(|sid| {
+                            store_labels.get(&sid).cloned().unwrap_or_default()
+                        });
+                    }
+                    sel.begin_round();
+                    for (i, seen) in seen.iter_mut().enumerate() {
+                        if i > 0 {
+                            assert_eq!(errs[i - 1], "data_is_not_ready", "{id}");
+                            sel.on_data_is_not_ready();
+                        }
+                        let t = sel
+                            .next(|_| Liveness::Reachable)
+                            .unwrap_or_else(|| panic!("{id}: attempt {i}: no replica"));
+                        seen.insert(flags(&t));
+                    }
+                }
+                assert_eq!(
+                    seen, allowed,
+                    "{id}: stale read attempts mismatch vs client-go"
+                );
+                continue;
+            }
             let rr_kind = parse_rr(v["replica_read_type"].as_str().unwrap());
             let is_read = v["is_read_req"].as_bool().unwrap();
             let match_labels = parse_labels(v.get("match_labels").and_then(|x| x.as_array()));
@@ -2074,5 +2429,236 @@ mod tests {
         }
         assert_eq!(selection_count, 17, "expected 17 replica_selection vectors");
         assert_eq!(failover_count, 9, "expected 9 replica_failover vectors");
+        assert_eq!(stale_count, 8, "expected 8 stale_read_sequence vectors");
+    }
+
+    fn learner(id: u64, store_id: u64) -> metapb::Peer {
+        metapb::Peer {
+            id,
+            store_id,
+            role: metapb::PeerRole::Learner as i32,
+            ..Default::default()
+        }
+    }
+
+    /// (store, replica_read, stale_read) of a selection.
+    fn flags(target: &SelectedReplica) -> (u64, bool, bool) {
+        (target.peer.store_id, target.replica_read, target.stale_read)
+    }
+
+    /// Leader 41 (zone z2), follower 44 (zone z1), learner 45 (zone z3).
+    fn stale_region() -> RegionWithLeader {
+        let p41 = peer(1, 41);
+        region_with_peers(vec![p41.clone(), peer(2, 44), learner(3, 45)], Some(p41))
+    }
+
+    fn zone_of(store_id: StoreId) -> Vec<metapb::StoreLabel> {
+        let zone = match store_id {
+            44 => "z1",
+            45 => "z3",
+            _ => "z2",
+        };
+        vec![label("zone", zone)]
+    }
+
+    // client-go `replicaSelector.nextForReplicaReadMixed` (`replica_selector.go:167-213`) with
+    // `isStaleRead`.
+    #[test]
+    fn stale_read_first_attempt_is_stale_on_leader_follower_or_learner() {
+        let mut seen = HashSet::new();
+        for _ in 0..256 {
+            let mut selector = ReplicaSelector::new_with_stale_read(
+                stale_region(),
+                true,
+                ReplicaRead::leader(),
+                StaleSelect::Stale,
+            );
+            assert!(selector.is_stale_read());
+            assert!(!selector.begin_round());
+            let first = selector.next(|_| Liveness::Reachable).unwrap();
+            // No labels: every store matches, so every target is a stale read.
+            assert!(first.stale_read && !first.replica_read, "{first:?}");
+            assert_eq!(first.is_fallback, first.peer.store_id != 41);
+            seen.insert(first.peer.store_id);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            HashSet::from([41, 44, 45]),
+            "learners are candidates too"
+        );
+    }
+
+    #[test]
+    fn stale_read_data_is_not_ready_retries_leader_without_stale_then_replica_reads() {
+        let closest = ReplicaRead::leader().with_match_labels(vec![label("zone", "z1")]);
+        let mut selector =
+            ReplicaSelector::new_with_stale_read(stale_region(), true, closest, StaleSelect::Stale);
+        selector.set_store_labels(zone_of);
+        assert!(!selector.begin_round());
+        // 1st: the label-matching follower, as a stale read.
+        let first = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&first), (44, false, true));
+        selector.on_data_is_not_ready();
+        // 2nd: the leader, as a leader read (`stale_read` cleared).
+        let second = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&second), (41, false, false));
+        assert!(!second.is_fallback);
+        selector.on_data_is_not_ready();
+        // 3rd: back to the Mixed scorer: the label-matching follower gets its second try
+        // (`maxAttempt = 2` after `DataIsNotReady`), as a replica read.
+        let third = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&third), (44, true, false));
+        // 4th: the learner, as a replica read; then nothing is left.
+        let fourth = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&fourth), (45, true, false));
+        assert!(selector.next(|_| Liveness::Reachable).is_none());
+    }
+
+    #[test]
+    fn stale_read_leader_tried_first_is_not_retried_on_the_second_attempt() {
+        // A label-matching leader outranks the rest (`PreferLeader` with labels).
+        let closest = ReplicaRead::leader().with_match_labels(vec![label("zone", "z2")]);
+        let mut selector =
+            ReplicaSelector::new_with_stale_read(stale_region(), true, closest, StaleSelect::Stale);
+        selector.set_store_labels(zone_of);
+        let first = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&first), (41, false, true));
+        selector.on_data_is_not_ready();
+        // `!target.isExhausted(1, 0)` fails for the leader: a follower or learner, replica read.
+        let second = selector.next(|_| Liveness::Reachable).unwrap();
+        assert!(
+            matches!(flags(&second), (44 | 45, true, false)),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn stale_read_label_mismatched_follower_gets_a_replica_read() {
+        // The leader is unreachable, the only candidates do not match the labels: the first
+        // attempt is a replica read, not a stale read ("for compatible with old version").
+        let closest = ReplicaRead::leader().with_match_labels(vec![label("zone", "z9")]);
+        let mut selector =
+            ReplicaSelector::new_with_stale_read(stale_region(), true, closest, StaleSelect::Stale);
+        selector.set_store_labels(zone_of);
+        let liveness = |store_id| {
+            if store_id == 41 {
+                Liveness::Unreachable
+            } else {
+                Liveness::Reachable
+            }
+        };
+        let first = selector.next(liveness).unwrap();
+        assert!(matches!(flags(&first), (44 | 45, true, false)), "{first:?}");
+        // 2nd: the leader is not a candidate, the other non-leader peer, replica read.
+        let second = selector.next(liveness).unwrap();
+        assert!(
+            matches!(flags(&second), (44 | 45, true, false)),
+            "{second:?}"
+        );
+        assert_ne!(first.peer.store_id, second.peer.store_id);
+    }
+
+    #[test]
+    fn stale_read_keeps_the_flag_after_switching_to_the_hinted_leader() {
+        let closest = ReplicaRead::leader().with_match_labels(vec![label("zone", "z1")]);
+        let mut selector =
+            ReplicaSelector::new_with_stale_read(stale_region(), true, closest, StaleSelect::Stale);
+        selector.set_store_labels(zone_of);
+        let first = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&first), (44, false, true));
+        // `onNotLeader` with a hint: Leader mode, and `nextForReplicaReadLeader` leaves
+        // `req.StaleRead` as it was.
+        assert!(selector.switch_to_leader_mode_with_hint(&peer(1, 41)));
+        let second = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&second), (41, false, true));
+    }
+
+    #[test]
+    fn stale_read_off_or_for_a_write_is_the_plain_selector() {
+        for (mode, is_read_req) in [
+            (StaleSelect::Off, true),
+            (StaleSelect::Stale, false),
+            (StaleSelect::Cleared, false),
+        ] {
+            let mut selector = ReplicaSelector::new_with_stale_read(
+                stale_region(),
+                is_read_req,
+                ReplicaRead::mixed(),
+                mode,
+            );
+            assert!(!selector.is_stale_read());
+            let targets = drain_round(&mut selector, |_| Liveness::Reachable);
+            assert!(targets.iter().all(|t| !t.stale_read));
+            // Learners stay out of non-stale selection.
+            assert!(targets.iter().all(|t| t.peer.store_id != 45));
+        }
+    }
+
+    // client-go `nextForReplicaReadMixed` with `isStaleRead == false` and `ReplicaReadType =
+    // Mixed`: the request a `Get` reuses after its `StaleRead` was cleared.
+    #[test]
+    fn cleared_stale_selector_is_a_mixed_replica_read_over_all_peers() {
+        let closest = ReplicaRead::leader().with_match_labels(vec![label("zone", "z1")]);
+        let mut selector = ReplicaSelector::new_with_stale_read(
+            stale_region(),
+            true,
+            closest,
+            StaleSelect::Cleared,
+        );
+        assert!(!selector.is_stale_read() && selector.has_stale_state());
+        selector.set_store_labels(zone_of);
+        let first = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&first), (44, true, false));
+        selector.on_data_is_not_ready();
+        // No leader step on the 2nd attempt: the scorer again (44 has its DataIsNotReady retry).
+        let second = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&second), (44, true, false));
+        // Learners are candidates, without labels every peer is.
+        let mut seen = HashSet::new();
+        for _ in 0..256 {
+            let mut selector = ReplicaSelector::new_with_stale_read(
+                stale_region(),
+                true,
+                ReplicaRead::leader(),
+                StaleSelect::Cleared,
+            );
+            let t = selector.next(|_| Liveness::Reachable).unwrap();
+            assert_eq!(t.replica_read, t.peer.store_id != 41);
+            assert!(!t.stale_read);
+            seen.insert(t.peer.store_id);
+        }
+        assert_eq!(seen, HashSet::from([41, 44, 45]));
+    }
+
+    #[test]
+    fn stale_selector_after_a_lock_is_the_next_send_req_ctx_selector() {
+        let closest = ReplicaRead::leader().with_match_labels(vec![label("zone", "z1")]);
+        let mut selector =
+            ReplicaSelector::new_with_stale_read(stale_region(), true, closest, StaleSelect::Stale);
+        selector.set_store_labels(zone_of);
+        assert_eq!(
+            flags(&selector.next(|_| Liveness::Reachable).unwrap()),
+            (44, false, true)
+        );
+        // The lock retry went to the leader as a leader read (`DisableStaleReadMeetLock`).
+        selector.leave_stale_after_lock(ReplicaRead::leader(), Some(&peer(1, 41)));
+        assert!(!selector.has_stale_state());
+        assert!(selector
+            .replicas
+            .iter()
+            .all(|r| r.labels == zone_of(r.peer.store_id)));
+        assert_eq!(
+            selector.current_selected().map(|t| flags(&t)),
+            Some((41, false, false))
+        );
+        // A NotLeader without a hint from that leader: the voters, as client-go's Leader-mode
+        // selector whose leader is marked `notLeader`.
+        selector.on_not_leader();
+        selector.begin_round();
+        let next = selector.next(|_| Liveness::Reachable).unwrap();
+        assert_eq!(flags(&next), (44, false, false));
     }
 }

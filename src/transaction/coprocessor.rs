@@ -70,6 +70,16 @@ impl Request for CoprocessorRpc {
             start.elapsed(),
             wall_ns,
         );
+        crate::metrics::stale_read_traffic(
+            self.inner.context.as_ref(),
+            || prost::Message::encoded_len(&self.inner),
+            || {
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|r| prost::Message::encoded_len(r.get_ref()))
+            },
+        );
         result
             .map(|r| Box::new(r.into_inner()) as Box<dyn std::any::Any>)
             .map_err(Error::from)
@@ -106,6 +116,13 @@ impl Request for CoprocessorRpc {
         if let Some(ctx) = self.inner.context.as_mut() {
             ctx.replica_read = false;
         }
+    }
+
+    fn set_stale_read(&mut self, stale_read: bool) {
+        self.inner
+            .context
+            .get_or_insert_with(kvrpcpb::Context::default)
+            .stale_read = stale_read;
     }
 
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
@@ -177,6 +194,11 @@ impl Request for CoprocessorRpc {
             crate::store::context_store_id(self.inner.context.as_ref()),
             elapsed,
             wall_ns,
+        );
+        crate::metrics::stale_read_traffic(
+            self.inner.context.as_ref(),
+            || prost::Message::encoded_len(&self.inner),
+            || result.as_ref().ok().map(prost::Message::encoded_len),
         );
         result
             .map(|r| Box::new(r) as Box<dyn std::any::Any>)

@@ -1006,6 +1006,81 @@ pub fn replica_selector_failure(reason: &str) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Stale read (client-go metrics/metrics.go:803-825, metrics/shortcuts.go:341-350).
+
+static STALE_READ_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "tidb",
+        "tikvclient",
+        "stale_read_counter",
+        "Counter of stale read hit/miss",
+        &["result"],
+    )
+});
+
+static STALE_READ_REQ_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "tidb",
+        "tikvclient",
+        "stale_read_req_counter",
+        "Counter of stale read requests",
+        &["type"],
+    )
+});
+
+static STALE_READ_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "tidb",
+        "tikvclient",
+        "stale_read_bytes",
+        "Counter of stale read requests bytes",
+        &["result", "direction"],
+    )
+});
+
+// go: client-go metrics.initShortcuts L3
+/// A region request that was still a stale read when it finished: `hit` if it was sent once,
+/// `miss` if it took retries (client-go `SendReqCtx`, internal/locate/region_request.go:1415-1421).
+pub(crate) fn stale_read_result(hit: bool) {
+    if !ENABLED {
+        return;
+    }
+    STALE_READ_COUNTER
+        .with_label_values(&[if hit { "hit" } else { "miss" }])
+        .inc();
+}
+
+// go: client-go client.networkCollector.onReq L2
+// go: client-go client.networkCollector.onResp L2
+/// The traffic of one RPC sent with `Context.stale_read` (client-go `networkCollector`,
+/// internal/client/metrics_collector.go:51-79): request count and bytes out, and bytes in when
+/// a response came back. Sizes are the encoded protobuf sizes (`req.GetSize()` /
+/// `resp.GetSize()`), computed only for a stale read. The fork does not resolve the access
+/// location (client-go `req.AccessLocation`, set only with a `zone` label configured), so all
+/// traffic counts as `local`, as client-go counts `AccessUnknown`.
+pub(crate) fn stale_read_traffic(
+    ctx: Option<&kvrpcpb::Context>,
+    req_size: impl FnOnce() -> usize,
+    resp_size: impl FnOnce() -> Option<usize>,
+) {
+    if !ENABLED || !ctx.is_some_and(|c| c.stale_read) {
+        return;
+    }
+    let req_size = req_size();
+    if req_size > 0 {
+        STALE_READ_BYTES
+            .with_label_values(&["local", "out"])
+            .inc_by(req_size as u64);
+        STALE_READ_REQ_COUNTER.with_label_values(&["local"]).inc();
+    }
+    if let Some(size) = resp_size().filter(|&size| size > 0) {
+        STALE_READ_BYTES
+            .with_label_values(&["local", "in"])
+            .inc_by(size as u64);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Oracle / SafeTS.
 
 static VALIDATE_READ_TS_FROM_PD: LazyLock<IntCounter> = LazyLock::new(|| {
@@ -1353,6 +1428,16 @@ pub fn register() {
     // one only when a replica selector fails (`replica_selector_failure`), so the family is
     // absent from the text output until then.
     LazyLock::force(&REPLICA_SELECTOR_FAILURE);
+    // client-go `initShortcuts` creates every stale read child at start-up.
+    for result in ["hit", "miss"] {
+        STALE_READ_COUNTER.with_label_values(&[result]);
+    }
+    for location in ["local", "cross-zone"] {
+        STALE_READ_REQ_COUNTER.with_label_values(&[location]);
+        for direction in ["in", "out"] {
+            STALE_READ_BYTES.with_label_values(&[location, direction]);
+        }
+    }
     LazyLock::force(&SMALL_READ_DURATION);
     LazyLock::force(&READ_THROUGHPUT);
     LazyLock::force(&VALIDATE_READ_TS_FROM_PD);
@@ -1701,6 +1786,51 @@ mod tests {
         assert_eq!(f.get_metric().len(), 1);
         assert_eq!(f.get_metric()[0].get_label()[0].get_value(), "exhausted");
         assert_eq!(f.get_metric()[0].get_counter().get_value(), 1.0);
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    #[test]
+    fn stale_read_counters_follow_client_go() {
+        register();
+        // Every child exists from start-up (client-go `initShortcuts`).
+        let names: Vec<_> = prometheus::gather()
+            .into_iter()
+            .filter(|f| f.get_name().starts_with("tidb_tikvclient_stale_read"))
+            .map(|f| (f.get_name().to_owned(), f.get_metric().len()))
+            .collect();
+        assert!(names.contains(&("tidb_tikvclient_stale_read_counter".to_owned(), 2)));
+        assert!(names.contains(&("tidb_tikvclient_stale_read_req_counter".to_owned(), 2)));
+        assert!(names.contains(&("tidb_tikvclient_stale_read_bytes".to_owned(), 4)));
+
+        // Other tests record too (one registry): compare deltas.
+        let get = |v: &IntCounterVec, l: &[&str]| v.with_label_values(l).get();
+        let (hit, miss) = (
+            get(&STALE_READ_COUNTER, &["hit"]),
+            get(&STALE_READ_COUNTER, &["miss"]),
+        );
+        stale_read_result(true);
+        stale_read_result(false);
+        assert!(get(&STALE_READ_COUNTER, &["hit"]) > hit);
+        assert!(get(&STALE_READ_COUNTER, &["miss"]) > miss);
+
+        let reqs = get(&STALE_READ_REQ_COUNTER, &["local"]);
+        let out = get(&STALE_READ_BYTES, &["local", "out"]);
+        let inb = get(&STALE_READ_BYTES, &["local", "in"]);
+        let stale = kvrpcpb::Context {
+            stale_read: true,
+            ..Default::default()
+        };
+        stale_read_traffic(Some(&stale), || 7, || Some(11));
+        assert!(get(&STALE_READ_REQ_COUNTER, &["local"]) > reqs);
+        assert!(get(&STALE_READ_BYTES, &["local", "out"]) >= out + 7);
+        assert!(get(&STALE_READ_BYTES, &["local", "in"]) >= inb + 11);
+        // Not a stale read: the sizes are not even computed.
+        stale_read_traffic(None, || unreachable!(), || unreachable!());
+        stale_read_traffic(
+            Some(&kvrpcpb::Context::default()),
+            || unreachable!(),
+            || unreachable!(),
+        );
     }
 
     #[cfg(feature = "client-go-metrics")]
