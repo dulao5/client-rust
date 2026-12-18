@@ -2056,7 +2056,6 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// Batch load up to `count` regions covering `[start_key, end_key)` via `ScanRegions` and
     /// insert them into the cache under a single write-lock acquisition.
     // go: client-go locate.RegionCache.BatchLoadRegionsWithKeyRange L2
-    #[cfg(test)]
     pub(crate) async fn batch_load_regions_with_key_range(
         &self,
         bo: Option<&mut Backoff>,
@@ -2093,7 +2092,6 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// List and cache all regions overlapping `[start_key, end_key)` (empty `end_key` = `+inf`),
     /// paginating in batches of [`DEFAULT_REGIONS_PER_BATCH`].
     // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2
-    #[cfg(test)]
     pub(crate) async fn load_regions_in_key_range(
         &self,
         mut bo: Option<&mut Backoff>,

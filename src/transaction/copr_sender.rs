@@ -338,6 +338,37 @@ impl<PdC: PdClient> CopSender<PdC> {
                 .batch_locate_key_ranges_with_options(bo, ranges, need_buckets)
                 .await?
         };
+        self.to_locations(regions)
+    }
+
+    /// client-go `RegionCache.LoadRegionsInKeyRange(bo, startKey, endKey)`: every region
+    /// overlapping `[start_key, end_key)` (an empty `end_key` is `+inf`), in key order, listed
+    /// from PD rather than the region cache (the regions are cached too). Opt-in: nothing else
+    /// calls it. TiDB's TABLESAMPLE region sampler splits a table range by these boundaries.
+    // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2 (keyspace-encoded keys)
+    pub async fn load_regions_in_key_range(
+        &self,
+        bo: &mut Backoff,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<Vec<RegionLocation>> {
+        let (start, end) = if matches!(self.keyspace, Keyspace::Enable { .. }) {
+            encode_range_bytes(start_key, end_key, self.keyspace, KeyMode::Txn)
+        } else {
+            (start_key.to_vec(), end_key.to_vec())
+        };
+        let regions = self
+            .pd_client
+            .load_regions_in_key_range(bo, start, end)
+            .await?;
+        self.to_locations(regions)
+    }
+
+    /// The decoded locations of `regions` (keys without the keyspace prefix).
+    fn to_locations(
+        &self,
+        regions: Vec<crate::region::RegionWithLeader>,
+    ) -> Result<Vec<RegionLocation>> {
         regions
             .into_iter()
             .map(|mut region| {
@@ -1443,6 +1474,26 @@ mod tests {
             .unwrap();
         let ids: Vec<u64> = locs.iter().map(|l| l.ver_id.id).collect();
         assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_load_regions_in_key_range_lists_overlapping_regions() {
+        let s = sender(pd(|_| ok("")));
+        // The mock layout: region 1 [.., 10), region 2 [10, 250,250), region 3 [250,250, ..).
+        let locs = s
+            .load_regions_in_key_range(&mut bo(), &[3], &[12])
+            .await
+            .unwrap();
+        let ids: Vec<u64> = locs.iter().map(|l| l.ver_id.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(locs[0].end_key, locs[1].start_key);
+        let all = s
+            .load_regions_in_key_range(&mut bo(), &[], &[])
+            .await
+            .unwrap();
+        let ids: Vec<u64> = all.iter().map(|l| l.ver_id.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(all[2].end_key.is_empty());
     }
 
     #[tokio::test]
