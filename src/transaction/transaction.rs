@@ -124,6 +124,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     schema_validator: Option<SchemaValidator>,
     /// Optional per-snapshot opt-in runtime stats sink (`client-go` `KVSnapshot.SetRuntimeStats`).
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    /// Optional per-attempt RPC target address observer (`client-go` `interceptor.RPCInterceptor`).
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
@@ -174,6 +176,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             lock_hints: ReadLockHints::new(timestamp_version),
             schema_validator: None,
             runtime_stats: None,
+            rpc_target_observer: None,
         }
     }
 
@@ -229,6 +232,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let read_timeout = self.options.read_timeout;
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let runtime_stats = self.runtime_stats.clone();
+        let rpc_target_observer = self.rpc_target_observer.clone();
 
         // client-go `KVSnapshot.get` (txnsnapshot/snapshot.go:786): ForRead through the
         // snapshot's `ClientHelper`.
@@ -244,6 +248,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     read_timeout,
                     read_ctx,
                     runtime_stats,
+                    rpc_target_observer,
                 )
             })
             .await
@@ -377,6 +382,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let read_timeout = self.options.read_timeout;
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let runtime_stats = self.runtime_stats.clone();
+        let rpc_target_observer = self.rpc_target_observer.clone();
 
         // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
         // through the snapshot's `ClientHelper`.
@@ -394,6 +400,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     // Per region, as client-go's `isStaleness` in `batchGetSingleRegion`.
                     .stale_read(read_ctx.stale_read, true)
                     .snapshot_runtime_stats(runtime_stats)
+                    .rpc_target_observer(rpc_target_observer)
                     // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
                     .resolve_lock_for_read(
                         timestamp,
@@ -572,7 +579,8 @@ impl<PdC: PdClient> Transaction<PdC> {
     pub fn cop_sender(&self) -> Result<super::CopSender<PdC>> {
         Ok(
             super::CopSender::new(self.rpc.clone(), self.keyspace, self.timestamp.clone())?
-                .with_replica_read(self.options.replica_read.clone()),
+                .with_replica_read(self.options.replica_read.clone())
+                .with_rpc_target_observer(self.rpc_target_observer.clone()),
         )
     }
 
@@ -828,6 +836,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.buffer.get_write_size() as u64,
             self.start_instant,
             self.schema_validator.clone(),
+            self.rpc_target_observer.clone(),
         )
         .commit()
         .await;
@@ -907,6 +916,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.buffer.get_write_size() as u64,
             self.start_instant,
             None,
+            self.rpc_target_observer.clone(),
         )
         .rollback(prewritten)
         .await;
@@ -960,6 +970,18 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.runtime_stats.as_ref()
     }
 
+    /// Attach or clear an opt-in per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver)
+    /// invoked with the target TiKV store address immediately before each RPC attempt
+    /// (`client-go` `KVTxn.SetRPCInterceptor` / `KVSnapshot.SetRPCInterceptor`).
+    pub fn set_rpc_target_observer(&mut self, observer: Option<crate::RpcTargetObserver>) {
+        self.rpc_target_observer = observer;
+    }
+
+    /// Return the currently attached [`RpcTargetObserver`](crate::RpcTargetObserver), if any.
+    pub fn rpc_target_observer(&self) -> Option<&crate::RpcTargetObserver> {
+        self.rpc_target_observer.as_ref()
+    }
+
     // go: client-go transaction.sendTxnHeartBeat L3
     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
     ///
@@ -978,6 +1000,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.start_instant.elapsed().as_millis() as u64 + MAX_TTL,
         );
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .resolve_lock(
                 self.timestamp.clone(),
                 self.options.retry_options.lock_backoff.clone(),
@@ -1004,6 +1027,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let retry_options = self.options.retry_options.for_read();
         let keyspace = self.keyspace;
         let read_ctx = OwnedReadContext::from_options(&self.options);
+        let rpc_target_observer = self.rpc_target_observer.clone();
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 
         self.buffer
@@ -1023,6 +1047,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     apply_read_context(&read_ctx, &mut request.context);
                     let plan = PlanBuilder::new(rpc, keyspace, request)
                         .replica_read(read_ctx.replica_read.clone())
+                        .rpc_target_observer(rpc_target_observer)
                         .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
                         .lock_region_backoff(retry_options.region_backoff.clone())
                         .retry_multi_region(retry_options.region_backoff)
@@ -1285,6 +1310,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         );
         request.is_first_lock = is_first_lock;
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .resolve_lock_for_pessimistic_lock(
                 self.timestamp.clone(),
                 self.options.retry_options.lock_backoff.clone(),
@@ -1328,6 +1354,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
         // Skip ResolveLocks and ignore PessimisticRollbackResponse.errors (`pessimistic.go:650-663`).
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .retry_multi_region(self.options.retry_options.region_backoff.clone())
             .plan();
         plan.execute().await?;
@@ -1375,6 +1402,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         };
         let start_instant = self.start_instant;
         let keyspace = self.keyspace;
+        let rpc_target_observer = self.rpc_target_observer.clone();
         debug!(
             start_ts = self.timestamp.version(),
             interval:% = GoDuration(heartbeat_interval);
@@ -1402,6 +1430,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     start_instant.elapsed().as_millis() as u64 + MAX_TTL,
                 );
                 let plan = PlanBuilder::new(rpc.clone(), keyspace, request)
+                    .rpc_target_observer(rpc_target_observer.clone())
                     .retry_multi_region(region_backoff.clone())
                     .merge(CollectSingle)
                     .plan();
@@ -1564,6 +1593,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
     read_timeout: Option<Duration>,
     read_ctx: OwnedReadContext,
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<Option<Value>> {
     if timestamp.version() == u64::MAX {
         return get_at_max_ts(
@@ -1575,6 +1605,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
             read_timeout,
             read_ctx,
             runtime_stats,
+            rpc_target_observer,
         )
         .await;
     }
@@ -1587,6 +1618,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         .replica_read(read_ctx.replica_read)
         .stale_read(read_ctx.stale_read, false)
         .snapshot_runtime_stats(runtime_stats)
+        .rpc_target_observer(rpc_target_observer)
         // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
         .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
         // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
@@ -1611,6 +1643,7 @@ async fn get_at_max_ts<PdC: PdClient>(
     read_timeout: Option<Duration>,
     mut read_ctx: OwnedReadContext,
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<Option<Value>> {
     let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
     let mut first_lock: Option<u64> = None;
@@ -1631,6 +1664,7 @@ async fn get_at_max_ts<PdC: PdClient>(
             .read_timeout(read_timeout.take(), false)
             .replica_read(read_ctx.replica_read.clone())
             .snapshot_runtime_stats(runtime_stats.clone())
+            .rpc_target_observer(rpc_target_observer.clone())
             .resolve_lock(
                 Timestamp::from_version(u64::MAX),
                 Backoff::no_backoff(),
@@ -2148,6 +2182,7 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     write_size: u64,
     start_instant: Instant,
     schema_validator: Option<SchemaValidator>,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 }
 
 /// Default async-commit / 1PC safe window (2 seconds), matching `client-go`'s
@@ -2452,6 +2487,7 @@ impl<PdC: PdClient> Committer<PdC> {
 
         let builder = if matches!(self.options.kind, TransactionKind::Optimistic) {
             PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+                .rpc_target_observer(self.rpc_target_observer.clone())
                 .resolve_lock_for_optimistic_prewrite(
                     self.start_version.clone(),
                     self.options.retry_options.lock_backoff.clone(),
@@ -2459,6 +2495,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 )
         } else {
             PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+                .rpc_target_observer(self.rpc_target_observer.clone())
                 .resolve_lock_for_pessimistic_prewrite(
                     self.start_version.clone(),
                     self.options.retry_options.lock_backoff.clone(),
@@ -2544,6 +2581,7 @@ impl<PdC: PdClient> Committer<PdC> {
             commit_version.clone(),
         );
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .resolve_lock(
                 self.start_version.clone(),
                 self.options.retry_options.lock_backoff.clone(),
@@ -2693,6 +2731,7 @@ impl<PdC: PdClient> Committer<PdC> {
             new_commit_request(keys, start_version.clone(), commit_version)
         };
         let plan = PlanBuilder::new(self.rpc, self.keyspace, req)
+            .rpc_target_observer(self.rpc_target_observer)
             .resolve_lock(
                 start_version,
                 self.options.retry_options.lock_backoff,
@@ -2743,6 +2782,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let region_backoff = self.options.retry_options.region_backoff.clone();
         let rpc = self.rpc;
         let keyspace = self.keyspace;
+        let rpc_target_observer = self.rpc_target_observer;
         match self.options.kind {
             TransactionKind::Pessimistic(for_update_ts) if !prewritten => {
                 // go: client-go transaction.KVTxn.rollbackPessimisticLocks L2
@@ -2757,6 +2797,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     .get_or_insert_with(Default::default)
                     .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
                 let plan = PlanBuilder::new(rpc, keyspace, req)
+                    .rpc_target_observer(rpc_target_observer)
                     .retry_multi_region(region_backoff)
                     .plan();
                 plan.execute().await?;
@@ -2780,6 +2821,7 @@ impl<PdC: PdClient> Committer<PdC> {
                         .get_or_insert_with(Default::default)
                         .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
                     let plan = PlanBuilder::new(rpc.clone(), keyspace, req)
+                        .rpc_target_observer(rpc_target_observer.clone())
                         .retry_multi_region(region_backoff.clone())
                         .extract_error()
                         .plan();
@@ -2792,6 +2834,7 @@ impl<PdC: PdClient> Committer<PdC> {
                         .get_or_insert_with(Default::default)
                         .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
                     let plan = PlanBuilder::new(rpc, keyspace, req)
+                        .rpc_target_observer(rpc_target_observer)
                         .retry_multi_region(region_backoff)
                         .extract_error()
                         .plan();
@@ -7165,5 +7208,171 @@ mod tests {
 
         assert_eq!(stats_a.time_detail().process_time, 300 + 1_100);
         assert_eq!(stats_b.time_detail().process_time, 700);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_target_observer_kv_paths_retry_and_isolation() {
+        use crate::proto::{errorpb, metapb};
+
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let get_attempts_hook = Arc::clone(&get_attempts);
+        let client = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if req.is::<kvrpcpb::GetRequest>() {
+                let n = get_attempts_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First attempt fails with NotLeader to force retry on a different store.
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        region_error: Some(errorpb::Error {
+                            not_leader: Some(errorpb::NotLeader {
+                                region_id: 1,
+                                leader: Some(metapb::Peer {
+                                    id: 2,
+                                    store_id: 2,
+                                    ..Default::default()
+                                }),
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"val".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: bg
+                        .keys
+                        .iter()
+                        .map(|k| kvrpcpb::KvPair {
+                            key: k.clone(),
+                            value: b"ok".to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::ScanRequest>() {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: vec![1],
+                        value: b"v1".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::PrewriteRequest>() {
+                return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    one_pc_commit_ts: 42,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected RPC in test_rpc_target_observer_kv_paths_retry_and_isolation");
+        });
+
+        let client_for_store = client.clone();
+        let store_seq = Arc::new(AtomicUsize::new(0));
+        let store_seq_hook = Arc::clone(&store_seq);
+        let pd = Arc::new(
+            MockPdClient::new(client)
+                .with_update_leader_hook(|_, _| Ok(()))
+                .with_map_region_to_store_hook(move |region| {
+                    let id = region.id();
+                    let addr = if id == 1 {
+                        // Alternate store on region 1 so NotLeader retry hits a second store address.
+                        let n = store_seq_hook.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            "10.0.0.1:20160".to_owned()
+                        } else {
+                            "10.0.0.2:20160".to_owned()
+                        }
+                    } else {
+                        format!("10.0.0.{}:20160", id + 1)
+                    };
+                    Ok(
+                        crate::store::RegionStore::new(region, Arc::new(client_for_store.clone()))
+                            .with_store(Arc::new(metapb::Store {
+                                id,
+                                address: addr,
+                                ..Default::default()
+                            })),
+                    )
+                }),
+        );
+
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed_hook = Arc::clone(&observed);
+        let observer = crate::RpcTargetObserver::new(move |addr: &str| {
+            observed_hook.lock().unwrap().push(addr.to_owned());
+        });
+
+        let opts = TransactionOptions::new_optimistic()
+            .try_one_pc()
+            .retry_options(crate::RetryOptions::default_optimistic())
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(super::CheckLevel::None);
+
+        // 1. Get with NotLeader retry observes BOTH store attempts before dispatch.
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            Arc::clone(&pd),
+            opts.clone(),
+            Keyspace::Disable,
+        );
+        assert!(txn.rpc_target_observer().is_none());
+        txn.set_rpc_target_observer(Some(observer.clone()));
+        assert_eq!(txn.rpc_target_observer(), Some(&observer));
+        assert_eq!(txn.get(vec![1]).await.unwrap(), Some(b"val".to_vec()));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["10.0.0.1:20160".to_owned(), "10.0.0.2:20160".to_owned()]
+        );
+
+        // 2. Multi-region BatchGet observes both regions' store addresses.
+        observed.lock().unwrap().clear();
+        let pairs: Vec<_> = txn
+            .batch_get(vec![vec![2], vec![20]])
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(pairs.len(), 2);
+        let mut bg_addrs = observed.lock().unwrap().clone();
+        bg_addrs.sort();
+        assert_eq!(
+            bg_addrs,
+            vec!["10.0.0.2:20160".to_owned(), "10.0.0.3:20160".to_owned()]
+        );
+
+        // 3. KVScanner observes store address before ScanRequest dispatch.
+        observed.lock().unwrap().clear();
+        let mut scanner =
+            txn.owned_scanner((vec![1]..vec![5]).into(), crate::ScanOptions::default());
+        scanner.next().await.unwrap();
+        assert!(scanner.is_valid());
+        assert_eq!(*observed.lock().unwrap(), vec!["10.0.0.2:20160".to_owned()]);
+
+        // 4. Write commit (1PC prewrite) observes target store address.
+        observed.lock().unwrap().clear();
+        txn.put(vec![1], b"new".to_vec()).await.unwrap();
+        assert!(txn.commit().await.unwrap().is_some());
+        assert_eq!(*observed.lock().unwrap(), vec!["10.0.0.2:20160".to_owned()]);
+
+        // 5. Clearing observer stops further notifications.
+        observed.lock().unwrap().clear();
+        let mut txn_off = Transaction::new(
+            Timestamp::from_version(10),
+            pd,
+            opts.read_only(),
+            Keyspace::Disable,
+        );
+        txn_off.set_rpc_target_observer(Some(observer));
+        txn_off.set_rpc_target_observer(None);
+        assert!(txn_off.rpc_target_observer().is_none());
+        assert_eq!(txn_off.get(vec![2]).await.unwrap(), Some(b"val".to_vec()));
+        assert!(observed.lock().unwrap().is_empty());
     }
 }

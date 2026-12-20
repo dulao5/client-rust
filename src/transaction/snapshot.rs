@@ -173,6 +173,18 @@ impl Snapshot {
         self.transaction.runtime_stats()
     }
 
+    /// Attach or clear an opt-in per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver)
+    /// invoked with the target TiKV store address immediately before each KV or coprocessor RPC
+    /// attempt.
+    pub fn set_rpc_target_observer(&mut self, observer: Option<crate::RpcTargetObserver>) {
+        self.transaction.set_rpc_target_observer(observer);
+    }
+
+    /// Return the currently attached [`RpcTargetObserver`](crate::RpcTargetObserver), if any.
+    pub fn rpc_target_observer(&self) -> Option<&crate::RpcTargetObserver> {
+        self.transaction.rpc_target_observer()
+    }
+
     /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp, inheriting its
     /// configured [`ReplicaRead`] policy: one coprocessor RPC per region with
     /// client-go `SendReqCtx` semantics, for callers that build and schedule the tasks

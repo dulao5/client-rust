@@ -186,6 +186,10 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) replica_read: ReplicaRead,
     /// Optional per-snapshot runtime stats sink (`client-go` `KVSnapshot.SetRuntimeStats`).
     pub(crate) snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    /// Optional per-attempt RPC target address observer (`client-go` `interceptor.RPCInterceptor`).
+    pub(crate) rpc_target_observer: Option<crate::RpcTargetObserver>,
+    /// Target store address captured in `apply_store` only when `rpc_target_observer` is `Some`.
+    pub(crate) target_addr: Option<String>,
     /// The caller's `Context.request_source` and the first attempt's read type, kept across
     /// retries for [`patch_request_source`](crate::store::patch_request_source).
     pub(crate) request_source: crate::store::RequestSourceState,
@@ -586,6 +590,9 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         } else {
             &self.request
         };
+        if let (Some(observer), Some(addr)) = (&self.rpc_target_observer, &self.target_addr) {
+            observer.observe(addr);
+        }
         let result = self
             .kv_client
             .as_ref()

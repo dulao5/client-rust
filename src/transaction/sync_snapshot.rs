@@ -93,6 +93,16 @@ impl SyncSnapshot {
     pub fn runtime_stats(&self) -> Option<&std::sync::Arc<crate::SnapshotRuntimeStats>> {
         self.inner.runtime_stats()
     }
+
+    /// Attach or clear an opt-in per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver).
+    pub fn set_rpc_target_observer(&mut self, observer: Option<crate::RpcTargetObserver>) {
+        self.inner.set_rpc_target_observer(observer);
+    }
+
+    /// Return the currently attached [`RpcTargetObserver`](crate::RpcTargetObserver), if any.
+    pub fn rpc_target_observer(&self) -> Option<&crate::RpcTargetObserver> {
+        self.inner.rpc_target_observer()
+    }
 }
 
 #[cfg(test)]

@@ -270,6 +270,7 @@ pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     lock_hints: ReadLockHints,
     read_context: OwnedReadContext,
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
     read_timeout: Option<Duration>,
     point_get_read_timeout: Option<Duration>,
     batch_size: u32,
@@ -321,6 +322,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         txn_options: &TransactionOptions,
         lock_hints: ReadLockHints,
         runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+        rpc_target_observer: Option<crate::RpcTargetObserver>,
         status: Arc<AtomicU8>,
         range: BoundRange,
         scan_options: ScanOptions,
@@ -384,6 +386,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             lock_hints,
             read_context,
             runtime_stats,
+            rpc_target_observer,
             read_timeout,
             point_get_read_timeout,
             batch_size,
@@ -419,6 +422,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             &txn.options,
             txn.lock_hints.clone(),
             txn.runtime_stats.clone(),
+            txn.rpc_target_observer.clone(),
             status,
             range,
             options,
@@ -437,6 +441,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             &txn.options,
             txn.lock_hints.clone(),
             txn.runtime_stats.clone(),
+            txn.rpc_target_observer.clone(),
             txn.status.clone(),
             range,
             options,
@@ -609,6 +614,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             self.point_get_read_timeout,
             self.read_context.clone(),
             self.runtime_stats.clone(),
+            self.rpc_target_observer.clone(),
         )
         .await
     }
@@ -1029,6 +1035,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             let plan = PlanBuilder::new(self.pd_client.clone(), self.keyspace, request)
                 .read_lock_hints(self.lock_hints.clone())
                 .read_timeout_state(page_read_timeout.clone())
+                .rpc_target_observer(self.rpc_target_observer.clone())
                 .single_region_with_target(
                     region_store.clone(),
                     region,
