@@ -144,6 +144,9 @@ pub struct CopSendResult {
 pub struct CopSendOptions {
     /// Optional override for replica-read routing (falls back to [`CopSender::replica_read`] when `None`).
     pub replica_read: Option<ReplicaRead>,
+    /// Optional per-request override for [`RpcTargetObserver`](crate::RpcTargetObserver)
+    /// (falls back to [`CopSender::rpc_target_observer`] when `None`).
+    pub rpc_target_observer: Option<crate::RpcTargetObserver>,
 }
 
 impl CopSendOptions {
@@ -156,6 +159,14 @@ impl CopSendOptions {
     #[must_use]
     pub fn replica_read(mut self, replica_read: ReplicaRead) -> Self {
         self.replica_read = Some(replica_read);
+        self
+    }
+
+    /// Override the per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver) for this
+    /// coprocessor RPC.
+    #[must_use]
+    pub fn rpc_target_observer(mut self, observer: Option<crate::RpcTargetObserver>) -> Self {
+        self.rpc_target_observer = observer;
         self
     }
 }
@@ -189,6 +200,7 @@ pub struct CopSender<PdC: PdClient = PdRpcClient> {
     timestamp: Timestamp,
     lock_hints: ReadLockHints,
     replica_read: ReplicaRead,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 }
 
 impl<PdC: PdClient> Clone for CopSender<PdC> {
@@ -199,6 +211,7 @@ impl<PdC: PdClient> Clone for CopSender<PdC> {
             timestamp: self.timestamp.clone(),
             lock_hints: self.lock_hints.clone(),
             replica_read: self.replica_read.clone(),
+            rpc_target_observer: self.rpc_target_observer.clone(),
         }
     }
 }
@@ -271,6 +284,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             timestamp,
             lock_hints,
             replica_read: ReplicaRead::leader(),
+            rpc_target_observer: None,
         })
     }
 
@@ -279,6 +293,24 @@ impl<PdC: PdClient> CopSender<PdC> {
     pub fn with_replica_read(mut self, replica_read: ReplicaRead) -> Self {
         self.replica_read = replica_read;
         self
+    }
+
+    /// Configure the default per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver) invoked
+    /// with the target store address immediately before each coprocessor RPC attempt.
+    #[must_use]
+    pub fn with_rpc_target_observer(mut self, observer: Option<crate::RpcTargetObserver>) -> Self {
+        self.rpc_target_observer = observer;
+        self
+    }
+
+    /// Update the default per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver).
+    pub fn set_rpc_target_observer(&mut self, observer: Option<crate::RpcTargetObserver>) {
+        self.rpc_target_observer = observer;
+    }
+
+    /// Return the default [`RpcTargetObserver`](crate::RpcTargetObserver), if any.
+    pub fn rpc_target_observer(&self) -> Option<&crate::RpcTargetObserver> {
+        self.rpc_target_observer.as_ref()
     }
 
     /// Update the default replica-read routing policy used by [`CopSender::send`].
@@ -557,6 +589,11 @@ impl<PdC: PdClient> CopSender<PdC> {
         // thousands) moves into each attempt's RPC and back instead of being copied.
         let base_ctx = req.context.clone();
 
+        let rpc_target_observer = options
+            .rpc_target_observer
+            .as_ref()
+            .or(self.rpc_target_observer.as_ref());
+
         loop {
             match self
                 .execute_round(
@@ -570,6 +607,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     &mut selector,
                     &mut send_times,
                     &mut request_source,
+                    rpc_target_observer,
                 )
                 .await?
             {
@@ -595,6 +633,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         selector: &mut ReplicaSelector,
         send_times: &mut usize,
         request_source: &mut RequestSourceState,
+        rpc_target_observer: Option<&crate::RpcTargetObserver>,
     ) -> Result<RoundOutcome> {
         let region = selector.region().clone();
         let followers_only = selector.begin_round();
@@ -663,6 +702,9 @@ impl<PdC: PdClient> CopSender<PdC> {
             rpc.patch_request_source(request_source, is_leader_peer(&region, &target.peer));
             if let Some((resolved, committed)) = self.lock_hints.get_all() {
                 rpc.set_lock_hints(resolved, committed);
+            }
+            if let Some(observer) = rpc_target_observer {
+                observer.observe(region_store.store_address());
             }
             let stats = tikv_stats(rpc.label());
             let attempt_start = tokio::time::Instant::now();
@@ -1196,6 +1238,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             self.keyspace,
             false,
             bo.clone(),
+            self.rpc_target_observer.clone(),
         )
         .await?;
         self.lock_hints.record(self.timestamp.version(), &read);
@@ -5682,5 +5725,92 @@ mod tests {
         let send = future_size(|s, bo, v, r| s.send(bo, v, r, timeout));
         assert_eq!(options, stale);
         assert_eq!(send, stale);
+    }
+
+    #[tokio::test]
+    async fn test_copr_sender_rpc_target_observer_retry_and_override() {
+        let region = make_multi_region(21, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let (_mock_pd, _pd_client, base_sender, recorded) = setup_cached_sender(
+            vec![region.clone()],
+            Default::default(),
+            None,
+            move |attempt, _| {
+                if attempt.store_id == 41 {
+                    ok("leader-ok")
+                } else {
+                    region_err(errorpb::Error {
+                        region_not_found: Some(errorpb::RegionNotFound { region_id: 21 }),
+                        ..Default::default()
+                    })
+                }
+            },
+        );
+
+        let default_observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let default_hook = Arc::clone(&default_observed);
+        let default_obs = crate::RpcTargetObserver::new(move |addr: &str| {
+            default_hook.lock().unwrap().push(addr.to_owned());
+        });
+
+        let sender = base_sender
+            .with_replica_read(ReplicaRead::follower())
+            .with_rpc_target_observer(Some(default_obs.clone()));
+        assert_eq!(sender.rpc_target_observer(), Some(&default_obs));
+
+        let mut backoff = bo();
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+
+        // 1. Follower fails with RegionNotFound -> retries leader 41; observer sees BOTH stores.
+        let res = sender
+            .send(
+                &mut backoff,
+                &region.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"leader-ok");
+        let attempts = recorded.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2);
+        let expected_addrs: Vec<String> = attempts
+            .iter()
+            .map(|a| format!("10.0.0.{}:20160", a.store_id))
+            .collect();
+        assert_eq!(*default_observed.lock().unwrap(), expected_addrs);
+
+        // 2. Per-request CopSendOptions observer overrides the sender-level observer.
+        default_observed.lock().unwrap().clear();
+        recorded.lock().unwrap().clear();
+        let override_observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let override_hook = Arc::clone(&override_observed);
+        let override_obs = crate::RpcTargetObserver::new(move |addr: &str| {
+            override_hook.lock().unwrap().push(addr.to_owned());
+        });
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        let res2 = sender
+            .send_with_options(
+                &mut backoff,
+                &region.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+                CopSendOptions::new().rpc_target_observer(Some(override_obs)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.resp.data, b"leader-ok");
+        assert!(default_observed.lock().unwrap().is_empty());
+        let attempts2 = recorded.lock().unwrap().clone();
+        let expected_addrs2: Vec<String> = attempts2
+            .iter()
+            .map(|a| format!("10.0.0.{}:20160", a.store_id))
+            .collect();
+        assert_eq!(*override_observed.lock().unwrap(), expected_addrs2);
     }
 }

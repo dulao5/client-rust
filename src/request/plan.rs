@@ -89,6 +89,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         false
     }
 
+    /// Optional per-attempt RPC target observer attached to the underlying `Dispatch` plan.
+    #[doc(hidden)]
+    fn rpc_target_observer(&self) -> Option<crate::RpcTargetObserver> {
+        None
+    }
+
     /// Replica-read policy configured on this plan.
     #[doc(hidden)]
     fn replica_read(&self) -> ReplicaRead {
@@ -186,6 +192,10 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) replica_read: ReplicaRead,
     /// Optional per-snapshot runtime stats sink (`client-go` `KVSnapshot.SetRuntimeStats`).
     pub(crate) snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    /// Optional per-attempt RPC target address observer (`client-go` `interceptor.RPCInterceptor`).
+    pub(crate) rpc_target_observer: Option<crate::RpcTargetObserver>,
+    /// Target store address captured in `apply_store` only when `rpc_target_observer` is `Some`.
+    pub(crate) target_addr: Option<String>,
     /// The caller's `Context.request_source` and the first attempt's read type, kept across
     /// retries for [`patch_request_source`](crate::store::patch_request_source).
     pub(crate) request_source: crate::store::RequestSourceState,
@@ -407,6 +417,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         self.request.is_read_req()
     }
 
+    fn rpc_target_observer(&self) -> Option<crate::RpcTargetObserver> {
+        self.rpc_target_observer.clone()
+    }
+
     fn replica_read(&self) -> ReplicaRead {
         if !self.request.is_read_req() {
             return ReplicaRead::leader();
@@ -586,6 +600,9 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         } else {
             &self.request
         };
+        if let (Some(observer), Some(addr)) = (&self.rpc_target_observer, &self.target_addr) {
+            observer.observe(addr);
+        }
         let result = self
             .kv_client
             .as_ref()
@@ -606,6 +623,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
 impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
     fn apply_store(&mut self, store: &Store) {
+        debug_assert!(
+            self.rpc_target_observer.is_none(),
+            "StoreRequest does not carry a store address for RpcTargetObserver"
+        );
         self.kv_client = Some(store.client.clone());
         self.request.apply_store(store);
     }
@@ -2563,6 +2584,10 @@ macro_rules! forward_target_plan_methods {
             self.inner.is_read_req()
         }
 
+        fn rpc_target_observer(&self) -> Option<crate::RpcTargetObserver> {
+            self.inner.rpc_target_observer()
+        }
+
         fn replica_read(&self) -> ReplicaRead {
             self.inner.replica_read()
         }
@@ -2807,6 +2832,7 @@ where
             }
 
             let pd_client = self.pd_client.clone();
+            let rpc_target_observer = self.inner.rpc_target_observer();
             // go: client-go txnsnapshot.KVSnapshot.handleBatchGetLocks L2
             let found = match &self.read_hints {
                 // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
@@ -2819,6 +2845,7 @@ where
                         self.keyspace,
                         self.lite,
                         self.region_backoff.clone(),
+                        rpc_target_observer,
                     )
                     .await?;
                     hints.record(self.timestamp.version(), &read);
@@ -2831,6 +2858,7 @@ where
                         pd_client.clone(),
                         self.keyspace,
                         self.region_backoff.clone(),
+                        rpc_target_observer,
                     )
                     .await?
                 }

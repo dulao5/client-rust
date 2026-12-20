@@ -17,6 +17,43 @@ use std::time::Instant;
 
 use crate::proto::kvrpcpb;
 
+/// Opt-in callback invoked with the target TiKV store address (`host:port`) immediately before
+/// each KV or coprocessor RPC attempt (`client-go` `interceptor.RPCInterceptor`, used by TiDB
+/// Top SQL `KvExecCounter`, `pkg/util/topsql/stmtstats/kv_exec_count.go:51-60`).
+// go: client-go interceptor.RPCInterceptor L3
+#[derive(Clone)]
+pub struct RpcTargetObserver(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl RpcTargetObserver {
+    /// Creates a new [`RpcTargetObserver`] wrapping `f`.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Invokes the underlying callback with `store_addr`.
+    #[inline]
+    pub fn observe(&self, store_addr: &str) {
+        (self.0)(store_addr);
+    }
+}
+
+impl std::fmt::Debug for RpcTargetObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RpcTargetObserver(..)")
+    }
+}
+
+impl PartialEq for RpcTargetObserver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RpcTargetObserver {}
+
 /// Atomic counters matching `client-go` `util.ExecDetails` (`util/execdetails.go:365-368`).
 ///
 /// Durations are accumulated in nanoseconds (`i64`, matching Go `time.Duration`).

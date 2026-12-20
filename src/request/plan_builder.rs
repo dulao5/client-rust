@@ -74,6 +74,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 read_timeout: None,
                 replica_read: ReplicaRead::leader(),
                 snapshot_runtime_stats: None,
+                rpc_target_observer: None,
+                target_addr: None,
                 request_source: Default::default(),
                 stale_read: None,
             },
@@ -89,6 +91,13 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     ) -> Self {
         self.plan.snapshot_runtime_stats = stats;
+        self
+    }
+
+    /// Attach an opt-in per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver) invoked
+    /// with the target TiKV store address immediately before each RPC attempt.
+    pub fn rpc_target_observer(mut self, observer: Option<crate::RpcTargetObserver>) -> Self {
+        self.plan.rpc_target_observer = observer;
         self
     }
 
@@ -464,6 +473,9 @@ impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
     ) -> PlanBuilder<PdC, Dispatch<R>, Targetted> {
         let replica_read = replica_read && self.plan.request.is_read_req();
         self.plan.request.set_target(region, peer, replica_read);
+        if self.plan.rpc_target_observer.is_some() {
+            self.plan.target_addr = Some(store.store_address().to_owned());
+        }
         self.plan.kv_client = Some(store.client);
         PlanBuilder {
             plan: self.plan,
@@ -528,6 +540,9 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     pd_client: Arc<PdC>,
 ) -> Result<PlanBuilder<PdC, Dispatch<R>, Targetted>> {
     plan.request.set_leader(&store.region_with_leader)?;
+    if plan.rpc_target_observer.is_some() {
+        plan.target_addr = Some(store.store_address().to_owned());
+    }
     plan.kv_client = Some(store.client);
     Ok(PlanBuilder {
         plan,
