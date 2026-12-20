@@ -687,6 +687,7 @@ async fn resolve_locks_with_pd(
             pd.clone(),
             keyspace,
             region_backoff.clone(),
+            None,
         )
         .await?;
         live_locks = found.live.truncate_keyspace(keyspace);
@@ -773,6 +774,7 @@ pub(crate) async fn resolve_lock_info_with_pd(
         for_read,
         true,
         backoff,
+        None,
     )
     .await?;
     Ok(read.ms_before_expired.max(0) as u64)

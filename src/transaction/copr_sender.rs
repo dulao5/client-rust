@@ -1238,6 +1238,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             self.keyspace,
             false,
             bo.clone(),
+            self.rpc_target_observer.clone(),
         )
         .await?;
         self.lock_hints.record(self.timestamp.version(), &read);

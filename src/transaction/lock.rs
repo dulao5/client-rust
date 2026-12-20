@@ -274,6 +274,7 @@ pub(crate) async fn resolve_locks_with_expiry(
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
     region_backoff: Backoff,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<ReadLocks> {
     resolve_locks_impl(
         locks,
@@ -283,6 +284,7 @@ pub(crate) async fn resolve_locks_with_expiry(
         false,
         false,
         region_backoff,
+        rpc_target_observer,
     )
     .await
 }
@@ -302,6 +304,7 @@ pub async fn resolve_locks(
         false,
         false,
         DEFAULT_REGION_BACKOFF,
+        None,
     )
     .await?
     .live)
@@ -589,6 +592,7 @@ impl ReadLockHints {
 /// encountered key instead of the whole region (see [`RESOLVE_LOCK_LITE_THRESHOLD`]).
 ///
 /// `region_backoff`: as for [`resolve_locks_with_expiry`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_locks_for_read(
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
@@ -596,6 +600,7 @@ pub(crate) async fn resolve_locks_for_read(
     keyspace: Keyspace,
     lite: bool,
     region_backoff: Backoff,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<ReadLocks> {
     resolve_locks_impl(
         locks,
@@ -605,11 +610,13 @@ pub(crate) async fn resolve_locks_for_read(
         true,
         lite,
         region_backoff,
+        rpc_target_observer,
     )
     .await
 }
 
 // go: client-go txnlock.LockResolver.resolveLocks L2
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_locks_impl(
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
@@ -618,6 +625,7 @@ pub(crate) async fn resolve_locks_impl(
     for_read: bool,
     lite: bool,
     region_backoff: Backoff,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<ReadLocks> {
     debug!("resolving locks");
     reject_shared_locks(&locks)?;
@@ -633,7 +641,8 @@ pub(crate) async fn resolve_locks_impl(
     // Final transaction statuses are cached in the resolver's context, so a transaction met
     // through several locks is queried (or recovered) only once.
     let mut lock_resolver = LockResolver::new(ResolveLocksContext::default())
-        .with_region_backoff(region_backoff.clone());
+        .with_region_backoff(region_backoff.clone())
+        .with_rpc_target_observer(rpc_target_observer.clone());
     // Regions already swept by ResolveLock, per transaction.
     let mut clean_regions: HashMap<u64, HashSet<RegionVerId>> = HashMap::new();
     // We must check txn status for *all* locks, not only TTL-expired ones.
@@ -728,6 +737,7 @@ pub(crate) async fn resolve_locks_impl(
                 keyspace,
                 region_backoff.clone(),
                 regions,
+                rpc_target_observer.clone(),
             )
             .await?;
         }
@@ -904,6 +914,9 @@ fn resolve_in_background(
     tokio::spawn(async move {
         let mut regions = HashSet::new();
         for (k, lite) in plan.requests() {
+            // client-go uses a separate unintercepted `asyncBo` for background lock cleanup
+            // (`lock_resolver.go:586`, `:1093`) — pass `None` so background cleanup never marks
+            // the caller statement's observer.
             if let Err(e) = resolve_lock_with_retry(
                 k.into(),
                 &lock_for_log,
@@ -914,6 +927,7 @@ fn resolve_in_background(
                 keyspace,
                 ASYNC_RESOLVE_LOCK_BACKOFF,
                 &mut regions,
+                None,
             )
             .await
             {
@@ -937,6 +951,7 @@ async fn pessimistic_rollback_lock(
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
     region_backoff: Backoff,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<()> {
     metrics::lock_resolver(LockMetric::QueryResolveLocks);
     if lock.key == lock.primary_lock {
@@ -960,6 +975,7 @@ async fn pessimistic_rollback_lock(
         .get_or_insert_with(Default::default)
         .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
     let plan = crate::request::PlanBuilder::new(pd_client, keyspace, req)
+        .rpc_target_observer(rpc_target_observer)
         .retry_multi_region(region_backoff)
         .extract_error()
         .plan();
@@ -989,6 +1005,7 @@ async fn resolve_lock_with_retry(
     keyspace: Keyspace,
     mut backoff: Backoff,
     clean_regions: &mut HashSet<RegionVerId>,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 ) -> Result<()> {
     let start_version = lock.lock_version;
     let is_txn_file = lock.is_txn_file;
@@ -1015,6 +1032,7 @@ async fn resolve_lock_with_retry(
         metrics::lock_resolver(LockMetric::QueryResolveLocks);
         let plan_builder =
             match crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
+                .rpc_target_observer(rpc_target_observer.clone())
                 .single_region_with_store(store.clone())
                 .await
             {
@@ -1327,6 +1345,8 @@ pub struct LockResolver {
     ctx: ResolveLocksContext,
     /// Region-error retries of the resolver's requests (default [`DEFAULT_REGION_BACKOFF`]).
     region_backoff: Backoff,
+    /// Optional per-attempt RPC target observer inherited from synchronous caller paths.
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
 }
 
 impl LockResolver {
@@ -1335,6 +1355,7 @@ impl LockResolver {
         Self {
             ctx,
             region_backoff: DEFAULT_REGION_BACKOFF,
+            rpc_target_observer: None,
         }
     }
 
@@ -1344,6 +1365,15 @@ impl LockResolver {
     #[must_use]
     pub fn with_region_backoff(mut self, backoff: Backoff) -> Self {
         self.region_backoff = backoff;
+        self
+    }
+
+    /// Attach an opt-in per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver) for
+    /// synchronous lock-resolution RPCs (`CheckTxnStatus`, `CheckSecondaryLocks`,
+    /// `PessimisticRollback`, `BatchResolveLock`).
+    #[must_use]
+    pub fn with_rpc_target_observer(mut self, observer: Option<crate::RpcTargetObserver>) -> Self {
+        self.rpc_target_observer = observer;
         self
     }
 
@@ -1381,8 +1411,14 @@ impl LockResolver {
                 // changed its primary after writing this lock (pingcap/tidb#42937). Roll back
                 // only this stale lock — the transaction itself may still be alive, and a
                 // region-wide ResolveLock could roll back its other, legitimate locks.
-                pessimistic_rollback_lock(lock, pd_client, keyspace, self.region_backoff.clone())
-                    .await?;
+                pessimistic_rollback_lock(
+                    lock,
+                    pd_client,
+                    keyspace,
+                    self.region_backoff.clone(),
+                    self.rpc_target_observer.clone(),
+                )
+                .await?;
                 // client-go goes on with the zero `TxnStatus{}` (lock_resolver.go:533), which
                 // `IsRolledBack`: a read ignores the transaction (lock_resolver.go:624).
                 return Ok(LockAction::Done {
@@ -1411,8 +1447,14 @@ impl LockResolver {
                 // encountered lock itself may be removed — a region-wide ResolveLock could roll
                 // back the transaction's legitimate locks, prewrite locks included. Pessimistic
                 // locks never block reads, so nothing else is waiting on this region either.
-                pessimistic_rollback_lock(lock, pd_client, keyspace, self.region_backoff.clone())
-                    .await?;
+                pessimistic_rollback_lock(
+                    lock,
+                    pd_client,
+                    keyspace,
+                    self.region_backoff.clone(),
+                    self.rpc_target_observer.clone(),
+                )
+                .await?;
                 // lock_resolver.go:571 then :624 with the status as answered.
                 return Ok(LockAction::Done {
                     read: ReadVerdict::of(&status, caller_start_ts),
@@ -1528,6 +1570,7 @@ impl LockResolver {
                         pd_client.clone(),
                         keyspace,
                         self.region_backoff.clone(),
+                        self.rpc_target_observer.clone(),
                     )
                     .await?;
                     continue;
@@ -1544,6 +1587,7 @@ impl LockResolver {
                     pd_client.clone(),
                     keyspace,
                     self.region_backoff.clone(),
+                    self.rpc_target_observer.clone(),
                 )
                 .await?;
                 continue;
@@ -1687,6 +1731,7 @@ impl LockResolver {
             is_txn_file,
         );
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .retry_multi_region(self.region_backoff.clone())
             .merge(CollectSingle)
             .extract_error()
@@ -1752,6 +1797,7 @@ impl LockResolver {
         metrics::lock_resolver(LockMetric::QueryCheckSecondaryLocks);
         let req = new_check_secondary_locks_request(keys, txn_id);
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .preserve_shard()
             .retry_multi_region(self.region_backoff.clone())
             .extract_error()
@@ -1777,6 +1823,7 @@ impl LockResolver {
             .get_or_insert_with(Default::default)
             .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
+            .rpc_target_observer(self.rpc_target_observer.clone())
             .single_region_with_store(store.clone())
             .await?
             .extract_error()
@@ -2089,6 +2136,7 @@ mod tests {
             false,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .expect_err("shared lock wrapper must be rejected by resolve_locks_impl");
@@ -2107,6 +2155,7 @@ mod tests {
             false,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .expect("extracted SharedPessimisticLock member must resolve cleanly");
@@ -2174,6 +2223,7 @@ mod tests {
             Keyspace::Disable,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2237,6 +2287,7 @@ mod tests {
             Keyspace::Disable,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2295,6 +2346,7 @@ mod tests {
             Keyspace::Disable,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2351,6 +2403,7 @@ mod tests {
             client.clone(),
             Keyspace::Disable,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2364,6 +2417,7 @@ mod tests {
             Keyspace::Disable,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2457,6 +2511,7 @@ mod tests {
                 Keyspace::Disable,
                 true,
                 DEFAULT_REGION_BACKOFF,
+                None,
             )
             .await
             .unwrap();
@@ -2780,6 +2835,7 @@ mod tests {
             Keyspace::Disable,
             true,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2799,6 +2855,7 @@ mod tests {
             Keyspace::Disable,
             true,
             DEFAULT_REGION_BACKOFF,
+            None,
         )
         .await
         .unwrap();
@@ -2877,6 +2934,7 @@ mod tests {
             keyspace,
             backoff.clone(),
             &mut clean_regions,
+            None,
         )
         .await
         .unwrap();
@@ -2904,6 +2962,7 @@ mod tests {
             keyspace,
             backoff,
             &mut clean_regions,
+            None,
         )
         .await
         .expect_err("should return error");
@@ -3728,6 +3787,7 @@ mod tests {
             Keyspace::Disable,
             Backoff::no_backoff(),
             &mut clean_regions,
+            None,
         )
         .await;
         assert!(matches!(res, Err(Error::KeyError(_))));
@@ -4087,6 +4147,7 @@ mod tests {
                 for_read,
                 false,
                 Backoff::no_backoff(),
+                None,
             )
             .await;
 
@@ -4460,6 +4521,7 @@ mod tests {
                 Keyspace::Disable,
                 true,
                 Backoff::no_backoff(),
+                None,
             )
             .await
             .unwrap();

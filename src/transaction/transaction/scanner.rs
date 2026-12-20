@@ -848,6 +848,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                     self.pd_client.clone(),
                     keyspace,
                     retry_options.region_backoff.clone(),
+                    self.rpc_target_observer.clone(),
                 )
                 .await?;
                 if !found.live.is_empty() {
