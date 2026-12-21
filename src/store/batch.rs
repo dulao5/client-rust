@@ -210,11 +210,17 @@ impl Default for BatchConfig {
 // ---------------------------------------------------------------------------------------------
 // The caller's side.
 
+/// Result delivered to a waiting `BatchCommands` caller: the command response together with the
+/// enclosing `BatchCommandsResponse`'s total `responses.len()`.
+type BatchSendResult = Result<(BatchRespCmd, usize), Status>;
+
 /// One request waiting to be sent (client-go `batchCommandsEntry`, client_batch.go:144-161).
 struct Entry {
     cmd: EncodedBatchCmd,
     /// The caller's slot; closed once the caller stopped waiting (`entry.canceled`).
-    res: oneshot::Sender<Result<BatchRespCmd, Status>>,
+    /// Carries `(cmd, responses.len())` on success so opt-in RPC trace observers can report the
+    /// enclosing batch response size (`client_batch.go:1084`).
+    res: oneshot::Sender<BatchSendResult>,
     start: Instant,
 }
 
@@ -276,12 +282,14 @@ impl BatchConn {
 
     // go: client-go client.sendBatchRequest L2
     /// client-go `sendBatchRequest` (client_batch.go:1209-1282): wait at most `timeout` for
-    /// the send loop to take the request and for its response.
-    pub async fn send(
+    /// the send loop to take the request and for its response, also returning the enclosing
+    /// `BatchCommandsResponse`'s total `responses.len()` for opt-in RPC trace observation
+    /// (`client_batch.go:1084`).
+    pub(crate) async fn send_with_batch_len(
         &self,
         cmd: EncodedBatchCmd,
         timeout: Duration,
-    ) -> Result<BatchRespCmd, Status> {
+    ) -> Result<(BatchRespCmd, usize), Status> {
         let start = Instant::now();
         let deadline = tokio::time::Instant::from_std(start + timeout);
         let (res, rx) = oneshot::channel();
@@ -818,7 +826,7 @@ struct BatchCommandsClient {
     /// mark the stream as being recreated.
     state: Mutex<StreamState>,
     /// client-go `batched`: the callers waiting for a response, by request id.
-    batched: Mutex<HashMap<u64, oneshot::Sender<Result<BatchRespCmd, Status>>>>,
+    batched: Mutex<HashMap<u64, oneshot::Sender<BatchSendResult>>>,
     sent: AtomicI64,
     limit: i64,
     tikv_load: Arc<AtomicU64>,
@@ -907,6 +915,7 @@ impl BatchCommandsClient {
             transport_layer_load,
             ..
         } = resp;
+        let batch_len = responses.len();
         let mut done = Vec::with_capacity(request_ids.len());
         {
             let mut batched = self.batched.lock().unwrap_or_else(PoisonError::into_inner);
@@ -927,6 +936,7 @@ impl BatchCommandsClient {
             if !res.is_closed() {
                 let result = resp
                     .cmd
+                    .map(|cmd| (cmd, batch_len))
                     .ok_or_else(|| Status::internal("Unknown command response"));
                 let _ = res.send(result);
             }
@@ -1099,7 +1109,7 @@ impl BatchCommandsClient {
 mod tests {
     use super::*;
 
-    fn entry(start: Instant) -> (Entry, oneshot::Receiver<Result<BatchRespCmd, Status>>) {
+    fn entry(start: Instant) -> (Entry, oneshot::Receiver<BatchSendResult>) {
         let (res, rx) = oneshot::channel();
         (
             Entry {
@@ -1956,5 +1966,69 @@ mod tests {
 
         drop(_reset);
         scenario.teardown();
+    }
+
+    #[tokio::test]
+    async fn rpc_trace_observer_captures_batch_commands_resp_type_and_batch_len() {
+        use crate::mock::MockPdClient;
+        use crate::proto::metapb;
+        use crate::request::Keyspace;
+        use crate::request::Plan;
+        use crate::request::PlanBuilder;
+        use crate::store::RegionStore;
+        use crate::RegionWithLeader;
+
+        let fake = FakeTikv::default();
+        let addr = start_fake(fake.clone()).await;
+        let kv_client = Arc::new(connect(&addr, usize::MAX).await);
+
+        let region = RegionWithLeader::new(
+            metapb::Region {
+                id: 77,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 1,
+                store_id: 1,
+                ..Default::default()
+            }),
+        );
+        let store = RegionStore::new(region.clone(), kv_client.clone()).with_store(Arc::new(
+            metapb::Store {
+                id: 1,
+                address: addr.clone(),
+                ..Default::default()
+            },
+        ));
+        let pd = Arc::new(MockPdClient::default());
+
+        let events = Arc::new(Mutex::new(Vec::<crate::RpcTraceEvent>::new()));
+        let hook = Arc::clone(&events);
+        let observer = crate::RpcTraceObserver::new(move |ev: &crate::RpcTraceEvent| {
+            hook.lock().unwrap().push(ev.clone());
+        });
+
+        let plan = PlanBuilder::new(pd, Keyspace::Disable, get("trace-batch"))
+            .rpc_trace_observer(Some(observer))
+            .single_region_with_store(store)
+            .await
+            .unwrap()
+            .plan();
+        let resp = plan.execute().await.unwrap();
+        assert_eq!(resp.value, b"trace-batch");
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].region_id, 77);
+        assert_eq!(recorded[0].store_addr, addr);
+        assert_eq!(recorded[0].cmd_type, "Get");
+        assert_eq!(
+            recorded[0].batch_receive,
+            Some(("*tikvpb.BatchCommandsResponse_Response_Get", 1))
+        );
     }
 }

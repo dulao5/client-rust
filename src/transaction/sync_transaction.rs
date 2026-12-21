@@ -159,6 +159,16 @@ impl SyncTransaction {
     pub fn rpc_target_observer(&self) -> Option<&crate::RpcTargetObserver> {
         self.inner.rpc_target_observer()
     }
+
+    /// Attach or clear an opt-in per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver).
+    pub fn set_rpc_trace_observer(&mut self, observer: Option<crate::RpcTraceObserver>) {
+        self.inner.set_rpc_trace_observer(observer);
+    }
+
+    /// Return the currently attached [`RpcTraceObserver`](crate::RpcTraceObserver), if any.
+    pub fn rpc_trace_observer(&self) -> Option<&crate::RpcTraceObserver> {
+        self.inner.rpc_trace_observer()
+    }
 }
 
 #[cfg(test)]

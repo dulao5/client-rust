@@ -134,7 +134,9 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             replica_read: self.replica_read.clone(),
             snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
             rpc_target_observer: self.rpc_target_observer.clone(),
+            rpc_trace_observer: self.rpc_trace_observer.clone(),
             target_addr: self.target_addr.clone(),
+            target_region_id: self.target_region_id,
             request_source: self.request_source.clone(),
             stale_read: self.stale_read.as_ref().map(StaleRead::for_region),
         }
@@ -142,7 +144,8 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.kv_client = Some(store.client.clone());
-        if self.rpc_target_observer.is_some() {
+        self.target_region_id = store.region_with_leader.region.id;
+        if self.rpc_target_observer.is_some() || self.rpc_trace_observer.is_some() {
             self.target_addr = Some(store.store_address().to_owned());
         }
         self.request.apply_store(store)

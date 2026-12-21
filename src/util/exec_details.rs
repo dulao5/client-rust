@@ -8,14 +8,18 @@
 //! 1274-1382`).
 
 use std::any::Any;
+use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
+use crate::proto::coprocessor;
 use crate::proto::kvrpcpb;
+use crate::store::BatchRespCmd;
 
 /// Opt-in callback invoked with the target TiKV store address (`host:port`) immediately before
 /// each KV or coprocessor RPC attempt (`client-go` `interceptor.RPCInterceptor`, used by TiDB
@@ -53,6 +57,257 @@ impl PartialEq for RpcTargetObserver {
 }
 
 impl Eq for RpcTargetObserver {}
+
+/// Per-attempt TiKV RPC trace details passed to [`RpcTraceObserver`] after each KV or
+/// coprocessor RPC attempt completes (`client-go` `RPCClient.sendRequest`,
+/// `buildSpanInfoFromResp`, `batchRecvLoop`, and `RegionRequestSender.SendReqCtx`:
+/// `internal/client/client.go:576-617`, `internal/client/client_batch.go:1084`,
+/// `internal/locate/region_request.go:986`).
+// go: client-go client.RPCClient.sendRequest L3
+#[derive(Clone, Debug, PartialEq)]
+pub struct RpcTraceEvent {
+    /// Target TiKV region ID (`Context.region_id` / `req.RegionId`).
+    pub region_id: u64,
+    /// Target TiKV store address (`host:port`).
+    pub store_addr: String,
+    /// `client-go` `tikvrpc.CmdType.String()` (e.g. `"Get"`, `"BatchGet"`, `"Scan"`, `"Cop"`).
+    pub cmd_type: &'static str,
+    /// Wall-clock timestamp captured immediately before dispatching the RPC attempt.
+    pub start: SystemTime,
+    /// Monotonic elapsed duration of the RPC attempt.
+    pub duration: Duration,
+    /// TiKV server-side `ExecDetailsV2` payload from the response, if present (including
+    /// responses carrying a `region_error` or `key_error`, matching `client-go`
+    /// `buildSpanInfoFromResp` running in `defer`). `None` on transport error or for
+    /// responses without `exec_details_v2`.
+    pub exec_details_v2: Option<kvrpcpb::ExecDetailsV2>,
+    /// When the attempt was served over a `BatchCommands` stream, the Go protobuf response
+    /// wrapper type name (e.g. `"*tikvpb.BatchCommandsResponse_Response_Get"`) and the batch's
+    /// total `responses.len()`, matching `client-go` `batchRecvLoop` (`client_batch.go:1084`:
+    /// `receive %T response with other %d batched requests from %s`). `None` for unary RPCs or
+    /// transport errors before a batch response was received.
+    pub batch_receive: Option<(&'static str, usize)>,
+}
+
+/// Opt-in callback invoked with [`RpcTraceEvent`] after each KV or coprocessor RPC attempt
+/// completes (`client-go` OpenTracing RPC span + `buildSpanInfoFromResp` + `batchRecvLoop`
+/// receive event, used by TiDB `TRACE`).
+// go: client-go client.buildSpanInfoFromResp L3
+#[derive(Clone)]
+pub struct RpcTraceObserver(Arc<dyn Fn(&RpcTraceEvent) + Send + Sync>);
+
+impl RpcTraceObserver {
+    /// Creates a new [`RpcTraceObserver`] wrapping `f`.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&RpcTraceEvent) + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Invokes the underlying callback with `event`.
+    #[inline]
+    pub fn observe(&self, event: &RpcTraceEvent) {
+        (self.0)(event);
+    }
+}
+
+impl std::fmt::Debug for RpcTraceObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RpcTraceObserver(..)")
+    }
+}
+
+impl PartialEq for RpcTraceObserver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RpcTraceObserver {}
+
+/// Maps an internal [`Request::label`](crate::store::Request::label) to `client-go`
+/// `tikvrpc.CmdType.String()` (`tikvrpc/tikvrpc.go:129-174`).
+// go: client-go tikvrpc.CmdType.String L2
+pub(crate) fn cmd_type_from_label(label: &'static str) -> &'static str {
+    match label {
+        "kv_get" => "Get",
+        "kv_scan" => "Scan",
+        "kv_prewrite" => "Prewrite",
+        "kv_commit" => "Commit",
+        "kv_batch_get" => "BatchGet",
+        "kv_batch_rollback" => "BatchRollback",
+        "kv_pessimistic_rollback" => "PessimisticRollback",
+        "kv_resolve_lock" => "ResolveLock",
+        "kv_scan_lock" => "ScanLock",
+        "kv_pessimistic_lock" => "PessimisticLock",
+        "kv_txn_heart_beat" => "TxnHeartBeat",
+        "kv_check_txn_status" => "CheckTxnStatus",
+        "kv_check_secondary_locks_request" => "CheckSecondaryLocks",
+        "kv_gc" => "GC",
+        "kv_delete_range" => "DeleteRange",
+        "unsafe_destroy_range" => "UnsafeDestroyRange",
+        "kv_mvcc_get_by_key" => "MvccGetByKey",
+        "coprocessor" => "Cop",
+        "raw_get" => "RawGet",
+        "raw_batch_get" => "RawBatchGet",
+        "raw_get_key_ttl" => "RawGetKeyTTL",
+        "raw_put" => "RawPut",
+        "raw_batch_put" => "RawBatchPut",
+        "raw_delete" => "RawDelete",
+        "raw_batch_delete" => "RawBatchDelete",
+        "raw_scan" => "RawScan",
+        "raw_batch_scan" => "RawBatchScan",
+        "raw_delete_range" => "RawDeleteRange",
+        "raw_compare_and_swap" => "RawCompareAndSwap",
+        "raw_coprocessor" => "RawCoprocessor",
+        "store_safe_ts" => "StoreSafeTS",
+        "get_lock_wait_info" => "GetLockWaitInfo",
+        "get_ti_flash_system_table" => "TiFlashSystemTable",
+        other => other,
+    }
+}
+
+/// Extracts `ExecDetailsV2` from any TiKV KV or coprocessor response, regardless of
+/// `region_error` or `key_error` (matching `client-go` `tikvrpc.Response.GetExecDetailsV2`
+/// called by `buildSpanInfoFromResp` in `RPCClient.sendRequest`'s `defer`).
+// go: client-go tikvrpc.Response.GetExecDetailsV2 L2
+pub(crate) fn extract_exec_details_v2(resp: &dyn Any) -> Option<kvrpcpb::ExecDetailsV2> {
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<coprocessor::Response>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::PrewriteResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::CommitResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticLockResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticRollbackResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchRollbackResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::ResolveLockResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanLockResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::TxnHeartBeatResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckTxnStatusResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckSecondaryLocksResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::FlushResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::BufferBatchGetResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    if let Some(r) = resp.downcast_ref::<coprocessor::StoreBatchTaskResponse>() {
+        return r.exec_details_v2.clone();
+    }
+    None
+}
+
+/// Returns the Go protobuf wrapper type name printed by `fmt.Sprintf("%T", responses[i].GetCmd())`
+/// in `client-go` `batchRecvLoop` (`internal/client/client_batch.go:1084`).
+// go: client-go client.batchCommandsClient.batchRecvLoop L2
+pub(crate) fn batch_resp_go_type(cmd: &BatchRespCmd) -> &'static str {
+    match cmd {
+        BatchRespCmd::Get(_) => "*tikvpb.BatchCommandsResponse_Response_Get",
+        BatchRespCmd::Scan(_) => "*tikvpb.BatchCommandsResponse_Response_Scan",
+        BatchRespCmd::Prewrite(_) => "*tikvpb.BatchCommandsResponse_Response_Prewrite",
+        BatchRespCmd::Commit(_) => "*tikvpb.BatchCommandsResponse_Response_Commit",
+        BatchRespCmd::Import(_) => "*tikvpb.BatchCommandsResponse_Response_Import",
+        BatchRespCmd::Cleanup(_) => "*tikvpb.BatchCommandsResponse_Response_Cleanup",
+        BatchRespCmd::BatchGet(_) => "*tikvpb.BatchCommandsResponse_Response_BatchGet",
+        BatchRespCmd::BatchRollback(_) => "*tikvpb.BatchCommandsResponse_Response_BatchRollback",
+        BatchRespCmd::ScanLock(_) => "*tikvpb.BatchCommandsResponse_Response_ScanLock",
+        BatchRespCmd::ResolveLock(_) => "*tikvpb.BatchCommandsResponse_Response_ResolveLock",
+        BatchRespCmd::Gc(_) => "*tikvpb.BatchCommandsResponse_Response_GC",
+        BatchRespCmd::DeleteRange(_) => "*tikvpb.BatchCommandsResponse_Response_DeleteRange",
+        BatchRespCmd::RawGet(_) => "*tikvpb.BatchCommandsResponse_Response_RawGet",
+        BatchRespCmd::RawBatchGet(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchGet",
+        BatchRespCmd::RawPut(_) => "*tikvpb.BatchCommandsResponse_Response_RawPut",
+        BatchRespCmd::RawBatchPut(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchPut",
+        BatchRespCmd::RawDelete(_) => "*tikvpb.BatchCommandsResponse_Response_RawDelete",
+        BatchRespCmd::RawBatchDelete(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchDelete",
+        BatchRespCmd::RawScan(_) => "*tikvpb.BatchCommandsResponse_Response_RawScan",
+        BatchRespCmd::RawDeleteRange(_) => "*tikvpb.BatchCommandsResponse_Response_RawDeleteRange",
+        BatchRespCmd::RawBatchScan(_) => "*tikvpb.BatchCommandsResponse_Response_RawBatchScan",
+        BatchRespCmd::Coprocessor(_) => "*tikvpb.BatchCommandsResponse_Response_Coprocessor",
+        BatchRespCmd::PessimisticLock(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_PessimisticLock"
+        }
+        BatchRespCmd::PessimisticRollback(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_PessimisticRollback"
+        }
+        BatchRespCmd::CheckTxnStatus(_) => "*tikvpb.BatchCommandsResponse_Response_CheckTxnStatus",
+        BatchRespCmd::TxnHeartBeat(_) => "*tikvpb.BatchCommandsResponse_Response_TxnHeartBeat",
+        BatchRespCmd::CheckSecondaryLocks(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_CheckSecondaryLocks"
+        }
+        BatchRespCmd::RawCoprocessor(_) => "*tikvpb.BatchCommandsResponse_Response_RawCoprocessor",
+        BatchRespCmd::FlashbackToVersion(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_FlashbackToVersion"
+        }
+        BatchRespCmd::PrepareFlashbackToVersion(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_PrepareFlashbackToVersion"
+        }
+        BatchRespCmd::Flush(_) => "*tikvpb.BatchCommandsResponse_Response_Flush",
+        BatchRespCmd::BufferBatchGet(_) => "*tikvpb.BatchCommandsResponse_Response_BufferBatchGet",
+        BatchRespCmd::GetHealthFeedback(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_GetHealthFeedback"
+        }
+        BatchRespCmd::BroadcastTxnStatus(_) => {
+            "*tikvpb.BatchCommandsResponse_Response_BroadcastTxnStatus"
+        }
+        BatchRespCmd::Empty(_) => "*tikvpb.BatchCommandsResponse_Response_Empty",
+    }
+}
+
+tokio::task_local! {
+    static BATCH_RECEIVE: Cell<Option<(&'static str, usize)>>;
+}
+
+/// Runs `fut` with a per-attempt task-local slot that captures `(go_resp_type, batch_len)` if the
+/// underlying `KvRpcClient::dispatch` was served over `BatchCommands`. Only entered when an
+/// [`RpcTraceObserver`] is attached, keeping the untraced path zero-overhead.
+pub(crate) async fn capture_batch_receive<F: Future>(
+    fut: F,
+) -> (F::Output, Option<(&'static str, usize)>) {
+    BATCH_RECEIVE
+        .scope(Cell::new(None), async {
+            let out = fut.await;
+            let info = BATCH_RECEIVE.with(Cell::get);
+            (out, info)
+        })
+        .await
+}
+
+/// Records the `BatchCommands` response type and total batch length into the active
+/// [`capture_batch_receive`] slot, if any. No-op (single TLS check) when no trace observer is
+/// active.
+pub(crate) fn record_batch_receive_cmd(cmd: &BatchRespCmd, batch_len: usize) {
+    let _ = BATCH_RECEIVE.try_with(|slot| {
+        slot.set(Some((batch_resp_go_type(cmd), batch_len)));
+    });
+}
 
 /// Atomic counters matching `client-go` `util.ExecDetails` (`util/execdetails.go:365-368`).
 ///
@@ -615,5 +870,90 @@ mod tests {
         let td = stats.time_detail();
         assert_eq!(td.process_time, 100 + 200 + 300 + 400 + 500 + 600);
         assert_eq!(td.wait_time, td.process_time * 2);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_trace_helpers_cmd_type_exec_details_and_batch_capture() {
+        use crate::proto::errorpb;
+
+        assert_eq!(cmd_type_from_label("kv_get"), "Get");
+        assert_eq!(cmd_type_from_label("kv_batch_get"), "BatchGet");
+        assert_eq!(cmd_type_from_label("kv_scan"), "Scan");
+        assert_eq!(cmd_type_from_label("coprocessor"), "Cop");
+        assert_eq!(cmd_type_from_label("kv_gc"), "GC");
+        assert_eq!(
+            cmd_type_from_label("kv_check_secondary_locks_request"),
+            "CheckSecondaryLocks"
+        );
+        assert_eq!(cmd_type_from_label("custom_unknown"), "custom_unknown");
+
+        // extract_exec_details_v2 mirrors client-go `buildSpanInfoFromResp` in `defer`:
+        // extracts ExecDetailsV2 even when region_error or key_error is present.
+        let details = kvrpcpb::ExecDetailsV2 {
+            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                process_wall_time_ns: 123,
+                wait_wall_time_ns: 45,
+                ..Default::default()
+            }),
+            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                processed_versions: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let get_with_region_err = kvrpcpb::GetResponse {
+            region_error: Some(errorpb::Error::default()),
+            exec_details_v2: Some(details.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_exec_details_v2(&get_with_region_err),
+            Some(details.clone())
+        );
+
+        let cop_resp = coprocessor::Response {
+            exec_details_v2: Some(details.clone()),
+            ..Default::default()
+        };
+        assert_eq!(extract_exec_details_v2(&cop_resp), Some(details));
+        assert_eq!(
+            extract_exec_details_v2(&kvrpcpb::ScanResponse::default()),
+            None
+        );
+
+        // Exact Go `%T` wrapper names from `client_batch.go:1084`.
+        assert_eq!(
+            batch_resp_go_type(&BatchRespCmd::Get(Default::default())),
+            "*tikvpb.BatchCommandsResponse_Response_Get"
+        );
+        assert_eq!(
+            batch_resp_go_type(&BatchRespCmd::BatchGet(Default::default())),
+            "*tikvpb.BatchCommandsResponse_Response_BatchGet"
+        );
+        assert_eq!(
+            batch_resp_go_type(&BatchRespCmd::Scan(Default::default())),
+            "*tikvpb.BatchCommandsResponse_Response_Scan"
+        );
+        assert_eq!(
+            batch_resp_go_type(&BatchRespCmd::Coprocessor(Default::default())),
+            "*tikvpb.BatchCommandsResponse_Response_Coprocessor"
+        );
+        assert_eq!(
+            batch_resp_go_type(&BatchRespCmd::Gc(Default::default())),
+            "*tikvpb.BatchCommandsResponse_Response_GC"
+        );
+
+        // Outside capture_batch_receive, record_batch_receive_cmd is a no-op.
+        record_batch_receive_cmd(&BatchRespCmd::Get(Default::default()), 3);
+        let (out, captured) = capture_batch_receive(async {
+            record_batch_receive_cmd(&BatchRespCmd::Coprocessor(Default::default()), 4);
+            42
+        })
+        .await;
+        assert_eq!(out, 42);
+        assert_eq!(
+            captured,
+            Some(("*tikvpb.BatchCommandsResponse_Response_Coprocessor", 4))
+        );
     }
 }

@@ -126,6 +126,9 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     /// Optional per-attempt RPC target address observer (`client-go` `interceptor.RPCInterceptor`).
     rpc_target_observer: Option<crate::RpcTargetObserver>,
+    /// Optional per-attempt RPC trace observer (`client-go` OpenTracing RPC span +
+    /// `buildSpanInfoFromResp` + `batchRecvLoop` receive event).
+    rpc_trace_observer: Option<crate::RpcTraceObserver>,
 }
 
 impl<PdC: PdClient> Transaction<PdC> {
@@ -177,6 +180,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             schema_validator: None,
             runtime_stats: None,
             rpc_target_observer: None,
+            rpc_trace_observer: None,
         }
     }
 
@@ -233,6 +237,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let runtime_stats = self.runtime_stats.clone();
         let rpc_target_observer = self.rpc_target_observer.clone();
+        let rpc_trace_observer = self.rpc_trace_observer.clone();
 
         // client-go `KVSnapshot.get` (txnsnapshot/snapshot.go:786): ForRead through the
         // snapshot's `ClientHelper`.
@@ -249,6 +254,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     read_ctx,
                     runtime_stats,
                     rpc_target_observer,
+                    rpc_trace_observer,
                 )
             })
             .await
@@ -383,6 +389,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let runtime_stats = self.runtime_stats.clone();
         let rpc_target_observer = self.rpc_target_observer.clone();
+        let rpc_trace_observer = self.rpc_trace_observer.clone();
 
         // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
         // through the snapshot's `ClientHelper`.
@@ -401,6 +408,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     .stale_read(read_ctx.stale_read, true)
                     .snapshot_runtime_stats(runtime_stats)
                     .rpc_target_observer(rpc_target_observer)
+                    .rpc_trace_observer(rpc_trace_observer)
                     // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
                     .resolve_lock_for_read(
                         timestamp,
@@ -580,7 +588,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(
             super::CopSender::new(self.rpc.clone(), self.keyspace, self.timestamp.clone())?
                 .with_replica_read(self.options.replica_read.clone())
-                .with_rpc_target_observer(self.rpc_target_observer.clone()),
+                .with_rpc_target_observer(self.rpc_target_observer.clone())
+                .with_rpc_trace_observer(self.rpc_trace_observer.clone()),
         )
     }
 
@@ -837,6 +846,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.start_instant,
             self.schema_validator.clone(),
             self.rpc_target_observer.clone(),
+            self.rpc_trace_observer.clone(),
         )
         .commit()
         .await;
@@ -917,6 +927,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.start_instant,
             None,
             self.rpc_target_observer.clone(),
+            self.rpc_trace_observer.clone(),
         )
         .rollback(prewritten)
         .await;
@@ -982,6 +993,17 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.rpc_target_observer.as_ref()
     }
 
+    /// Attach or clear an opt-in per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver)
+    /// invoked with [`RpcTraceEvent`](crate::RpcTraceEvent) after each RPC attempt completes.
+    pub fn set_rpc_trace_observer(&mut self, observer: Option<crate::RpcTraceObserver>) {
+        self.rpc_trace_observer = observer;
+    }
+
+    /// Return the currently attached [`RpcTraceObserver`](crate::RpcTraceObserver), if any.
+    pub fn rpc_trace_observer(&self) -> Option<&crate::RpcTraceObserver> {
+        self.rpc_trace_observer.as_ref()
+    }
+
     // go: client-go transaction.sendTxnHeartBeat L3
     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
     ///
@@ -1028,6 +1050,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let keyspace = self.keyspace;
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let rpc_target_observer = self.rpc_target_observer.clone();
+        let rpc_trace_observer = self.rpc_trace_observer.clone();
         let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 
         self.buffer
@@ -1048,6 +1071,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     let plan = PlanBuilder::new(rpc, keyspace, request)
                         .replica_read(read_ctx.replica_read.clone())
                         .rpc_target_observer(rpc_target_observer)
+                        .rpc_trace_observer(rpc_trace_observer)
                         .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
                         .lock_region_backoff(retry_options.region_backoff.clone())
                         .retry_multi_region(retry_options.region_backoff)
@@ -1311,6 +1335,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         request.is_first_lock = is_first_lock;
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
             .rpc_target_observer(self.rpc_target_observer.clone())
+            .rpc_trace_observer(self.rpc_trace_observer.clone())
             .resolve_lock_for_pessimistic_lock(
                 self.timestamp.clone(),
                 self.options.retry_options.lock_backoff.clone(),
@@ -1355,6 +1380,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         // Skip ResolveLocks and ignore PessimisticRollbackResponse.errors (`pessimistic.go:650-663`).
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
             .rpc_target_observer(self.rpc_target_observer.clone())
+            .rpc_trace_observer(self.rpc_trace_observer.clone())
             .retry_multi_region(self.options.retry_options.region_backoff.clone())
             .plan();
         plan.execute().await?;
@@ -1593,6 +1619,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
     read_ctx: OwnedReadContext,
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
+    rpc_trace_observer: Option<crate::RpcTraceObserver>,
 ) -> Result<Option<Value>> {
     if timestamp.version() == u64::MAX {
         return get_at_max_ts(
@@ -1605,6 +1632,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
             read_ctx,
             runtime_stats,
             rpc_target_observer,
+            rpc_trace_observer,
         )
         .await;
     }
@@ -1618,6 +1646,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         .stale_read(read_ctx.stale_read, false)
         .snapshot_runtime_stats(runtime_stats)
         .rpc_target_observer(rpc_target_observer)
+        .rpc_trace_observer(rpc_trace_observer)
         // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
         .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
         // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
@@ -1643,6 +1672,7 @@ async fn get_at_max_ts<PdC: PdClient>(
     mut read_ctx: OwnedReadContext,
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
+    rpc_trace_observer: Option<crate::RpcTraceObserver>,
 ) -> Result<Option<Value>> {
     let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
     let mut first_lock: Option<u64> = None;
@@ -1664,6 +1694,7 @@ async fn get_at_max_ts<PdC: PdClient>(
             .replica_read(read_ctx.replica_read.clone())
             .snapshot_runtime_stats(runtime_stats.clone())
             .rpc_target_observer(rpc_target_observer.clone())
+            .rpc_trace_observer(rpc_trace_observer.clone())
             .resolve_lock(
                 Timestamp::from_version(u64::MAX),
                 Backoff::no_backoff(),
@@ -1695,6 +1726,7 @@ async fn get_at_max_ts<PdC: PdClient>(
             true,
             retry_options.region_backoff.clone(),
             rpc_target_observer.clone(),
+            rpc_trace_observer.clone(),
         )
         .await?;
         hints.record(u64::MAX, &outcome);
@@ -2183,6 +2215,7 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     start_instant: Instant,
     schema_validator: Option<SchemaValidator>,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
+    rpc_trace_observer: Option<crate::RpcTraceObserver>,
 }
 
 /// Default async-commit / 1PC safe window (2 seconds), matching `client-go`'s
@@ -2488,6 +2521,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let builder = if matches!(self.options.kind, TransactionKind::Optimistic) {
             PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
                 .rpc_target_observer(self.rpc_target_observer.clone())
+                .rpc_trace_observer(self.rpc_trace_observer.clone())
                 .resolve_lock_for_optimistic_prewrite(
                     self.start_version.clone(),
                     self.options.retry_options.lock_backoff.clone(),
@@ -2496,6 +2530,7 @@ impl<PdC: PdClient> Committer<PdC> {
         } else {
             PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
                 .rpc_target_observer(self.rpc_target_observer.clone())
+                .rpc_trace_observer(self.rpc_trace_observer.clone())
                 .resolve_lock_for_pessimistic_prewrite(
                     self.start_version.clone(),
                     self.options.retry_options.lock_backoff.clone(),
@@ -2582,6 +2617,7 @@ impl<PdC: PdClient> Committer<PdC> {
         );
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
             .rpc_target_observer(self.rpc_target_observer.clone())
+            .rpc_trace_observer(self.rpc_trace_observer.clone())
             .resolve_lock(
                 self.start_version.clone(),
                 self.options.retry_options.lock_backoff.clone(),
@@ -2784,6 +2820,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let rpc = self.rpc;
         let keyspace = self.keyspace;
         let rpc_target_observer = self.rpc_target_observer;
+        let rpc_trace_observer = self.rpc_trace_observer;
         match self.options.kind {
             TransactionKind::Pessimistic(for_update_ts) if !prewritten => {
                 // go: client-go transaction.KVTxn.rollbackPessimisticLocks L2
@@ -2799,6 +2836,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
                 let plan = PlanBuilder::new(rpc, keyspace, req)
                     .rpc_target_observer(rpc_target_observer)
+                    .rpc_trace_observer(rpc_trace_observer)
                     .retry_multi_region(region_backoff)
                     .plan();
                 plan.execute().await?;
@@ -7634,5 +7672,431 @@ mod tests {
         observed.lock().unwrap().clear();
         pess.rollback().await.unwrap();
         assert_eq!(*observed.lock().unwrap(), vec!["10.0.0.1:20160".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_trace_observer_kv_multi_region_scan_error_and_isolation() {
+        use crate::proto::{errorpb, metapb};
+        use crate::Error;
+        use std::sync::atomic::AtomicBool;
+
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let get_attempts_hook = Arc::clone(&get_attempts);
+        let fail_get = Arc::new(AtomicBool::new(false));
+        let fail_get_hook = Arc::clone(&fail_get);
+        let client = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if req.is::<kvrpcpb::GetRequest>() {
+                if fail_get_hook.load(Ordering::SeqCst) {
+                    return Err(Error::StringError("get-transport-fail".to_owned()));
+                }
+                let n = get_attempts_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // RegionError response still exposes ExecDetailsV2 to RpcTraceObserver.
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        region_error: Some(errorpb::Error {
+                            not_leader: Some(errorpb::NotLeader {
+                                region_id: 1,
+                                leader: Some(metapb::Peer {
+                                    id: 2,
+                                    store_id: 2,
+                                    ..Default::default()
+                                }),
+                            }),
+                            ..Default::default()
+                        }),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: 111,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"val".to_vec(),
+                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                            process_wall_time_ns: 222,
+                            wait_wall_time_ns: 33,
+                            ..Default::default()
+                        }),
+                        scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                            processed_versions: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                let region_id = bg.context.as_ref().map_or(0, |c| c.region_id);
+                return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    pairs: bg
+                        .keys
+                        .iter()
+                        .map(|k| kvrpcpb::KvPair {
+                            key: k.clone(),
+                            value: b"ok".to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                            process_wall_time_ns: region_id * 1000,
+                            ..Default::default()
+                        }),
+                        scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                            processed_versions: region_id,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::ScanRequest>() {
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: vec![1],
+                        value: b"v1".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected RPC in test_rpc_trace_observer_kv_multi_region_scan_error_and_isolation");
+        });
+
+        let client_for_store = client.clone();
+        let store_seq = Arc::new(AtomicUsize::new(0));
+        let store_seq_hook = Arc::clone(&store_seq);
+        let pd = Arc::new(
+            MockPdClient::new(client)
+                .with_update_leader_hook(|_, _| Ok(()))
+                .with_map_region_to_store_hook(move |region| {
+                    let id = region.id();
+                    let addr = if id == 1 {
+                        let n = store_seq_hook.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            "10.0.0.1:20160".to_owned()
+                        } else {
+                            "10.0.0.2:20160".to_owned()
+                        }
+                    } else {
+                        format!("10.0.0.{}:20160", id + 1)
+                    };
+                    Ok(
+                        crate::store::RegionStore::new(region, Arc::new(client_for_store.clone()))
+                            .with_store(Arc::new(metapb::Store {
+                                id,
+                                address: addr,
+                                ..Default::default()
+                            })),
+                    )
+                }),
+        );
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<crate::RpcTraceEvent>::new()));
+        let events_hook = Arc::clone(&events);
+        let observer = crate::RpcTraceObserver::new(move |ev: &crate::RpcTraceEvent| {
+            events_hook.lock().unwrap().push(ev.clone());
+        });
+
+        let opts = TransactionOptions::new_optimistic()
+            .retry_options(crate::RetryOptions::default_optimistic())
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(super::CheckLevel::None);
+
+        // 1. Single-region Get with NotLeader retry emits two Get events with distinct stores
+        //    and ExecDetailsV2 payloads (including on the RegionError attempt).
+        let mut txn = Transaction::new(
+            Timestamp::from_version(10),
+            Arc::clone(&pd),
+            opts.clone(),
+            Keyspace::Disable,
+        );
+        assert!(txn.rpc_trace_observer().is_none());
+        txn.set_rpc_trace_observer(Some(observer.clone()));
+        assert_eq!(txn.rpc_trace_observer(), Some(&observer));
+        assert_eq!(
+            txn.cop_sender().unwrap().rpc_trace_observer(),
+            Some(&observer)
+        );
+
+        assert_eq!(txn.get(vec![1]).await.unwrap(), Some(b"val".to_vec()));
+        let get_evs = events.lock().unwrap().clone();
+        assert_eq!(get_evs.len(), 2);
+        assert_eq!(get_evs[0].region_id, 1);
+        assert_eq!(get_evs[0].store_addr, "10.0.0.1:20160");
+        assert_eq!(get_evs[0].cmd_type, "Get");
+        assert_eq!(get_evs[0].batch_receive, None);
+        assert_eq!(
+            get_evs[0]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.time_detail_v2.as_ref())
+                .map(|t| t.process_wall_time_ns),
+            Some(111)
+        );
+        assert_eq!(get_evs[1].region_id, 1);
+        assert_eq!(get_evs[1].store_addr, "10.0.0.2:20160");
+        assert_eq!(get_evs[1].cmd_type, "Get");
+        assert_eq!(
+            get_evs[1]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.time_detail_v2.as_ref())
+                .map(|t| t.process_wall_time_ns),
+            Some(222)
+        );
+        assert_eq!(
+            get_evs[1]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.scan_detail_v2.as_ref())
+                .map(|s| s.processed_versions),
+            Some(1)
+        );
+
+        // 2. Multi-region BatchGet emits one independent event per region shard.
+        events.lock().unwrap().clear();
+        let pairs: Vec<_> = txn
+            .batch_get(vec![vec![2], vec![20]])
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(pairs.len(), 2);
+        let mut bg_evs = events.lock().unwrap().clone();
+        bg_evs.sort_by_key(|e| e.region_id);
+        assert_eq!(bg_evs.len(), 2);
+        assert_eq!(bg_evs[0].region_id, 1);
+        assert_eq!(bg_evs[0].store_addr, "10.0.0.2:20160");
+        assert_eq!(bg_evs[0].cmd_type, "BatchGet");
+        assert_eq!(
+            bg_evs[0]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.time_detail_v2.as_ref())
+                .map(|t| t.process_wall_time_ns),
+            Some(1000)
+        );
+        assert_eq!(bg_evs[1].region_id, 2);
+        assert_eq!(bg_evs[1].store_addr, "10.0.0.3:20160");
+        assert_eq!(bg_evs[1].cmd_type, "BatchGet");
+        assert_eq!(
+            bg_evs[1]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.time_detail_v2.as_ref())
+                .map(|t| t.process_wall_time_ns),
+            Some(2000)
+        );
+
+        // 3. KVScanner emits Scan event.
+        events.lock().unwrap().clear();
+        let mut scanner =
+            txn.owned_scanner((vec![1]..vec![5]).into(), crate::ScanOptions::default());
+        scanner.next().await.unwrap();
+        assert!(scanner.is_valid());
+        let scan_evs = events.lock().unwrap().clone();
+        assert_eq!(scan_evs.len(), 1);
+        assert_eq!(scan_evs[0].region_id, 1);
+        assert_eq!(scan_evs[0].cmd_type, "Scan");
+        assert_eq!(scan_evs[0].exec_details_v2, None);
+
+        // 4. Transport error still fires an event with exec_details_v2 == None.
+        events.lock().unwrap().clear();
+        fail_get.store(true, Ordering::SeqCst);
+        let err = txn.get(vec![3]).await.unwrap_err();
+        assert!(format!("{err:?}").contains("get-transport-fail"));
+        let err_evs = events.lock().unwrap().clone();
+        assert_eq!(err_evs.len(), 1);
+        assert_eq!(err_evs[0].region_id, 1);
+        assert_eq!(err_evs[0].cmd_type, "Get");
+        assert_eq!(err_evs[0].exec_details_v2, None);
+
+        // 5. Clearing observer isolates subsequent reads.
+        fail_get.store(false, Ordering::SeqCst);
+        events.lock().unwrap().clear();
+        txn.set_rpc_trace_observer(None);
+        assert!(txn.rpc_trace_observer().is_none());
+        assert_eq!(txn.get(vec![4]).await.unwrap(), Some(b"val".to_vec()));
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_rpc_trace_observer_lock_resolution_and_excludes_background_cleanup() {
+        use crate::proto::metapb;
+        use std::sync::atomic::AtomicBool;
+
+        let fail_prewrite = Arc::new(AtomicBool::new(false));
+        let fail_prewrite_hook = Arc::clone(&fail_prewrite);
+        let commit_secondary_calls = Arc::new(AtomicUsize::new(0));
+        let commit_secondary_hook = Arc::clone(&commit_secondary_calls);
+        let batch_rollback_calls = Arc::new(AtomicUsize::new(0));
+        let batch_rollback_hook = Arc::clone(&batch_rollback_calls);
+        let resolve_lock_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_lock_hook = Arc::clone(&resolve_lock_calls);
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls_hook = Arc::clone(&get_calls);
+
+        let client = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if req.is::<kvrpcpb::GetRequest>() {
+                if get_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        error: Some(kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                primary_lock: vec![20],
+                                lock_version: 5,
+                                key: vec![1],
+                                lock_ttl: 0,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    value: b"unlocked".to_vec(),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    commit_version: 8,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::ResolveLockRequest>() {
+                resolve_lock_hook.fetch_add(1, Ordering::SeqCst);
+                return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::PrewriteRequest>() {
+                if fail_prewrite_hook.load(Ordering::SeqCst) {
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        errors: vec![kvrpcpb::KeyError {
+                            conflict: Some(kvrpcpb::WriteConflict::default()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::PrewriteResponse::default()) as Box<dyn Any>);
+            }
+            if let Some(commit) = req.downcast_ref::<kvrpcpb::CommitRequest>() {
+                if commit.keys.iter().any(|k| k == &vec![20]) {
+                    commit_secondary_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                return Ok(Box::new(kvrpcpb::CommitResponse::default()) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::BatchRollbackRequest>() {
+                batch_rollback_hook.fetch_add(1, Ordering::SeqCst);
+                return Ok(Box::new(kvrpcpb::BatchRollbackResponse::default()) as Box<dyn Any>);
+            }
+            panic!("unexpected RPC in test_rpc_trace_observer_lock_resolution_and_excludes_background_cleanup");
+        });
+
+        let client_for_store = client.clone();
+        let pd = Arc::new(
+            MockPdClient::new(client).with_map_region_to_store_hook(move |region| {
+                let id = region.id();
+                Ok(
+                    crate::store::RegionStore::new(region, Arc::new(client_for_store.clone()))
+                        .with_store(Arc::new(metapb::Store {
+                            id,
+                            address: format!("10.0.0.{id}:20160"),
+                            ..Default::default()
+                        })),
+                )
+            }),
+        );
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<crate::RpcTraceEvent>::new()));
+        let events_hook = Arc::clone(&events);
+        let observer = crate::RpcTraceObserver::new(move |ev: &crate::RpcTraceEvent| {
+            events_hook.lock().unwrap().push(ev.clone());
+        });
+
+        let opts = TransactionOptions::new_optimistic()
+            .retry_options(crate::RetryOptions::default_optimistic())
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(super::CheckLevel::None);
+
+        // 1. Read encountering a lock traces synchronous Get -> CheckTxnStatus -> Get while
+        //    detached background ResolveLock cleanup is NOT traced.
+        let mut read_txn = Transaction::new(
+            Timestamp::from_version(10),
+            Arc::clone(&pd),
+            opts.clone(),
+            Keyspace::Disable,
+        );
+        read_txn.set_rpc_trace_observer(Some(observer.clone()));
+        assert_eq!(
+            read_txn.get(vec![1]).await.unwrap(),
+            Some(b"unlocked".to_vec())
+        );
+        for _ in 0..100 {
+            if resolve_lock_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(resolve_lock_calls.load(Ordering::SeqCst) >= 1);
+        let cmds: Vec<(&'static str, u64, String)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.cmd_type, e.region_id, e.store_addr.clone()))
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                ("Get", 1, "10.0.0.1:20160".to_owned()),
+                ("CheckTxnStatus", 2, "10.0.0.2:20160".to_owned()),
+                ("Get", 1, "10.0.0.1:20160".to_owned()),
+            ]
+        );
+
+        // 2. Background secondary commit and background cleanup after failed prewrite are NOT traced.
+        events.lock().unwrap().clear();
+        let mut write_txn = Transaction::new(
+            Timestamp::from_version(20),
+            Arc::clone(&pd),
+            opts.clone(),
+            Keyspace::Disable,
+        );
+        write_txn.set_rpc_trace_observer(Some(observer.clone()));
+        write_txn.put(vec![1], b"p".to_vec()).await.unwrap();
+        write_txn.put(vec![20], b"s".to_vec()).await.unwrap();
+        write_txn.commit().await.unwrap();
+        events.lock().unwrap().clear();
+        for _ in 0..100 {
+            if commit_secondary_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(commit_secondary_calls.load(Ordering::SeqCst), 1);
+        assert!(events.lock().unwrap().is_empty());
+
+        fail_prewrite.store(true, Ordering::SeqCst);
+        let mut fail_txn =
+            Transaction::new(Timestamp::from_version(30), pd, opts, Keyspace::Disable);
+        fail_txn.set_rpc_trace_observer(Some(observer));
+        fail_txn.put(vec![1], b"p".to_vec()).await.unwrap();
+        assert!(fail_txn.commit().await.is_err());
+        events.lock().unwrap().clear();
+        for _ in 0..100 {
+            if batch_rollback_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(batch_rollback_calls.load(Ordering::SeqCst) >= 1);
+        assert!(events.lock().unwrap().is_empty());
     }
 }

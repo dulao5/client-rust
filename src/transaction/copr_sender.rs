@@ -147,6 +147,9 @@ pub struct CopSendOptions {
     /// Optional per-request override for [`RpcTargetObserver`](crate::RpcTargetObserver)
     /// (falls back to [`CopSender::rpc_target_observer`] when `None`).
     pub rpc_target_observer: Option<crate::RpcTargetObserver>,
+    /// Optional per-request override for [`RpcTraceObserver`](crate::RpcTraceObserver)
+    /// (falls back to [`CopSender::rpc_trace_observer`] when `None`).
+    pub rpc_trace_observer: Option<crate::RpcTraceObserver>,
 }
 
 impl CopSendOptions {
@@ -167,6 +170,14 @@ impl CopSendOptions {
     #[must_use]
     pub fn rpc_target_observer(mut self, observer: Option<crate::RpcTargetObserver>) -> Self {
         self.rpc_target_observer = observer;
+        self
+    }
+
+    /// Override the per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver) for this
+    /// coprocessor RPC.
+    #[must_use]
+    pub fn rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
+        self.rpc_trace_observer = observer;
         self
     }
 }
@@ -201,6 +212,7 @@ pub struct CopSender<PdC: PdClient = PdRpcClient> {
     lock_hints: ReadLockHints,
     replica_read: ReplicaRead,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
+    rpc_trace_observer: Option<crate::RpcTraceObserver>,
 }
 
 impl<PdC: PdClient> Clone for CopSender<PdC> {
@@ -212,6 +224,7 @@ impl<PdC: PdClient> Clone for CopSender<PdC> {
             lock_hints: self.lock_hints.clone(),
             replica_read: self.replica_read.clone(),
             rpc_target_observer: self.rpc_target_observer.clone(),
+            rpc_trace_observer: self.rpc_trace_observer.clone(),
         }
     }
 }
@@ -285,6 +298,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             lock_hints,
             replica_read: ReplicaRead::leader(),
             rpc_target_observer: None,
+            rpc_trace_observer: None,
         })
     }
 
@@ -311,6 +325,24 @@ impl<PdC: PdClient> CopSender<PdC> {
     /// Return the default [`RpcTargetObserver`](crate::RpcTargetObserver), if any.
     pub fn rpc_target_observer(&self) -> Option<&crate::RpcTargetObserver> {
         self.rpc_target_observer.as_ref()
+    }
+
+    /// Configure the default per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver) invoked
+    /// with [`RpcTraceEvent`](crate::RpcTraceEvent) after each coprocessor RPC attempt completes.
+    #[must_use]
+    pub fn with_rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
+        self.rpc_trace_observer = observer;
+        self
+    }
+
+    /// Update the default per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver).
+    pub fn set_rpc_trace_observer(&mut self, observer: Option<crate::RpcTraceObserver>) {
+        self.rpc_trace_observer = observer;
+    }
+
+    /// Return the default [`RpcTraceObserver`](crate::RpcTraceObserver), if any.
+    pub fn rpc_trace_observer(&self) -> Option<&crate::RpcTraceObserver> {
+        self.rpc_trace_observer.as_ref()
     }
 
     /// Update the default replica-read routing policy used by [`CopSender::send`].
@@ -593,6 +625,10 @@ impl<PdC: PdClient> CopSender<PdC> {
             .rpc_target_observer
             .as_ref()
             .or(self.rpc_target_observer.as_ref());
+        let rpc_trace_observer = options
+            .rpc_trace_observer
+            .as_ref()
+            .or(self.rpc_trace_observer.as_ref());
 
         loop {
             match self
@@ -608,6 +644,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     &mut send_times,
                     &mut request_source,
                     rpc_target_observer,
+                    rpc_trace_observer,
                 )
                 .await?
             {
@@ -634,6 +671,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         send_times: &mut usize,
         request_source: &mut RequestSourceState,
         rpc_target_observer: Option<&crate::RpcTargetObserver>,
+        rpc_trace_observer: Option<&crate::RpcTraceObserver>,
     ) -> Result<RoundOutcome> {
         let region = selector.region().clone();
         let followers_only = selector.begin_round();
@@ -708,7 +746,19 @@ impl<PdC: PdClient> CopSender<PdC> {
             }
             let stats = tikv_stats(rpc.label());
             let attempt_start = tokio::time::Instant::now();
-            let dispatched = region_store.client.dispatch(&rpc).await;
+            let (dispatched, trace_timing) = if rpc_trace_observer.is_some() {
+                let wall_start = std::time::SystemTime::now();
+                let (res, batch_receive) = crate::util::exec_details::capture_batch_receive(
+                    region_store.client.dispatch(&rpc),
+                )
+                .await;
+                (
+                    res,
+                    Some((wall_start, attempt_start.elapsed(), batch_receive)),
+                )
+            } else {
+                (region_store.client.dispatch(&rpc).await, None)
+            };
             *req = rpc.inner;
             let result: Result<coprocessor::Response> = stats.done(dispatched).map(|resp| {
                 *resp
@@ -716,6 +766,23 @@ impl<PdC: PdClient> CopSender<PdC> {
                     .expect("Downcast failed: request and response type mismatch")
             });
             selector.record_attempt_duration(attempt_start.elapsed());
+            if let (Some(observer), Some((start, duration, batch_receive))) =
+                (rpc_trace_observer, trace_timing)
+            {
+                let event = crate::RpcTraceEvent {
+                    region_id: ver_id.id,
+                    store_addr: region_store.store_address().to_owned(),
+                    cmd_type: "Cop",
+                    start,
+                    duration,
+                    exec_details_v2: result
+                        .as_ref()
+                        .ok()
+                        .and_then(|resp| resp.exec_details_v2.clone()),
+                    batch_receive,
+                };
+                observer.observe(&event);
+            }
 
             let mut resp = match result {
                 Ok(resp) => resp,
@@ -1239,6 +1306,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             false,
             bo.clone(),
             self.rpc_target_observer.clone(),
+            self.rpc_trace_observer.clone(),
         )
         .await?;
         self.lock_hints.record(self.timestamp.version(), &read);
@@ -5812,5 +5880,158 @@ mod tests {
             .map(|a| format!("10.0.0.{}:20160", a.store_id))
             .collect();
         assert_eq!(*override_observed.lock().unwrap(), expected_addrs2);
+    }
+
+    #[tokio::test]
+    async fn test_copr_sender_rpc_trace_observer_retry_override_and_error() {
+        let region = make_multi_region(21, vec![], vec![20], 1, &[41, 42, 43], 41);
+        let fail_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_all_hook = Arc::clone(&fail_all);
+        let (_mock_pd, _pd_client, base_sender, recorded) = setup_cached_sender(
+            vec![region.clone()],
+            Default::default(),
+            None,
+            move |attempt, _| {
+                if fail_all_hook.load(Ordering::SeqCst) {
+                    return Err(Error::StringError("cop-transport-error".to_owned()));
+                }
+                if attempt.store_id == 41 {
+                    Ok(Box::new(coprocessor::Response {
+                        data: b"leader-ok".to_vec(),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: 410,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }))
+                } else {
+                    Ok(Box::new(coprocessor::Response {
+                        region_error: Some(errorpb::Error {
+                            region_not_found: Some(errorpb::RegionNotFound { region_id: 21 }),
+                            ..Default::default()
+                        }),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: 420,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }))
+                }
+            },
+        );
+
+        let default_events = Arc::new(Mutex::new(Vec::<crate::RpcTraceEvent>::new()));
+        let default_hook = Arc::clone(&default_events);
+        let default_obs = crate::RpcTraceObserver::new(move |ev: &crate::RpcTraceEvent| {
+            default_hook.lock().unwrap().push(ev.clone());
+        });
+
+        let sender = base_sender
+            .with_replica_read(ReplicaRead::follower())
+            .with_rpc_trace_observer(Some(default_obs.clone()));
+        assert_eq!(sender.rpc_trace_observer(), Some(&default_obs));
+
+        let mut backoff = bo();
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+
+        // 1. Follower fails with RegionNotFound -> retries leader 41; observer receives BOTH
+        //    attempts with region_id, store_addr, cmd_type = "Cop", and ExecDetailsV2.
+        let res = sender
+            .send(
+                &mut backoff,
+                &region.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.resp.data, b"leader-ok");
+        let attempts = recorded.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2);
+        let events = default_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].region_id, 21);
+        assert_eq!(events[0].cmd_type, "Cop");
+        assert_eq!(
+            events[0].store_addr,
+            format!("10.0.0.{}:20160", attempts[0].store_id)
+        );
+        assert_eq!(
+            events[0]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.time_detail_v2.as_ref())
+                .map(|t| t.process_wall_time_ns),
+            Some(420)
+        );
+        assert_eq!(events[0].batch_receive, None);
+        assert_eq!(events[1].region_id, 21);
+        assert_eq!(events[1].cmd_type, "Cop");
+        assert_eq!(events[1].store_addr, "10.0.0.41:20160");
+        assert_eq!(
+            events[1]
+                .exec_details_v2
+                .as_ref()
+                .and_then(|d| d.time_detail_v2.as_ref())
+                .map(|t| t.process_wall_time_ns),
+            Some(410)
+        );
+
+        // 2. Per-request CopSendOptions override suppresses the sender-level observer.
+        default_events.lock().unwrap().clear();
+        recorded.lock().unwrap().clear();
+        let override_events = Arc::new(Mutex::new(Vec::<crate::RpcTraceEvent>::new()));
+        let override_hook = Arc::clone(&override_events);
+        let override_obs = crate::RpcTraceObserver::new(move |ev: &crate::RpcTraceEvent| {
+            override_hook.lock().unwrap().push(ev.clone());
+        });
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        sender
+            .send_with_options(
+                &mut backoff,
+                &region.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+                CopSendOptions::new().rpc_trace_observer(Some(override_obs)),
+            )
+            .await
+            .unwrap();
+        assert!(default_events.lock().unwrap().is_empty());
+        assert_eq!(override_events.lock().unwrap().len(), 2);
+
+        // 3. Transport error still fires RpcTraceEvent with exec_details_v2 == None.
+        default_events.lock().unwrap().clear();
+        fail_all.store(true, Ordering::SeqCst);
+        sender
+            .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
+            .await
+            .unwrap();
+        let err = sender
+            .send(
+                &mut backoff,
+                &region.ver_id(),
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("cop-transport-error"));
+        let err_events = default_events.lock().unwrap().clone();
+        assert_eq!(err_events.len(), 1);
+        assert_eq!(err_events[0].region_id, 21);
+        assert_eq!(err_events[0].cmd_type, "Cop");
+        assert_eq!(err_events[0].exec_details_v2, None);
     }
 }

@@ -95,6 +95,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         None
     }
 
+    /// Optional per-attempt RPC trace observer attached to the underlying `Dispatch` plan.
+    #[doc(hidden)]
+    fn rpc_trace_observer(&self) -> Option<crate::RpcTraceObserver> {
+        None
+    }
+
     /// Replica-read policy configured on this plan.
     #[doc(hidden)]
     fn replica_read(&self) -> ReplicaRead {
@@ -194,8 +200,14 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     /// Optional per-attempt RPC target address observer (`client-go` `interceptor.RPCInterceptor`).
     pub(crate) rpc_target_observer: Option<crate::RpcTargetObserver>,
-    /// Target store address captured in `apply_store` only when `rpc_target_observer` is `Some`.
+    /// Optional per-attempt RPC trace observer (`client-go` OpenTracing RPC span +
+    /// `buildSpanInfoFromResp` + `batchRecvLoop` receive event).
+    pub(crate) rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    /// Target store address captured in `apply_store` only when `rpc_target_observer` or
+    /// `rpc_trace_observer` is `Some`.
     pub(crate) target_addr: Option<String>,
+    /// Target region ID captured when targeting a region for [`Self::rpc_trace_observer`].
+    pub(crate) target_region_id: u64,
     /// The caller's `Context.request_source` and the first attempt's read type, kept across
     /// retries for [`patch_request_source`](crate::store::patch_request_source).
     pub(crate) request_source: crate::store::RequestSourceState,
@@ -421,6 +433,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         self.rpc_target_observer.clone()
     }
 
+    fn rpc_trace_observer(&self) -> Option<crate::RpcTraceObserver> {
+        self.rpc_trace_observer.clone()
+    }
+
     fn replica_read(&self) -> ReplicaRead {
         if !self.request.is_read_req() {
             return ReplicaRead::leader();
@@ -435,6 +451,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     }
 
     fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
+        self.target_region_id = region.region.id;
         self.request.set_target(region, peer, replica_read);
         // go: client-go locate.RegionRequestSender.SendReqCtx L2
         // `region_request.go:990-992`: patched once the target replica is known, after
@@ -475,6 +492,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             );
         }
         let stale_read = stale_read && active;
+        self.target_region_id = region.region.id;
         self.request.set_target(region, peer, replica_read);
         if stale_read {
             self.request.set_stale_read(true);
@@ -521,6 +539,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(peer.clone());
         let is_leader = crate::store::is_leader_peer(&region, &peer);
+        self.target_region_id = region.region.id;
         self.request.set_target(&region, &peer, !is_leader);
         // The request source is not patched here: the lock retry keeps the first attempt's
         // read type (a BatchGet re-patches it as a retry in `restart_batch_get`).
@@ -603,13 +622,38 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         if let (Some(observer), Some(addr)) = (&self.rpc_target_observer, &self.target_addr) {
             observer.observe(addr);
         }
-        let result = self
+        let kv_client = self
             .kv_client
             .as_ref()
-            .expect("Unreachable: kv_client has not been initialised in Dispatch")
-            .dispatch(request)
-            .await;
+            .expect("Unreachable: kv_client has not been initialised in Dispatch");
+        let (result, trace_timing) = if self.rpc_trace_observer.is_some() {
+            let wall_start = std::time::SystemTime::now();
+            let mono_start = std::time::Instant::now();
+            let (res, batch_receive) =
+                crate::util::exec_details::capture_batch_receive(kv_client.dispatch(request)).await;
+            (res, Some((wall_start, mono_start.elapsed(), batch_receive)))
+        } else {
+            (kv_client.dispatch(request).await, None)
+        };
         let result = stats.done(result);
+        if let (Some(observer), Some((start, duration, batch_receive))) =
+            (&self.rpc_trace_observer, trace_timing)
+        {
+            let exec_details_v2 = result
+                .as_ref()
+                .ok()
+                .and_then(|r| crate::util::exec_details::extract_exec_details_v2(r.as_ref()));
+            let event = crate::RpcTraceEvent {
+                region_id: self.target_region_id,
+                store_addr: self.target_addr.clone().unwrap_or_default(),
+                cmd_type: crate::util::exec_details::cmd_type_from_label(self.request.label()),
+                start,
+                duration,
+                exec_details_v2,
+                batch_receive,
+            };
+            observer.observe(&event);
+        }
         result.map(|r| {
             crate::metrics::snapshot_read_sli(r.as_ref());
             if let Some(runtime_stats) = &self.snapshot_runtime_stats {
@@ -626,6 +670,10 @@ impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
         debug_assert!(
             self.rpc_target_observer.is_none(),
             "StoreRequest does not carry a store address for RpcTargetObserver"
+        );
+        debug_assert!(
+            self.rpc_trace_observer.is_none(),
+            "StoreRequest does not carry a region/store address for RpcTraceObserver"
         );
         self.kv_client = Some(store.client.clone());
         self.request.apply_store(store);
@@ -2588,6 +2636,10 @@ macro_rules! forward_target_plan_methods {
             self.inner.rpc_target_observer()
         }
 
+        fn rpc_trace_observer(&self) -> Option<crate::RpcTraceObserver> {
+            self.inner.rpc_trace_observer()
+        }
+
         fn replica_read(&self) -> ReplicaRead {
             self.inner.replica_read()
         }
@@ -2833,6 +2885,7 @@ where
 
             let pd_client = self.pd_client.clone();
             let rpc_target_observer = self.inner.rpc_target_observer();
+            let rpc_trace_observer = self.inner.rpc_trace_observer();
             // go: client-go txnsnapshot.KVSnapshot.handleBatchGetLocks L2
             let found = match &self.read_hints {
                 // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
@@ -2846,6 +2899,7 @@ where
                         self.lite,
                         self.region_backoff.clone(),
                         rpc_target_observer,
+                        rpc_trace_observer,
                     )
                     .await?;
                     hints.record(self.timestamp.version(), &read);
@@ -2859,6 +2913,7 @@ where
                         self.keyspace,
                         self.region_backoff.clone(),
                         rpc_target_observer,
+                        rpc_trace_observer,
                     )
                     .await?
                 }

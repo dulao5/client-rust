@@ -75,7 +75,9 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 replica_read: ReplicaRead::leader(),
                 snapshot_runtime_stats: None,
                 rpc_target_observer: None,
+                rpc_trace_observer: None,
                 target_addr: None,
+                target_region_id: 0,
                 request_source: Default::default(),
                 stale_read: None,
             },
@@ -98,6 +100,13 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// with the target TiKV store address immediately before each RPC attempt.
     pub fn rpc_target_observer(mut self, observer: Option<crate::RpcTargetObserver>) -> Self {
         self.plan.rpc_target_observer = observer;
+        self
+    }
+
+    /// Attach an opt-in per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver) invoked with
+    /// [`RpcTraceEvent`](crate::RpcTraceEvent) after each RPC attempt completes.
+    pub fn rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
+        self.plan.rpc_trace_observer = observer;
         self
     }
 
@@ -473,7 +482,8 @@ impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
     ) -> PlanBuilder<PdC, Dispatch<R>, Targetted> {
         let replica_read = replica_read && self.plan.request.is_read_req();
         self.plan.request.set_target(region, peer, replica_read);
-        if self.plan.rpc_target_observer.is_some() {
+        self.plan.target_region_id = region.region.id;
+        if self.plan.rpc_target_observer.is_some() || self.plan.rpc_trace_observer.is_some() {
             self.plan.target_addr = Some(store.store_address().to_owned());
         }
         self.plan.kv_client = Some(store.client);
@@ -540,7 +550,8 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     pd_client: Arc<PdC>,
 ) -> Result<PlanBuilder<PdC, Dispatch<R>, Targetted>> {
     plan.request.set_leader(&store.region_with_leader)?;
-    if plan.rpc_target_observer.is_some() {
+    plan.target_region_id = store.region_with_leader.region.id;
+    if plan.rpc_target_observer.is_some() || plan.rpc_trace_observer.is_some() {
         plan.target_addr = Some(store.store_address().to_owned());
     }
     plan.kv_client = Some(store.client);
