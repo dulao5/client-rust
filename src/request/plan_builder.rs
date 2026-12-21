@@ -78,6 +78,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 rpc_trace_observer: None,
                 target_addr: None,
                 target_region_id: 0,
+                trace_send_seq: 0,
+                trace_attempt: 0,
                 request_source: Default::default(),
                 stale_read: None,
             },
@@ -107,6 +109,14 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// [`RpcTraceEvent`](crate::RpcTraceEvent) after each RPC attempt completes.
     pub fn rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
         self.plan.rpc_trace_observer = observer;
+        self
+    }
+
+    /// Pin the `(send_seq, attempt)` grouping coordinates for a single-region dispatch driven by
+    /// an external `SendReqCtx` loop (such as `KVScanner`).
+    pub(crate) fn rpc_trace_send(mut self, send_seq: u64, attempt: u32) -> Self {
+        self.plan.trace_send_seq = send_seq;
+        self.plan.trace_attempt = attempt;
         self
     }
 

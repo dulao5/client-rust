@@ -2429,8 +2429,13 @@ impl<PdC: PdClient> Committer<PdC> {
     }
 
     // go: client-go transaction.twoPhaseCommitter.cleanup L2
-    fn spawn_cleanup(self, prewritten: bool) {
+    fn spawn_cleanup(mut self, prewritten: bool) {
         fail_point!("commitFailedSkipCleanup", |_| {});
+        // client-go `twoPhaseCommitter.cleanup` runs every branch (including pessimistic
+        // rollback) on `c.store.Ctx()` (`2pc.go:1639`) — never intercepted or traced by the
+        // statement that spawned it.
+        self.rpc_target_observer = None;
+        self.rpc_trace_observer = None;
         let start_ts = self.start_version.version();
         tokio::spawn(async move {
             if let Err(err) = self.rollback(prewritten).await {
@@ -7538,6 +7543,8 @@ mod tests {
         let commit_secondary_hook = Arc::clone(&commit_secondary_calls);
         let batch_rollback_calls = Arc::new(AtomicUsize::new(0));
         let batch_rollback_hook = Arc::clone(&batch_rollback_calls);
+        let pessimistic_rollback_calls = Arc::new(AtomicUsize::new(0));
+        let pessimistic_rollback_hook = Arc::clone(&pessimistic_rollback_calls);
         let fail_prewrite = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_prewrite_hook = Arc::clone(&fail_prewrite);
 
@@ -7569,6 +7576,7 @@ mod tests {
                 return Ok(Box::new(kvrpcpb::PessimisticLockResponse::default()) as Box<dyn Any>);
             }
             if req.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                pessimistic_rollback_hook.fetch_add(1, Ordering::SeqCst);
                 return Ok(
                     Box::new(kvrpcpb::PessimisticRollbackResponse::default()) as Box<dyn Any>
                 );
@@ -7663,15 +7671,43 @@ mod tests {
             .drop_check(super::CheckLevel::None);
         let mut pess = Transaction::new(
             Timestamp::from_version(30),
-            pd,
-            pess_opts,
+            Arc::clone(&pd),
+            pess_opts.clone(),
             Keyspace::Disable,
         );
-        pess.set_rpc_target_observer(Some(observer));
+        pess.set_rpc_target_observer(Some(observer.clone()));
         pess.lock_keys(vec![vec![1]]).await.unwrap();
         observed.lock().unwrap().clear();
         pess.rollback().await.unwrap();
         assert_eq!(*observed.lock().unwrap(), vec!["10.0.0.1:20160".to_owned()]);
+
+        // 4. Pessimistic commit failing schema check spawns background PessimisticRollback via
+        //    `spawn_cleanup(false)` — must NOT observe background pessimistic cleanup.
+        let before_pess_rb = pessimistic_rollback_calls.load(Ordering::SeqCst);
+        let mut pess_fail = Transaction::new(
+            Timestamp::from_version(40),
+            pd,
+            pess_opts.try_one_pc(),
+            Keyspace::Disable,
+        );
+        pess_fail.set_rpc_target_observer(Some(observer));
+        pess_fail.lock_keys(vec![vec![1]]).await.unwrap();
+        pess_fail.put(vec![1], b"v".to_vec()).await.unwrap();
+        pess_fail.set_schema_validator(|_| {
+            Err(crate::Error::StringError(
+                "information schema is changed".to_owned(),
+            ))
+        });
+        observed.lock().unwrap().clear();
+        assert!(pess_fail.commit().await.is_err());
+        for _ in 0..100 {
+            if pessimistic_rollback_calls.load(Ordering::SeqCst) > before_pess_rb {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(pessimistic_rollback_calls.load(Ordering::SeqCst) > before_pess_rb);
+        assert!(observed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -7682,12 +7718,41 @@ mod tests {
 
         let get_attempts = Arc::new(AtomicUsize::new(0));
         let get_attempts_hook = Arc::clone(&get_attempts);
+        let epoch_not_match_once = Arc::new(AtomicBool::new(false));
+        let epoch_not_match_hook = Arc::clone(&epoch_not_match_once);
         let fail_get = Arc::new(AtomicBool::new(false));
         let fail_get_hook = Arc::clone(&fail_get);
         let client = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             if req.is::<kvrpcpb::GetRequest>() {
                 if fail_get_hook.load(Ordering::SeqCst) {
                     return Err(Error::StringError("get-transport-fail".to_owned()));
+                }
+                if epoch_not_match_hook.swap(false, Ordering::SeqCst) {
+                    // Simulate EpochNotMatch re-split where the reloaded region keeps the same
+                    // region_id = 1: must allocate a NEW send_seq with attempt = 0.
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        region_error: Some(errorpb::Error {
+                            epoch_not_match: Some(errorpb::EpochNotMatch {
+                                current_regions: vec![metapb::Region {
+                                    id: 1,
+                                    start_key: vec![],
+                                    end_key: vec![10],
+                                    region_epoch: Some(metapb::RegionEpoch {
+                                        conf_ver: 1,
+                                        version: 2,
+                                    }),
+                                    peers: vec![metapb::Peer {
+                                        id: 2,
+                                        store_id: 2,
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                }],
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
                 }
                 let n = get_attempts_hook.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
@@ -7829,6 +7894,11 @@ mod tests {
         assert_eq!(txn.get(vec![1]).await.unwrap(), Some(b"val".to_vec()));
         let get_evs = events.lock().unwrap().clone();
         assert_eq!(get_evs.len(), 2);
+        // NotLeader(Some(leader)) retry stays in the same SendReqCtx (same send_seq, attempt 0 -> 1).
+        assert_ne!(get_evs[0].send_seq, 0);
+        assert_eq!(get_evs[0].send_seq, get_evs[1].send_seq);
+        assert_eq!(get_evs[0].attempt, 0);
+        assert_eq!(get_evs[1].attempt, 1);
         assert_eq!(get_evs[0].region_id, 1);
         assert_eq!(get_evs[0].store_addr, "10.0.0.1:20160");
         assert_eq!(get_evs[0].cmd_type, "Get");
@@ -7872,6 +7942,11 @@ mod tests {
         let mut bg_evs = events.lock().unwrap().clone();
         bg_evs.sort_by_key(|e| e.region_id);
         assert_eq!(bg_evs.len(), 2);
+        assert_ne!(bg_evs[0].send_seq, 0);
+        assert_ne!(bg_evs[1].send_seq, 0);
+        assert_ne!(bg_evs[0].send_seq, bg_evs[1].send_seq);
+        assert_eq!(bg_evs[0].attempt, 0);
+        assert_eq!(bg_evs[1].attempt, 0);
         assert_eq!(bg_evs[0].region_id, 1);
         assert_eq!(bg_evs[0].store_addr, "10.0.0.2:20160");
         assert_eq!(bg_evs[0].cmd_type, "BatchGet");
@@ -7907,7 +7982,20 @@ mod tests {
         assert_eq!(scan_evs[0].cmd_type, "Scan");
         assert_eq!(scan_evs[0].exec_details_v2, None);
 
-        // 4. Transport error still fires an event with exec_details_v2 == None.
+        // 4. EpochNotMatch re-split keeping the SAME region_id = 1 starts a NEW send_seq
+        //    with attempt = 0 (distinguishable from in-loop NotLeader retries).
+        events.lock().unwrap().clear();
+        epoch_not_match_once.store(true, Ordering::SeqCst);
+        assert_eq!(txn.get(vec![5]).await.unwrap(), Some(b"val".to_vec()));
+        let resplit_evs = events.lock().unwrap().clone();
+        assert_eq!(resplit_evs.len(), 2);
+        assert_eq!(resplit_evs[0].region_id, 1);
+        assert_eq!(resplit_evs[1].region_id, 1);
+        assert_ne!(resplit_evs[0].send_seq, resplit_evs[1].send_seq);
+        assert_eq!(resplit_evs[0].attempt, 0);
+        assert_eq!(resplit_evs[1].attempt, 0);
+
+        // 5. Transport error still fires an event with exec_details_v2 == None.
         events.lock().unwrap().clear();
         fail_get.store(true, Ordering::SeqCst);
         let err = txn.get(vec![3]).await.unwrap_err();
@@ -7918,7 +8006,7 @@ mod tests {
         assert_eq!(err_evs[0].cmd_type, "Get");
         assert_eq!(err_evs[0].exec_details_v2, None);
 
-        // 5. Clearing observer isolates subsequent reads.
+        // 6. Clearing observer isolates subsequent reads.
         fail_get.store(false, Ordering::SeqCst);
         events.lock().unwrap().clear();
         txn.set_rpc_trace_observer(None);
@@ -7938,6 +8026,8 @@ mod tests {
         let commit_secondary_hook = Arc::clone(&commit_secondary_calls);
         let batch_rollback_calls = Arc::new(AtomicUsize::new(0));
         let batch_rollback_hook = Arc::clone(&batch_rollback_calls);
+        let pessimistic_rollback_calls = Arc::new(AtomicUsize::new(0));
+        let pessimistic_rollback_hook = Arc::clone(&pessimistic_rollback_calls);
         let resolve_lock_calls = Arc::new(AtomicUsize::new(0));
         let resolve_lock_hook = Arc::clone(&resolve_lock_calls);
         let get_calls = Arc::new(AtomicUsize::new(0));
@@ -7997,6 +8087,15 @@ mod tests {
                 batch_rollback_hook.fetch_add(1, Ordering::SeqCst);
                 return Ok(Box::new(kvrpcpb::BatchRollbackResponse::default()) as Box<dyn Any>);
             }
+            if req.is::<kvrpcpb::PessimisticLockRequest>() {
+                return Ok(Box::new(kvrpcpb::PessimisticLockResponse::default()) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                pessimistic_rollback_hook.fetch_add(1, Ordering::SeqCst);
+                return Ok(
+                    Box::new(kvrpcpb::PessimisticRollbackResponse::default()) as Box<dyn Any>
+                );
+            }
             panic!("unexpected RPC in test_rpc_trace_observer_lock_resolution_and_excludes_background_cleanup");
         });
 
@@ -8046,9 +8145,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(resolve_lock_calls.load(Ordering::SeqCst) >= 1);
-        let cmds: Vec<(&'static str, u64, String)> = events
-            .lock()
-            .unwrap()
+        let lock_evs = events.lock().unwrap().clone();
+        let cmds: Vec<(&'static str, u64, String)> = lock_evs
             .iter()
             .map(|e| (e.cmd_type, e.region_id, e.store_addr.clone()))
             .collect();
@@ -8060,6 +8158,10 @@ mod tests {
                 ("Get", 1, "10.0.0.1:20160".to_owned()),
             ]
         );
+        // Post-lock retry starts a new SendReqCtx (distinct send_seq, attempt == 0).
+        assert_ne!(lock_evs[0].send_seq, lock_evs[2].send_seq);
+        assert_eq!(lock_evs[0].attempt, 0);
+        assert_eq!(lock_evs[2].attempt, 0);
 
         // 2. Background secondary commit and background cleanup after failed prewrite are NOT traced.
         events.lock().unwrap().clear();
@@ -8084,9 +8186,13 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
 
         fail_prewrite.store(true, Ordering::SeqCst);
-        let mut fail_txn =
-            Transaction::new(Timestamp::from_version(30), pd, opts, Keyspace::Disable);
-        fail_txn.set_rpc_trace_observer(Some(observer));
+        let mut fail_txn = Transaction::new(
+            Timestamp::from_version(30),
+            Arc::clone(&pd),
+            opts,
+            Keyspace::Disable,
+        );
+        fail_txn.set_rpc_trace_observer(Some(observer.clone()));
         fail_txn.put(vec![1], b"p".to_vec()).await.unwrap();
         assert!(fail_txn.commit().await.is_err());
         events.lock().unwrap().clear();
@@ -8097,6 +8203,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(batch_rollback_calls.load(Ordering::SeqCst) >= 1);
+        assert!(events.lock().unwrap().is_empty());
+
+        // 3. Pessimistic commit failing schema check spawns background PessimisticRollback via
+        //    `spawn_cleanup(false)` — must NOT emit any trace events.
+        let pess_opts = TransactionOptions::new_pessimistic()
+            .try_one_pc()
+            .retry_options(crate::RetryOptions::none())
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(super::CheckLevel::None);
+        let mut pess_fail = Transaction::new(
+            Timestamp::from_version(40),
+            pd,
+            pess_opts,
+            Keyspace::Disable,
+        );
+        pess_fail.set_rpc_trace_observer(Some(observer));
+        pess_fail.lock_keys(vec![vec![1]]).await.unwrap();
+        pess_fail.put(vec![1], b"v".to_vec()).await.unwrap();
+        pess_fail.set_schema_validator(|_| {
+            Err(crate::Error::StringError(
+                "information schema is changed".to_owned(),
+            ))
+        });
+        events.lock().unwrap().clear();
+        assert!(pess_fail.commit().await.is_err());
+        for _ in 0..100 {
+            if pessimistic_rollback_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(pessimistic_rollback_calls.load(Ordering::SeqCst) >= 1);
         assert!(events.lock().unwrap().is_empty());
     }
 }

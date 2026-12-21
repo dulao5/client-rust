@@ -137,6 +137,8 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             rpc_trace_observer: self.rpc_trace_observer.clone(),
             target_addr: self.target_addr.clone(),
             target_region_id: self.target_region_id,
+            trace_send_seq: self.trace_send_seq,
+            trace_attempt: self.trace_attempt,
             request_source: self.request_source.clone(),
             stale_read: self.stale_read.as_ref().map(StaleRead::for_region),
         }

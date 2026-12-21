@@ -11,6 +11,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +67,15 @@ impl Eq for RpcTargetObserver {}
 // go: client-go client.RPCClient.sendRequest L3
 #[derive(Clone, Debug, PartialEq)]
 pub struct RpcTraceEvent {
+    /// Monotonic grouping ID identifying one `client-go` `RegionRequestSender.SendReqCtx` call:
+    /// in-loop retries (`NotLeader(hint)`, `ServerIsBusy`, `StaleCommand`, replica-read failover,
+    /// etc.) share the same `send_seq`, while each shard of a multi-region request and any outer
+    /// re-split/reload (`EpochNotMatch`, `RegionNotFound`, `NotLeader(None)`, post-lock retry)
+    /// receives a distinct `send_seq` even if `region_id` is unchanged.
+    pub send_seq: u64,
+    /// Zero-based attempt index within [`Self::send_seq`] (`0` for the first attempt, `1` for
+    /// the first in-loop retry, etc.).
+    pub attempt: u32,
     /// Target TiKV region ID (`Context.region_id` / `req.RegionId`).
     pub region_id: u64,
     /// Target TiKV store address (`host:port`).
@@ -87,6 +97,14 @@ pub struct RpcTraceEvent {
     /// `receive %T response with other %d batched requests from %s`). `None` for unary RPCs or
     /// transport errors before a batch response was received.
     pub batch_receive: Option<(&'static str, usize)>,
+}
+
+static NEXT_RPC_TRACE_SEND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a globally unique non-zero [`RpcTraceEvent::send_seq`] grouping key.
+/// Only called when an [`RpcTraceObserver`] is attached.
+pub(crate) fn next_rpc_trace_send_seq() -> u64 {
+    NEXT_RPC_TRACE_SEND_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Opt-in callback invoked with [`RpcTraceEvent`] after each KV or coprocessor RPC attempt
@@ -162,9 +180,9 @@ pub(crate) fn cmd_type_from_label(label: &'static str) -> &'static str {
         "raw_compare_and_swap" => "RawCompareAndSwap",
         "raw_coprocessor" => "RawCoprocessor",
         "store_safe_ts" => "StoreSafeTS",
-        "get_lock_wait_info" => "GetLockWaitInfo",
-        "get_ti_flash_system_table" => "TiFlashSystemTable",
-        other => other,
+        "get_lock_wait_info" => "LockWaitInfo",
+        "get_ti_flash_system_table" => "GetTiFlashSystemTable",
+        _ => "Unknown",
     }
 }
 
@@ -885,7 +903,12 @@ mod tests {
             cmd_type_from_label("kv_check_secondary_locks_request"),
             "CheckSecondaryLocks"
         );
-        assert_eq!(cmd_type_from_label("custom_unknown"), "custom_unknown");
+        assert_eq!(cmd_type_from_label("get_lock_wait_info"), "LockWaitInfo");
+        assert_eq!(
+            cmd_type_from_label("get_ti_flash_system_table"),
+            "GetTiFlashSystemTable"
+        );
+        assert_eq!(cmd_type_from_label("custom_unknown"), "Unknown");
 
         // extract_exec_details_v2 mirrors client-go `buildSpanInfoFromResp` in `defer`:
         // extracts ExecDetailsV2 even when region_error or key_error is present.

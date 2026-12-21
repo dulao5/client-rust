@@ -629,6 +629,11 @@ impl<PdC: PdClient> CopSender<PdC> {
             .rpc_trace_observer
             .as_ref()
             .or(self.rpc_trace_observer.as_ref());
+        let trace_send_seq = if rpc_trace_observer.is_some() {
+            crate::util::exec_details::next_rpc_trace_send_seq()
+        } else {
+            0
+        };
 
         loop {
             match self
@@ -645,6 +650,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     &mut request_source,
                     rpc_target_observer,
                     rpc_trace_observer,
+                    trace_send_seq,
                 )
                 .await?
             {
@@ -672,6 +678,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         request_source: &mut RequestSourceState,
         rpc_target_observer: Option<&crate::RpcTargetObserver>,
         rpc_trace_observer: Option<&crate::RpcTraceObserver>,
+        trace_send_seq: u64,
     ) -> Result<RoundOutcome> {
         let region = selector.region().clone();
         let followers_only = selector.begin_round();
@@ -770,6 +777,8 @@ impl<PdC: PdClient> CopSender<PdC> {
                 (rpc_trace_observer, trace_timing)
             {
                 let event = crate::RpcTraceEvent {
+                    send_seq: trace_send_seq,
+                    attempt: send_times.saturating_sub(1) as u32,
                     region_id: ver_id.id,
                     store_addr: region_store.store_address().to_owned(),
                     cmd_type: "Cop",
@@ -5959,6 +5968,10 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         let events = default_events.lock().unwrap().clone();
         assert_eq!(events.len(), 2);
+        assert_ne!(events[0].send_seq, 0);
+        assert_eq!(events[0].send_seq, events[1].send_seq);
+        assert_eq!(events[0].attempt, 0);
+        assert_eq!(events[1].attempt, 1);
         assert_eq!(events[0].region_id, 21);
         assert_eq!(events[0].cmd_type, "Cop");
         assert_eq!(
@@ -6009,7 +6022,12 @@ mod tests {
             .await
             .unwrap();
         assert!(default_events.lock().unwrap().is_empty());
-        assert_eq!(override_events.lock().unwrap().len(), 2);
+        let ov_evs = override_events.lock().unwrap().clone();
+        assert_eq!(ov_evs.len(), 2);
+        assert_ne!(ov_evs[0].send_seq, events[0].send_seq);
+        assert_eq!(ov_evs[0].send_seq, ov_evs[1].send_seq);
+        assert_eq!(ov_evs[0].attempt, 0);
+        assert_eq!(ov_evs[1].attempt, 1);
 
         // 3. Transport error still fires RpcTraceEvent with exec_details_v2 == None.
         default_events.lock().unwrap().clear();
@@ -6030,6 +6048,8 @@ mod tests {
         assert!(format!("{err:?}").contains("cop-transport-error"));
         let err_events = default_events.lock().unwrap().clone();
         assert_eq!(err_events.len(), 1);
+        assert_ne!(err_events[0].send_seq, ov_evs[0].send_seq);
+        assert_eq!(err_events[0].attempt, 0);
         assert_eq!(err_events[0].region_id, 21);
         assert_eq!(err_events[0].cmd_type, "Cop");
         assert_eq!(err_events[0].exec_details_v2, None);
