@@ -66,6 +66,58 @@ const SLOW_TSO_THRESHOLD: Duration = Duration::from_millis(30);
 
 type TimestampRequest = oneshot::Sender<Timestamp>;
 
+/// Shared shutdown state woken when the last `TimestampOracle` clone is dropped.
+struct OracleShutdown {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl OracleShutdown {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_closed(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// RAII guard held inside `TimestampOracle` via `Arc`. When the last `TimestampOracle` clone
+/// (including any in-flight `get_timestamp(self)` future) is dropped, `Drop` immediately wakes
+/// both `run_tso` and `TsoRequestStream` so background tasks and `Arc<Shared>` are released even
+/// if the old PD stream is silent or hung (client-rust#150).
+struct DropSignal {
+    shutdown: Arc<OracleShutdown>,
+    sending_future_waker: Arc<AtomicWaker>,
+}
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.shutdown.close();
+        self.sending_future_waker.wake();
+    }
+}
+
 /// The timestamp oracle (TSO) which provides monotonically increasing timestamps.
 #[derive(Clone)]
 pub(crate) struct TimestampOracle {
@@ -75,17 +127,57 @@ pub(crate) struct TimestampOracle {
     /// In the working thread, the `TimestampRequest`, which is actually a one channel sender,
     /// is used to send back the timestamp result.
     request_tx: mpsc::Sender<TimestampRequest>,
+    _drop_guard: Arc<DropSignal>,
 }
 
 impl TimestampOracle {
     pub(crate) fn new(cluster_id: u64, pd_client: &PdClient<Channel>) -> Result<TimestampOracle> {
         let pd_client = pd_client.clone();
         let (request_tx, request_rx) = mpsc::channel(MAX_PENDING_COUNT);
+        let (shared, drop_guard) = new_shared(request_rx);
 
         // Start a background thread to handle TSO requests and responses
-        tokio::spawn(run_tso(cluster_id, pd_client, request_rx));
+        tokio::spawn(run_tso(cluster_id, pd_client, shared));
 
-        Ok(TimestampOracle { request_tx })
+        Ok(TimestampOracle {
+            request_tx,
+            _drop_guard: drop_guard,
+        })
+    }
+
+    #[cfg(test)]
+    fn new_with_handles(
+        cluster_id: u64,
+        pd_client: &PdClient<Channel>,
+    ) -> (
+        TimestampOracle,
+        std::sync::Weak<Shared>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let pd_client = pd_client.clone();
+        let (request_tx, request_rx) = mpsc::channel(MAX_PENDING_COUNT);
+        let (shared, drop_guard) = new_shared(request_rx);
+        let weak = Arc::downgrade(&shared);
+        let handle = tokio::spawn(run_tso(cluster_id, pd_client, shared));
+        (
+            TimestampOracle {
+                request_tx,
+                _drop_guard: drop_guard,
+            },
+            weak,
+            handle,
+        )
+    }
+
+    #[cfg(test)]
+    fn from_channel_for_test(request_tx: mpsc::Sender<TimestampRequest>) -> TimestampOracle {
+        TimestampOracle {
+            request_tx,
+            _drop_guard: Arc::new(DropSignal {
+                shutdown: Arc::new(OracleShutdown::new()),
+                sending_future_waker: Arc::new(AtomicWaker::new()),
+            }),
+        }
     }
 
     /// Returns `true` if the background TSO stream task has terminated (e.g. after consecutive
@@ -169,10 +261,10 @@ struct Shared {
     /// When there are too many pending requests, the `send_request` future will refuse to fetch
     /// more requests from the bounded channel. This waker is used to wake up the sending future
     /// if the queue containing pending requests is no longer full.
-    sending_future_waker: AtomicWaker,
+    sending_future_waker: Arc<AtomicWaker>,
     generation: AtomicU64,
     /// Every `TimestampOracle` is gone: no request will come any more.
-    closed: AtomicBool,
+    shutdown: Arc<OracleShutdown>,
     /// Test hook: runs in `poll_next` between the first generation check and taking the
     /// `pending_requests` lock (the window of #17 review item 1).
     #[cfg(test)]
@@ -195,6 +287,7 @@ impl Shared {
         rx.close();
         while rx.try_recv().is_ok() {}
         self.retry.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.lock_pending().clear();
     }
 }
 
@@ -223,24 +316,39 @@ async fn wait_for_pending_deadline(shared: &Shared) {
     }
 }
 
-async fn run_tso(
-    cluster_id: u64,
-    mut pd_client: PdClient<Channel>,
-    request_rx: mpsc::Receiver<TimestampRequest>,
-) {
+fn new_shared(request_rx: mpsc::Receiver<TimestampRequest>) -> (Arc<Shared>, Arc<DropSignal>) {
+    let shutdown = Arc::new(OracleShutdown::new());
+    let sending_future_waker = Arc::new(AtomicWaker::new());
+    let drop_guard = Arc::new(DropSignal {
+        shutdown: Arc::clone(&shutdown),
+        sending_future_waker: Arc::clone(&sending_future_waker),
+    });
     let shared = Arc::new(Shared {
         request_rx: std::sync::Mutex::new(request_rx),
         retry: std::sync::Mutex::new(VecDeque::new()),
-        pending_requests: std::sync::Mutex::new(VecDeque::with_capacity(MAX_PENDING_COUNT)),
+        // Grow on demand instead of eagerly allocating 65536 slots (~10 MB per oracle);
+        // `pending_requests.len() < MAX_PENDING_COUNT` still enforces the cap (client-rust#150).
+        pending_requests: std::sync::Mutex::new(VecDeque::new()),
         pending_notify: Notify::new(),
-        sending_future_waker: AtomicWaker::new(),
+        sending_future_waker,
         generation: AtomicU64::new(0),
-        closed: AtomicBool::new(false),
+        shutdown,
         #[cfg(test)]
         before_lock: std::sync::Mutex::new(None),
     });
+    (shared, drop_guard)
+}
+
+async fn run_tso(cluster_id: u64, mut pd_client: PdClient<Channel>, shared: Arc<Shared>) {
     let mut failures = 0u32;
     loop {
+        if shared.shutdown.is_closed() {
+            shared.generation.fetch_add(1, Ordering::AcqRel);
+            shared.sending_future_waker.wake();
+            info!("TSO stream terminated: the oracle is dropped");
+            shared.close_requests();
+            return;
+        }
         let generation = shared.generation.load(Ordering::Acquire);
         let request_stream = TsoRequestStream {
             cluster_id,
@@ -249,6 +357,14 @@ async fn run_tso(
         };
         let mut answered = false;
         let open_res = tokio::select! {
+            biased;
+            _ = shared.shutdown.wait_closed() => {
+                shared.generation.fetch_add(1, Ordering::AcqRel);
+                shared.sending_future_waker.wake();
+                info!("TSO stream terminated: the oracle is dropped");
+                shared.close_requests();
+                return;
+            }
             res = pd_client.tso(request_stream) => Some(res),
             _ = wait_for_pending_deadline(&shared) => {
                 warn!(
@@ -262,22 +378,41 @@ async fn run_tso(
             Some(Ok(responses)) => {
                 let mut responses = responses.into_inner();
                 loop {
+                    if shared.shutdown.is_closed() {
+                        drop(responses);
+                        shared.generation.fetch_add(1, Ordering::AcqRel);
+                        shared.sending_future_waker.wake();
+                        info!("TSO stream terminated: the oracle is dropped");
+                        shared.close_requests();
+                        return;
+                    }
                     // The deadline of the oldest unanswered batch (TSO_BATCH_DEADLINE).
                     let oldest = shared.lock_pending().front().map(|g| g.sent);
                     let wait = oldest.map_or(TSO_BATCH_DEADLINE, |sent| {
                         TSO_BATCH_DEADLINE.saturating_sub(sent.elapsed())
                     });
-                    let next = match tokio::time::timeout(wait, responses.next()).await {
-                        Ok(next) => next,
-                        Err(_) if oldest.is_some() => {
-                            warn!(
-                                timeout:% = GoDuration(TSO_BATCH_DEADLINE);
-                                "TSO stream: no answer within deadline; reopening it"
-                            );
-                            break;
+                    let next = tokio::select! {
+                        biased;
+                        _ = shared.shutdown.wait_closed() => {
+                            drop(responses);
+                            shared.generation.fetch_add(1, Ordering::AcqRel);
+                            shared.sending_future_waker.wake();
+                            info!("TSO stream terminated: the oracle is dropped");
+                            shared.close_requests();
+                            return;
                         }
-                        // Nothing was pending: look again.
-                        Err(_) => continue,
+                        res = tokio::time::timeout(wait, responses.next()) => match res {
+                            Ok(next) => next,
+                            Err(_) if oldest.is_some() => {
+                                warn!(
+                                    timeout:% = GoDuration(TSO_BATCH_DEADLINE);
+                                    "TSO stream: no answer within deadline; reopening it"
+                                );
+                                break;
+                            }
+                            // Nothing was pending: look again.
+                            Err(_) => continue,
+                        },
                     };
                     match next {
                         Some(Ok(resp)) => {
@@ -308,6 +443,7 @@ async fn run_tso(
         // Retire this stream; what it sent and PD did not answer goes out again on the next
         // one. Sending a request twice is safe: PD only ever hands out larger timestamps.
         shared.generation.fetch_add(1, Ordering::AcqRel);
+        shared.sending_future_waker.wake();
         let unanswered: Vec<RequestGroup> = shared.lock_pending().drain(..).collect();
         {
             let mut retry = shared.retry.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,7 +452,8 @@ async fn run_tso(
                     retry.push_front(request);
                 }
             }
-            if shared.closed.load(Ordering::Acquire) && retry.is_empty() {
+            retry.retain(|tx| !tx.is_closed());
+            if shared.shutdown.is_closed() && retry.is_empty() {
                 drop(retry);
                 info!("TSO stream terminated: the oracle is dropped");
                 shared.close_requests();
@@ -339,7 +476,15 @@ async fn run_tso(
             .saturating_mul(1 << failures.min(10))
             .min(STREAM_RETRY_CAP);
         info!(backoff:% = GoDuration(backoff); "reopening the TSO stream");
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            biased;
+            _ = shared.shutdown.wait_closed() => {
+                info!("TSO stream terminated: the oracle is dropped");
+                shared.close_requests();
+                return;
+            }
+            _ = tokio::time::sleep(backoff) => {}
+        }
     }
 }
 
@@ -363,8 +508,10 @@ impl Stream for TsoRequestStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let shared = &this.shared;
-        if shared.generation.load(Ordering::Acquire) != this.generation {
-            // A newer stream replaced this one.
+        if shared.generation.load(Ordering::Acquire) != this.generation
+            || shared.shutdown.is_closed()
+        {
+            // A newer stream replaced this one, or every TimestampOracle clone was dropped.
             return Poll::Ready(None);
         }
 
@@ -401,7 +548,7 @@ impl Stream for TsoRequestStream {
                         requests.push(sender);
                     }
                     Poll::Ready(None) => {
-                        shared.closed.store(true, Ordering::Release);
+                        shared.shutdown.close();
                         if requests.is_empty() {
                             return Poll::Ready(None);
                         }
@@ -636,9 +783,9 @@ mod tests {
             retry: std::sync::Mutex::new(VecDeque::new()),
             pending_requests: std::sync::Mutex::new(VecDeque::new()),
             pending_notify: Notify::new(),
-            sending_future_waker: AtomicWaker::new(),
+            sending_future_waker: Arc::new(AtomicWaker::new()),
             generation: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
+            shutdown: Arc::new(OracleShutdown::new()),
             before_lock: std::sync::Mutex::new(None),
         })
     }
@@ -851,7 +998,7 @@ mod tests {
     #[serial_test::serial]
     async fn get_timestamp_emits_slow_tso_warning() {
         let (request_tx, mut request_rx) = mpsc::channel(MAX_BATCH_SIZE);
-        let oracle = TimestampOracle { request_tx };
+        let oracle = TimestampOracle::from_channel_for_test(request_tx);
         tokio::spawn(async move {
             if let Some(sender) = request_rx.recv().await {
                 tokio::time::sleep(Duration::from_millis(45)).await;
@@ -885,7 +1032,7 @@ mod tests {
     #[serial_test::serial]
     async fn get_timestamp_silent_does_not_emit_slow_tso_warning() {
         let (request_tx, mut request_rx) = mpsc::channel(MAX_BATCH_SIZE);
-        let oracle = TimestampOracle { request_tx };
+        let oracle = TimestampOracle::from_channel_for_test(request_tx);
         tokio::spawn(async move {
             if let Some(sender) = request_rx.recv().await {
                 tokio::time::sleep(Duration::from_millis(45)).await;
@@ -1017,6 +1164,166 @@ mod tests {
             );
         }
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pending_queue_grows_on_demand() {
+        let (_tx, rx) = mpsc::channel(MAX_PENDING_COUNT);
+        let (shared, _guard) = new_shared(rx);
+        let initial_cap = shared.lock_pending().capacity();
+        assert_eq!(
+            initial_cap, 0,
+            "pending_requests must grow on demand instead of eagerly allocating {MAX_PENDING_COUNT} slots (got capacity={initial_cap})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drop_oracle_frees_shared_on_normal_pd() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pd = MockPd {
+            streams: Arc::new(AtomicUsize::new(0)),
+            next_logical: Arc::new(AtomicU64::new(0)),
+            answers: None,
+            failing_streams: 0,
+            silent_streams: 0,
+        };
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(pd)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let pd_client = PdClient::new(ch);
+        let (oracle, weak_shared, handle) = TimestampOracle::new_with_handles(1, &pd_client);
+
+        let ts = oracle.clone().get_timestamp().await.unwrap();
+        assert_eq!(ts.logical, 1);
+
+        drop(oracle);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("run_tso task must finish promptly when oracle is dropped (normal PD)")
+            .expect("run_tso task must not panic");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while weak_shared.upgrade().is_some() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "Shared must be freed after dropping TimestampOracle (normal PD), strong_count={}",
+            weak_shared.strong_count()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_drop_oracle_frees_shared_on_silent_pd() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pd = MockPd {
+            streams: Arc::new(AtomicUsize::new(0)),
+            next_logical: Arc::new(AtomicU64::new(0)),
+            answers: None,
+            failing_streams: 0,
+            silent_streams: 1,
+        };
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(pd)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let pd_client = PdClient::new(ch);
+        let (oracle, weak_shared, handle) = TimestampOracle::new_with_handles(1, &pd_client);
+
+        // Let run_tso open the silent stream.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(oracle);
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("run_tso task must finish promptly when oracle is dropped (silent/hung PD)")
+            .expect("run_tso task must not panic");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while weak_shared.upgrade().is_some() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "Shared must be freed after dropping TimestampOracle (silent/hung PD), strong_count={}",
+            weak_shared.strong_count()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_drop_oracle_while_in_flight_get_timestamp_completes_then_frees() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pd = MockPd {
+            streams: Arc::new(AtomicUsize::new(0)),
+            next_logical: Arc::new(AtomicU64::new(0)),
+            answers: None,
+            failing_streams: 0,
+            silent_streams: 0,
+        };
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(pd)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let pd_client = PdClient::new(ch);
+        let (oracle, weak_shared, handle) = TimestampOracle::new_with_handles(1, &pd_client);
+
+        // Clone oracle into an in-flight get_timestamp future, then drop the original oracle
+        // (simulating Cluster replacement mid-call). The in-flight call must still succeed, and
+        // immediately once it returns, run_tso must exit and free Shared.
+        let in_flight = oracle.clone().get_timestamp();
+        drop(oracle);
+
+        let ts = in_flight.await.expect("in-flight TSO call must succeed");
+        assert_eq!(ts.logical, 1);
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("run_tso must finish once last in-flight get_timestamp completes")
+            .expect("run_tso must not panic");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while weak_shared.upgrade().is_some() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "Shared must be freed after in-flight call finishes, strong_count={}",
+            weak_shared.strong_count()
+        );
         server.abort();
     }
 }
