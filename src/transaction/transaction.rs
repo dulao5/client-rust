@@ -1676,6 +1676,7 @@ async fn get_at_max_ts<PdC: PdClient>(
 ) -> Result<Option<Value>> {
     let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
     let mut first_lock: Option<u64> = None;
+    let mut resolving_guard = crate::transaction::ResolvingLocksGuard::new(rpc.clone());
     // client-go uses `tikv_client_read_timeout` for the first attempt of the whole get only
     // (`useConfigurableKVTimeout`, snapshot.go:845), not again after a lock.
     let mut read_timeout = read_timeout;
@@ -1717,6 +1718,7 @@ async fn get_at_max_ts<PdC: PdClient>(
             }
             _ => first_lock = Some(lock.lock_version),
         }
+        resolving_guard.record_or_update(u64::MAX, std::slice::from_ref(&lock), keyspace);
         let outcome = crate::transaction::lock::resolve_locks_for_read(
             vec![lock],
             Timestamp::from_version(u64::MAX),
@@ -8236,5 +8238,188 @@ mod tests {
         }
         assert!(pessimistic_rollback_calls.load(Ordering::SeqCst) >= 1);
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_get_at_max_ts_and_kv_scanner_record_resolving_locks_and_clean_up_on_cancel() {
+        use crate::backoff::Backoff;
+        use crate::transaction::lock::ResolvingLock;
+        use crate::transaction::ScanOptions;
+        use crate::Key;
+
+        // 1. Autocommit PointGet at u64::MAX (`get_at_max_ts`) keeps resolving lock visible during
+        //    backoff sleep for a live lock, and cancelling the future clears it via RAII Drop.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let entered_tx_c = entered_tx.clone();
+        // Use current physical timestamp so `until_expired` sees a live unexpired lock.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let live_lock_ts = now_ms << 18;
+        let kv_live = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if req.is::<kvrpcpb::GetRequest>() {
+                return Ok(Box::new(kvrpcpb::GetResponse {
+                    error: Some(kvrpcpb::KeyError {
+                        locked: Some(kvrpcpb::LockInfo {
+                            key: b"k_live".to_vec(),
+                            primary_lock: b"p_live".to_vec(),
+                            lock_version: live_lock_ts,
+                            lock_ttl: 60_000,
+                            lock_type: kvrpcpb::Op::Put as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                if let Some(tx) = entered_tx_c.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    lock_ttl: 60_000,
+                    commit_version: 0,
+                    action: kvrpcpb::Action::NoAction as i32,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            panic!("unexpected RPC in get_at_max_ts resolving lock test");
+        });
+        let pd_live = Arc::new(MockPdClient::new(kv_live));
+        let opts = TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(crate::RetryOptions::new(
+                Backoff::no_backoff(),
+                Backoff::no_jitter_backoff(200, 200, 50),
+            ))
+            .drop_check(super::CheckLevel::None);
+        let mut txn = Transaction::new(
+            Timestamp::from_version(u64::MAX),
+            pd_live.clone(),
+            opts,
+            Keyspace::Disable,
+        );
+        let task = tokio::spawn(async move {
+            let _ = txn.get(b"k_live".to_vec()).await;
+        });
+        entered_rx.await.unwrap();
+        // Give the task a moment to enter lock_backoff sleep after CheckTxnStatus returns.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            pd_live.lock_resolver_state().unwrap().resolving(),
+            vec![ResolvingLock {
+                txn_id: u64::MAX,
+                lock_txn_id: live_lock_ts,
+                key: b"k_live".to_vec(),
+                primary: b"p_live".to_vec(),
+            }],
+            "get_at_max_ts must keep resolving lock recorded across backoff sleep"
+        );
+        task.abort();
+        let _ = task.await;
+        assert!(
+            pd_live
+                .lock_resolver_state()
+                .unwrap()
+                .resolving()
+                .is_empty(),
+            "aborting get_at_max_ts must drop ResolvingLocksGuard and clear resolving state"
+        );
+
+        // 2. KVScanner::fetch_remote_page records response-level lock during resolution and clears
+        //    on completion.
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let scan_calls_c = scan_calls.clone();
+        let observed_scan = Arc::new(std::sync::Mutex::new(Vec::<ResolvingLock>::new()));
+        let observed_scan_c = observed_scan.clone();
+        let pd_scan_cell: Arc<std::sync::OnceLock<Arc<MockPdClient>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let pd_scan_cell_c = pd_scan_cell.clone();
+        let kv_scan = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            if req.is::<kvrpcpb::ScanRequest>() {
+                if scan_calls_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(Box::new(kvrpcpb::ScanResponse {
+                        error: Some(kvrpcpb::KeyError {
+                            locked: Some(kvrpcpb::LockInfo {
+                                key: b"sk1".to_vec(),
+                                primary_lock: b"sp1".to_vec(),
+                                lock_version: 100,
+                                lock_ttl: 1,
+                                lock_type: kvrpcpb::Op::Put as i32,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                return Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs: vec![kvrpcpb::KvPair {
+                        key: b"sk1".to_vec(),
+                        value: b"sv1".to_vec(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                if let Some(pd_ref) = pd_scan_cell_c.get() {
+                    *observed_scan_c.lock().unwrap() =
+                        pd_ref.lock_resolver_state().unwrap().resolving();
+                }
+                return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                    lock_ttl: 0,
+                    commit_version: 0,
+                    action: kvrpcpb::Action::LockNotExistRollback as i32,
+                    ..Default::default()
+                }) as Box<dyn Any>);
+            }
+            if req.is::<kvrpcpb::ResolveLockRequest>() {
+                return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+            }
+            panic!("unexpected RPC in kv_scanner resolving lock test");
+        });
+        let pd_scan = Arc::new(MockPdClient::new(kv_scan));
+        pd_scan_cell.set(pd_scan.clone()).ok().unwrap();
+        let scan_txn = Transaction::new(
+            Timestamp::from_version(777),
+            pd_scan.clone(),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(crate::RetryOptions::new(
+                    Backoff::no_backoff(),
+                    Backoff::no_jitter_backoff(1, 1, 3),
+                ))
+                .drop_check(super::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        let mut scanner = scan_txn.owned_scanner(
+            (b"s".to_vec()..b"t".to_vec()).into(),
+            ScanOptions::default(),
+        );
+        let first = scanner.next().await.unwrap().unwrap();
+        assert_eq!(first.0, Key::from(b"sk1".to_vec()));
+        assert_eq!(first.1, b"sv1".to_vec());
+        assert_eq!(
+            *observed_scan.lock().unwrap(),
+            vec![ResolvingLock {
+                txn_id: 777,
+                lock_txn_id: 100,
+                key: b"sk1".to_vec(),
+                primary: b"sp1".to_vec(),
+            }],
+            "KVScanner::fetch_remote_page must record response-level lock while resolving"
+        );
+        assert!(
+            pd_scan
+                .lock_resolver_state()
+                .unwrap()
+                .resolving()
+                .is_empty(),
+            "KVScanner must clear resolving lock once page fetch completes"
+        );
     }
 }

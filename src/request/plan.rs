@@ -2896,6 +2896,10 @@ where
         let mut result = inner.execute().await?;
         let mut collected_pairs: Vec<kvrpcpb::KvPair> = Vec::new();
         let mut lock_backoff = LockBackoff::new(self.backoff.clone());
+        let mut resolving_guard = self
+            .read_hints
+            .is_some()
+            .then(|| crate::transaction::ResolvingLocksGuard::new(self.pd_client.clone()));
         loop {
             let (mut locks, partial) = result.take_locks_with_batch_get_partial();
             if locks.is_empty() {
@@ -2951,6 +2955,9 @@ where
                 // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
                 // ForRead, then `resolvedLocks.Put(IgnoreLocks)` / `committedLocks.Put(AccessLocks)`.
                 Some(hints) => {
+                    if let Some(guard) = resolving_guard.as_mut() {
+                        guard.record_or_update(self.timestamp.version(), &locks, self.keyspace);
+                    }
                     let read = resolve_locks_for_read(
                         locks,
                         self.timestamp.clone(),

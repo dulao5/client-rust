@@ -196,6 +196,8 @@ pub use crate::transaction::PageStatus;
 #[doc(inline)]
 pub use crate::transaction::ProtoLockInfo;
 #[doc(inline)]
+pub use crate::transaction::ResolvingLock;
+#[doc(inline)]
 pub use crate::transaction::ScanOptions;
 #[doc(inline)]
 pub use crate::transaction::Scanner;

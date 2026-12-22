@@ -179,6 +179,26 @@ impl Cluster {
         req.send(&mut client, timeout).await
     }
 
+    /// Fetch the active scheduling operator (if any) for `region_id` from PD.
+    ///
+    /// Matches Go `pd/client` (`client.go:1345-1364`): returns the raw
+    /// [`pdpb::GetOperatorResponse`] without turning `header.error` (such as
+    /// `"operator not found"`) into an `Err`, so callers like
+    /// `CheckRegionInScattering` can inspect `desc` and `status` directly.
+    // go: pd/client pd.client.GetOperator L2
+    pub async fn get_operator(
+        &self,
+        region_id: u64,
+        timeout: Duration,
+    ) -> Result<pdpb::GetOperatorResponse> {
+        let mut req_body = pd_request!(self.id, pdpb::GetOperatorRequest);
+        req_body.region_id = region_id;
+        let mut req = tonic::Request::new(req_body);
+        req.set_timeout(timeout);
+        let mut client = self.client.clone();
+        Ok(client.get_operator(req).await?.into_inner())
+    }
+
     pub async fn list_resource_groups(
         &self,
         timeout: Duration,
