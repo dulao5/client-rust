@@ -272,6 +272,7 @@ pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
     read_timeout: Option<Duration>,
     point_get_read_timeout: Option<Duration>,
     batch_size: u32,
@@ -325,6 +326,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
         rpc_target_observer: Option<crate::RpcTargetObserver>,
         rpc_trace_observer: Option<crate::RpcTraceObserver>,
+        source_stmt: Option<crate::SourceStmtInfo>,
         status: Arc<AtomicU8>,
         range: BoundRange,
         scan_options: ScanOptions,
@@ -390,6 +392,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             runtime_stats,
             rpc_target_observer,
             rpc_trace_observer,
+            source_stmt,
             read_timeout,
             point_get_read_timeout,
             batch_size,
@@ -427,6 +430,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             txn.runtime_stats.clone(),
             txn.rpc_target_observer.clone(),
             txn.rpc_trace_observer.clone(),
+            txn.source_stmt.clone(),
             status,
             range,
             options,
@@ -447,6 +451,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             txn.runtime_stats.clone(),
             txn.rpc_target_observer.clone(),
             txn.rpc_trace_observer.clone(),
+            txn.source_stmt.clone(),
             txn.status.clone(),
             range,
             options,
@@ -621,6 +626,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             self.runtime_stats.clone(),
             self.rpc_target_observer.clone(),
             self.rpc_trace_observer.clone(),
+            self.source_stmt.clone(),
         )
         .await
     }
@@ -641,8 +647,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         let mut request_source = RequestSourceState::default();
         let mut trace_send_seq = 0u64;
         let mut trace_attempt = 0u32;
-        let mut resolving_guard =
-            crate::transaction::ResolvingLocksGuard::new(self.pd_client.clone());
+        let mut resolving_guard: Option<crate::transaction::ResolvingLocksGuard<PdC>> = None;
 
         'locate: loop {
             let (enc_lower, enc_upper) = if !self.reverse {
@@ -867,11 +872,15 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 let Some(lock) = key_err.locked else {
                     return Err(Error::KeyError(Box::new(key_err)));
                 };
-                resolving_guard.record_or_update(
-                    self.timestamp.version(),
-                    std::slice::from_ref(&lock),
-                    keyspace,
-                );
+                resolving_guard
+                    .get_or_insert_with(|| {
+                        crate::transaction::ResolvingLocksGuard::new(self.pd_client.clone())
+                    })
+                    .record_or_update(
+                        self.timestamp.version(),
+                        std::slice::from_ref(&lock),
+                        keyspace,
+                    );
                 let found = resolve_locks_with_expiry(
                     vec![lock],
                     self.timestamp.clone(),
@@ -880,6 +889,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                     retry_options.region_backoff.clone(),
                     self.rpc_target_observer.clone(),
                     self.rpc_trace_observer.clone(),
+                    self.source_stmt.clone(),
                 )
                 .await?;
                 if !found.live.is_empty() {
@@ -1082,6 +1092,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 .read_timeout_state(page_read_timeout.clone())
                 .rpc_target_observer(self.rpc_target_observer.clone())
                 .rpc_trace_observer(self.rpc_trace_observer.clone())
+                .source_stmt(self.source_stmt.clone())
                 .rpc_trace_send(*trace_send_seq, attempt)
                 .single_region_with_target(
                     region_store.clone(),

@@ -689,6 +689,7 @@ async fn resolve_locks_with_pd(
             region_backoff.clone(),
             None,
             None,
+            None,
         )
         .await?;
         live_locks = found.live.truncate_keyspace(keyspace);
@@ -775,6 +776,7 @@ pub(crate) async fn resolve_lock_info_with_pd(
         for_read,
         true,
         backoff,
+        None,
         None,
         None,
     )

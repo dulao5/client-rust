@@ -150,6 +150,9 @@ pub struct CopSendOptions {
     /// Optional per-request override for [`RpcTraceObserver`](crate::RpcTraceObserver)
     /// (falls back to [`CopSender::rpc_trace_observer`] when `None`).
     pub rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    /// Optional per-request override for [`SourceStmtInfo`](crate::SourceStmtInfo)
+    /// (falls back to [`CopSender::source_stmt`] when `None`).
+    pub source_stmt: Option<crate::SourceStmtInfo>,
 }
 
 impl CopSendOptions {
@@ -178,6 +181,13 @@ impl CopSendOptions {
     #[must_use]
     pub fn rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
         self.rpc_trace_observer = observer;
+        self
+    }
+
+    /// Override [`SourceStmtInfo`](crate::SourceStmtInfo) for this coprocessor RPC.
+    #[must_use]
+    pub fn source_stmt(mut self, info: Option<crate::SourceStmtInfo>) -> Self {
+        self.source_stmt = info;
         self
     }
 }
@@ -213,6 +223,7 @@ pub struct CopSender<PdC: PdClient = PdRpcClient> {
     replica_read: ReplicaRead,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
 }
 
 impl<PdC: PdClient> Clone for CopSender<PdC> {
@@ -225,6 +236,7 @@ impl<PdC: PdClient> Clone for CopSender<PdC> {
             replica_read: self.replica_read.clone(),
             rpc_target_observer: self.rpc_target_observer.clone(),
             rpc_trace_observer: self.rpc_trace_observer.clone(),
+            source_stmt: self.source_stmt.clone(),
         }
     }
 }
@@ -299,6 +311,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             replica_read: ReplicaRead::leader(),
             rpc_target_observer: None,
             rpc_trace_observer: None,
+            source_stmt: None,
         })
     }
 
@@ -343,6 +356,24 @@ impl<PdC: PdClient> CopSender<PdC> {
     /// Return the default [`RpcTraceObserver`](crate::RpcTraceObserver), if any.
     pub fn rpc_trace_observer(&self) -> Option<&crate::RpcTraceObserver> {
         self.rpc_trace_observer.as_ref()
+    }
+
+    /// Configure the default [`SourceStmtInfo`](crate::SourceStmtInfo) injected into
+    /// `kvrpcpb::Context.source_stmt.{connection_id, session_alias}` on coprocessor RPCs.
+    #[must_use]
+    pub fn with_source_stmt(mut self, info: Option<crate::SourceStmtInfo>) -> Self {
+        self.source_stmt = info;
+        self
+    }
+
+    /// Update the default [`SourceStmtInfo`](crate::SourceStmtInfo).
+    pub fn set_source_stmt(&mut self, info: Option<crate::SourceStmtInfo>) {
+        self.source_stmt = info;
+    }
+
+    /// Return the default [`SourceStmtInfo`](crate::SourceStmtInfo), if any.
+    pub fn source_stmt(&self) -> Option<&crate::SourceStmtInfo> {
+        self.source_stmt.as_ref()
     }
 
     /// Update the default replica-read routing policy used by [`CopSender::send`].
@@ -565,6 +596,11 @@ impl<PdC: PdClient> CopSender<PdC> {
             ctx.api_version = self.keyspace.api_version().into();
             if let Keyspace::Enable { keyspace_id } = self.keyspace {
                 ctx.keyspace_id = keyspace_id;
+            }
+            if let Some(info) = options.source_stmt.as_ref().or(self.source_stmt.as_ref()) {
+                let src = ctx.source_stmt.get_or_insert_with(Default::default);
+                src.connection_id = info.connection_id;
+                src.session_alias = info.session_alias.clone();
             }
         }
         // Encode outgoing coprocessor ranges & store-batch tasks once before retries
@@ -1316,6 +1352,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             bo.clone(),
             self.rpc_target_observer.clone(),
             self.rpc_trace_observer.clone(),
+            self.source_stmt.clone(),
         )
         .await?;
         self.lock_hints.record(self.timestamp.version(), &read);
@@ -6053,5 +6090,91 @@ mod tests {
         assert_eq!(err_events[0].region_id, 21);
         assert_eq!(err_events[0].cmd_type, "Cop");
         assert_eq!(err_events[0].exec_details_v2, None);
+    }
+
+    #[tokio::test]
+    async fn cop_sender_source_stmt_preserves_existing_fields_and_supports_override() {
+        let seen: Arc<Mutex<Vec<Option<kvrpcpb::SourceStmt>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let client = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let cop = req
+                .downcast_ref::<coprocessor::Request>()
+                .expect("expected coprocessor::Request");
+            seen_c
+                .lock()
+                .unwrap()
+                .push(cop.context.as_ref().and_then(|c| c.source_stmt.clone()));
+            Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
+        });
+
+        let pd = MockPdClient::new(client);
+        let mut s = sender(pd);
+        let mut bo = Backoff::no_backoff();
+        let locs = s
+            .locate_key_ranges(&mut bo, &[(vec![0], vec![5])])
+            .await
+            .unwrap();
+        let ver = locs[0].ver_id.clone();
+
+        // 1. Unset leaves Context.source_stmt as None.
+        s.send(
+            &mut bo,
+            &ver,
+            coprocessor::Request::default(),
+            crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().pop().flatten(), None);
+
+        // 2. Sender default injects connection_id & session_alias while preserving start_ts & stmt_id.
+        s.set_source_stmt(Some(crate::SourceStmtInfo::new(77, "cop_alias")));
+        let mut req = coprocessor::Request::default();
+        req.context = Some(kvrpcpb::Context {
+            source_stmt: Some(kvrpcpb::SourceStmt {
+                start_ts: 999,
+                connection_id: 1,
+                stmt_id: 5,
+                session_alias: "old".to_owned(),
+            }),
+            ..Default::default()
+        });
+        s.send(
+            &mut bo,
+            &ver,
+            req,
+            crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().pop().flatten(),
+            Some(kvrpcpb::SourceStmt {
+                start_ts: 999,
+                connection_id: 77,
+                stmt_id: 5,
+                session_alias: "cop_alias".to_owned(),
+            })
+        );
+
+        // 3. Per-request CopSendOptions override takes precedence over sender default.
+        s.send_with_options(
+            &mut bo,
+            &ver,
+            coprocessor::Request::default(),
+            crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            CopSendOptions::new().source_stmt(Some(crate::SourceStmtInfo::new(88, "override"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().pop().flatten(),
+            Some(kvrpcpb::SourceStmt {
+                start_ts: 0,
+                connection_id: 88,
+                stmt_id: 0,
+                session_alias: "override".to_owned(),
+            })
+        );
     }
 }

@@ -197,6 +197,17 @@ impl Snapshot {
         self.transaction.rpc_trace_observer()
     }
 
+    /// Attach or clear optional [`SourceStmtInfo`](crate::SourceStmtInfo) injected into
+    /// `kvrpcpb::Context.source_stmt.{connection_id, session_alias}` on outbound TiKV RPCs.
+    pub fn set_source_stmt(&mut self, info: Option<crate::SourceStmtInfo>) {
+        self.transaction.set_source_stmt(info);
+    }
+
+    /// Return the currently attached [`SourceStmtInfo`](crate::SourceStmtInfo), if any.
+    pub fn source_stmt(&self) -> Option<&crate::SourceStmtInfo> {
+        self.transaction.source_stmt()
+    }
+
     /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp, inheriting its
     /// configured [`ReplicaRead`] policy: one coprocessor RPC per region with
     /// client-go `SendReqCtx` semantics, for callers that build and schedule the tasks

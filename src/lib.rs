@@ -232,4 +232,6 @@ pub use crate::util::exec_details::RpcTraceObserver;
 #[doc(inline)]
 pub use crate::util::exec_details::SnapshotRuntimeStats;
 #[doc(inline)]
+pub use crate::util::exec_details::SourceStmtInfo;
+#[doc(inline)]
 pub use crate::util::exec_details::TimeDetailSnapshot;
