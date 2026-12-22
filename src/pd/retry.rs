@@ -4,10 +4,13 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use log::warn;
+use tokio::sync::watch;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
@@ -29,14 +32,13 @@ use crate::Error;
 use crate::Result;
 use crate::SecurityManager;
 
-// FIXME: these numbers and how they are used are all just cargo-culted in, there
-// may be more optimal values.
 const RECONNECT_INTERVAL_SEC: u64 = 1;
-/// Try reconnecting once per failed PD RPC (`try_connect_leader` already probes all cluster
-/// members with `self.timeout`). Retries across repeated PD unavailability are driven by the
-/// caller's `BackoffType::PdRpc` budget (`client-go` `BoPDRPC`).
-const MAX_REQUEST_COUNT: usize = 1;
-const LEADER_CHANGE_RETRY: usize = 10;
+/// Periodic membership refresh interval matching Go `pd/client/servicediscovery.MemberUpdateInterval`.
+const MEMBER_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
+/// Base backoff between failed background membership probes (`UpdateMemberBackOffBaseTime`).
+const UPDATE_MEMBER_BACKOFF_BASE: Duration = Duration::from_millis(20);
+/// Maximum backoff between failed background membership probes (`UpdateMemberTimeout`).
+const UPDATE_MEMBER_BACKOFF_CAP: Duration = Duration::from_secs(1);
 
 #[async_trait]
 pub trait RetryClientTrait: Send + Sync {
@@ -84,21 +86,201 @@ pub trait RetryClientTrait: Send + Sync {
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 }
 struct ReconnectState {
-    last_connected: Instant,
+    // Timestamp of the last completed in-place refresh probe (`None` right after initial connect
+    // or right after a cluster rebuild so a stale-leader rebuild can re-probe immediately without
+    // waiting RECONNECT_INTERVAL_SEC, while subsequent probes on a healthy cluster are throttled
+    // to at most once per `interval_sec`).
+    last_connected: Option<Instant>,
     last_failed: Option<(Instant, String)>,
+}
+
+struct ReconnectShared<Cl> {
+    // Current active `(cluster, epoch)` handle; callers clone the `Arc` under a short read lock
+    // and drop the guard before awaiting any RPC so in-flight RPCs never block concurrent RPCs or
+    // background reconnects. `epoch` increments on every cluster rebuild so stale failures from
+    // an already-replaced `Cluster` do not trigger spurious reconnect probes.
+    cluster: RwLock<(Arc<Cl>, u64)>,
+    // Serializes reconnect probes and coalesces concurrent callers behind an in-flight attempt.
+    reconnect_state: tokio::sync::Mutex<ReconnectState>,
+    connection: Connection,
+    http_client: super::http::PdHttpClient,
+    timeout: Duration,
+}
+
+impl<Cl> ReconnectShared<Cl> {
+    async fn current_cluster(&self) -> (Arc<Cl>, u64) {
+        let guard = self.cluster.read().await;
+        (Arc::clone(&guard.0), guard.1)
+    }
+
+    async fn current_epoch(&self) -> u64 {
+        self.cluster.read().await.1
+    }
+}
+
+impl ReconnectShared<Cluster> {
+    async fn reconnect(&self, interval_sec: u64) -> Result<()> {
+        let reconnect_begin = Instant::now();
+        let mut state = self.reconnect_state.lock().await;
+        let (current, _) = self.current_cluster().await;
+        // Throttle back-to-back probes within `interval_sec` of the last healthy in-place refresh
+        // (and coalesce concurrent waiters that arrived while a probe just succeeded), EXCEPT
+        // when:
+        //   1. `current.is_tso_closed()` is true (current connection's TSO stream is already
+        //      dead — e.g. leader stepped down or a rebuild landed on the old leader), OR
+        //   2. `state.last_connected` is `None` (first probe after initial connect OR first
+        //      probe after a cluster rebuild, so a rebuild that picked a stale leader can
+        //      re-probe immediately without waiting `RECONNECT_INTERVAL_SEC`).
+        if interval_sec > 0 && !current.is_tso_closed() {
+            if let Some(last_connected) = state.last_connected {
+                if reconnect_begin <= last_connected + Duration::from_secs(interval_sec) {
+                    return Ok(());
+                }
+            }
+        }
+        // Coalesce concurrent waiters behind a reconnect that already failed after this task
+        // entered `reconnect()`, preventing background store refreshes and foreground TSO calls
+        // from stacking redundant full-timeout probes while PD is hung.
+        if let Some((failed_at, ref msg)) = state.last_failed {
+            if failed_at >= reconnect_begin {
+                return Err(Error::PdClientError(msg.clone()));
+            }
+        }
+        match self
+            .connection
+            .refresh_members_or_reconnect(&current, self.timeout)
+            .await
+        {
+            Ok(Some(next)) => {
+                {
+                    let mut guard = self.cluster.write().await;
+                    guard.0 = Arc::new(next);
+                    guard.1 = guard.1.wrapping_add(1);
+                }
+                self.http_client.reset().await;
+                // Clear `last_connected` on cluster rebuild so the first follow-up probe on the
+                // freshly built cluster bypasses the 1s throttle if it landed on a stale leader.
+                state.last_connected = None;
+                state.last_failed = None;
+                Ok(())
+            }
+            Ok(None) => {
+                // Leader unchanged and TSO oracle alive: member list was refreshed in place
+                // without tearing down gRPC channels or resetting the TSO stream.
+                state.last_connected = Some(Instant::now());
+                state.last_failed = None;
+                Ok(())
+            }
+            Err(err) => {
+                state.last_failed = Some((Instant::now(), err.to_string()));
+                Err(err)
+            }
+        }
+    }
+}
+
+struct ReconnectWorkerHandle {
+    // Watch channel holding the highest failed cluster epoch (`None` until first RPC failure).
+    // Using `watch::Sender::send_if_modified` instead of a bounded `mpsc::channel(1)` guarantees
+    // zero lost wakes: a stale-epoch signal sitting unread can never block or drop a newer
+    // current-epoch failure, and an out-of-order stale failure can never overwrite a newer epoch.
+    trigger: watch::Sender<Option<u64>>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl Drop for ReconnectWorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+// go: pd/client servicediscovery.pdServiceDiscovery.updateMemberLoop L2
+async fn run_background_reconnect(
+    weak_shared: Weak<ReconnectShared<Cluster>>,
+    mut trigger_rx: watch::Receiver<Option<u64>>,
+    mut shutdown: watch::Receiver<bool>,
+    member_update_interval: Duration,
+) {
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + member_update_interval,
+        member_update_interval,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut backoff = UPDATE_MEMBER_BACKOFF_BASE;
+
+    loop {
+        let triggered_epoch = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            res = trigger_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                *trigger_rx.borrow_and_update()
+            }
+            _ = ticker.tick() => None,
+        };
+
+        let Some(shared) = weak_shared.upgrade() else {
+            break;
+        };
+
+        // Skip stale failures from a cluster epoch that was already replaced by a prior reconnect.
+        if let Some(failed_epoch) = triggered_epoch {
+            if failed_epoch != shared.current_epoch().await {
+                continue;
+            }
+        }
+
+        // Throttle error-triggered probes with `RECONNECT_INTERVAL_SEC` (1s) so repeated RPC
+        // errors do not hammer PD; periodic ticks run every `member_update_interval` and refresh
+        // the member list in place without rebuilding when the leader is unchanged.
+        let interval_sec = if triggered_epoch.is_some() {
+            RECONNECT_INTERVAL_SEC
+        } else {
+            0
+        };
+        let res = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            res = shared.reconnect(interval_sec) => res,
+        };
+
+        // Mark any same-epoch wakeups that arrived during this probe as seen; if a newer epoch
+        // already superseded it, leave it unseen so the next loop iteration picks it up.
+        let current_epoch = shared.current_epoch().await;
+        let pending = *trigger_rx.borrow();
+        if let Some(pending) = pending {
+            if pending <= current_epoch && triggered_epoch == Some(pending) {
+                let _ = trigger_rx.borrow_and_update();
+            }
+        }
+
+        match res {
+            Ok(()) => {
+                backoff = UPDATE_MEMBER_BACKOFF_BASE;
+            }
+            Err(err) => {
+                warn!("[pd] failed to update member: {err}");
+                let wait = backoff;
+                backoff = (backoff * 2).min(UPDATE_MEMBER_BACKOFF_CAP);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    _ = sleep(wait) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Client for communication with a PD cluster. Has the facility to reconnect to the cluster.
 pub struct RetryClient<Cl = Cluster> {
-    // Current active cluster handle; callers clone the `Arc` under a short read lock and drop the
-    // guard before awaiting any RPC so in-flight RPCs never block concurrent RPCs or reconnects.
-    cluster: RwLock<Arc<Cl>>,
-    // Serializes reconnect probes and coalesces concurrent callers behind an in-flight attempt.
-    reconnect_state: tokio::sync::Mutex<ReconnectState>,
+    shared: Arc<ReconnectShared<Cl>>,
     cluster_id: u64,
-    connection: Connection,
-    http_client: super::http::PdHttpClient,
-    timeout: Duration,
+    // Lossless watch-based wake signal + shutdown trigger for the background reconnect loop
+    // (matching Go `pdServiceDiscovery.checkMembershipCh` / `updateMemberLoop`).
+    reconnect_worker: Option<ReconnectWorkerHandle>,
 }
 
 impl<Cl> RetryClient<Cl> {
@@ -108,7 +290,7 @@ impl<Cl> RetryClient<Cl> {
     }
 
     pub(crate) fn security_mgr(&self) -> &Arc<SecurityManager> {
-        self.connection.security_mgr()
+        self.shared.connection.security_mgr()
     }
 }
 
@@ -121,15 +303,18 @@ impl<Cl> RetryClient<Cl> {
     ) -> RetryClient<Cl> {
         let connection = Connection::new(security_mgr);
         RetryClient {
-            cluster: RwLock::new(Arc::new(cluster)),
-            reconnect_state: tokio::sync::Mutex::new(ReconnectState {
-                last_connected: Instant::now(),
-                last_failed: None,
+            shared: Arc::new(ReconnectShared {
+                cluster: RwLock::new((Arc::new(cluster), 0)),
+                reconnect_state: tokio::sync::Mutex::new(ReconnectState {
+                    last_connected: None,
+                    last_failed: None,
+                }),
+                connection,
+                http_client: super::http::PdHttpClient::new(),
+                timeout,
             }),
             cluster_id: 0,
-            connection,
-            http_client: super::http::PdHttpClient::new(),
-            timeout,
+            reconnect_worker: None,
         }
     }
 
@@ -139,46 +324,22 @@ impl<Cl> RetryClient<Cl> {
     }
 }
 
-/// The sleep after the `attempt`-th failed PD request: 10 ms, doubled, at most
-/// RECONNECT_INTERVAL_SEC (the attempts span about 4 s in all).
-fn retry_backoff(attempt: usize) -> Duration {
-    Duration::from_millis(10u64 << attempt.min(10)).min(Duration::from_secs(RECONNECT_INTERVAL_SEC))
-}
-
-// The leader-change retry loop shared by `retry_core!` and `retry_uncounted!`.
+// Sends one PD RPC and, on error, triggers non-blocking background leader/member rediscovery
+// (`schedule_reconnect`), returning the RPC error immediately so callers' `BackoffType::PdRpc`
+// (`BoPDRPC`) loops incur 1x RPC timeout per attempt (matching Go `pd/client` `respForErr` ->
+// `ScheduleCheckMemberChanged`).
 macro_rules! retry_loop {
     ($self: ident, $tag: literal, $call: expr) => {{
         let stats = pd_stats($tag);
         async {
-            let mut last_err = Ok(());
-            for attempt in 0..LEADER_CHANGE_RETRY {
-                let res = $call;
-
-                match stats.done(res) {
-                    Ok(r) => return Ok(r),
-                    Err(e) => last_err = Err(e),
-                }
-
-                let mut reconnect_count = MAX_REQUEST_COUNT;
-                while let Err(e) = $self.reconnect(RECONNECT_INTERVAL_SEC).await {
-                    reconnect_count -= 1;
-                    if reconnect_count == 0 {
-                        return Err(e);
-                    }
-                    sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
-                }
-                // Wait before the next attempt. `reconnect` does nothing within
-                // RECONNECT_INTERVAL_SEC of the last reconnect, so without a sleep a burst of
-                // failures (a broken TSO stream) used up all attempts in milliseconds and
-                // reached the caller (tidb-rs weekly build, wide_rows). client-go's PD client
-                // retries with a backoff too.
-                if attempt + 1 < LEADER_CHANGE_RETRY {
-                    sleep(retry_backoff(attempt)).await;
+            let (res, epoch) = $call;
+            match stats.done(res) {
+                Ok(r) => Ok(r),
+                Err(e) => {
+                    $self.schedule_reconnect(epoch);
+                    Err(e)
                 }
             }
-
-            last_err?;
-            unreachable!();
         }
         .await
     }};
@@ -186,7 +347,7 @@ macro_rules! retry_loop {
 
 macro_rules! retry_core {
     ($self: ident, $tag: literal, $cmd: expr, $call: expr) => {{
-        // PD client's `cmdDuration` / `cmdFailedDuration`: the whole call, retries included.
+        // PD client's `cmdDuration` / `cmdFailedDuration`: the whole call.
         let start = Instant::now();
         let result = retry_loop!($self, $tag, $call);
         metrics::pd_cmd($cmd, start.elapsed(), result.is_ok());
@@ -198,9 +359,9 @@ macro_rules! retry {
     ($self: ident, $tag: literal, $cmd: expr, |$cluster: ident| $call: expr) => {{
         retry_core!($self, $tag, $cmd, {
             // Clone `Arc<Cl>` and drop the read guard before `.await` so in-flight PD RPCs
-            // never block concurrent RPCs or `reconnect()`.
-            let $cluster = Arc::clone(&*$self.cluster.read().await);
-            $call.await
+            // never block concurrent RPCs or background reconnects.
+            let ($cluster, epoch) = $self.current_cluster().await;
+            ($call.await, epoch)
         })
     }};
 }
@@ -209,8 +370,8 @@ macro_rules! retry {
 macro_rules! retry_uncounted {
     ($self: ident, $tag: literal, |$cluster: ident| $call: expr) => {{
         retry_loop!($self, $tag, {
-            let $cluster = Arc::clone(&*$self.cluster.read().await);
-            $call.await
+            let ($cluster, epoch) = $self.current_cluster().await;
+            ($call.await, epoch)
         })
     }};
 }
@@ -259,24 +420,77 @@ impl RetryClient<Cluster> {
         retry_interval: Duration,
         max_decoding_message_size: usize,
     ) -> Result<RetryClient> {
+        Self::connect_inner(
+            endpoints,
+            security_mgr,
+            timeout,
+            max_retries,
+            retry_interval,
+            max_decoding_message_size,
+            MEMBER_UPDATE_INTERVAL,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn connect_with_member_update_interval(
+        endpoints: &[String],
+        security_mgr: Arc<SecurityManager>,
+        timeout: Duration,
+        member_update_interval: Duration,
+    ) -> Result<RetryClient> {
+        Self::connect_inner(
+            endpoints,
+            security_mgr,
+            timeout,
+            1,
+            Duration::from_millis(10),
+            crate::Config::default().grpc_max_decoding_message_size,
+            member_update_interval,
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        endpoints: &[String],
+        security_mgr: Arc<SecurityManager>,
+        timeout: Duration,
+        max_retries: usize,
+        retry_interval: Duration,
+        max_decoding_message_size: usize,
+        member_update_interval: Duration,
+    ) -> Result<RetryClient> {
         let connection =
             Connection::new(security_mgr).with_max_decoding_message_size(max_decoding_message_size);
         let connected = connection
             .connect_cluster_with_retry(endpoints, timeout, max_retries, retry_interval)
             .await?;
         let cluster_id = connected.id();
-        let cluster = RwLock::new(Arc::new(connected));
-        let reconnect_state = tokio::sync::Mutex::new(ReconnectState {
-            last_connected: Instant::now(),
-            last_failed: None,
-        });
-        Ok(RetryClient {
-            cluster,
-            reconnect_state,
-            cluster_id,
+        let shared = Arc::new(ReconnectShared {
+            cluster: RwLock::new((Arc::new(connected), 0)),
+            reconnect_state: tokio::sync::Mutex::new(ReconnectState {
+                last_connected: None,
+                last_failed: None,
+            }),
             connection,
             http_client: super::http::PdHttpClient::new(),
             timeout,
+        });
+        let (trigger_tx, trigger_rx) = watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(run_background_reconnect(
+            Arc::downgrade(&shared),
+            trigger_rx,
+            shutdown_rx,
+            member_update_interval,
+        ));
+        Ok(RetryClient {
+            shared,
+            cluster_id,
+            reconnect_worker: Some(ReconnectWorkerHandle {
+                trigger: trigger_tx,
+                shutdown: shutdown_tx,
+            }),
         })
     }
 
@@ -286,11 +500,12 @@ impl RetryClient<Cluster> {
         store_ids: &[u64],
     ) -> Result<(u64, std::collections::HashMap<u64, u64>)> {
         let urls = self.http_urls().await;
-        self.http_client
+        self.shared
+            .http_client
             .get_min_resolved_ts_by_stores_ids(
                 &urls,
-                self.connection.security_mgr().as_ref(),
-                self.timeout,
+                self.shared.connection.security_mgr().as_ref(),
+                self.shared.timeout,
                 store_ids,
             )
             .await
@@ -299,26 +514,27 @@ impl RetryClient<Cluster> {
     /// Return PD member HTTP client URLs ordered with the current leader first, followed by
     /// other cluster members (deduplicated, 0 network RPCs).
     pub(crate) async fn http_urls(&self) -> Vec<String> {
-        let cluster = Arc::clone(&*self.cluster.read().await);
+        let (cluster, _) = self.shared.current_cluster().await;
         cluster.http_urls()
     }
 
-    /// Fetch the current PD member list from the PD cluster, reconnecting on transient failures.
+    /// Fetch the current PD member list from the PD cluster, scheduling background reconnect on
+    /// transient failures.
     pub(crate) async fn get_members(self: Arc<Self>) -> Result<pdpb::GetMembersResponse> {
         retry_uncounted!(self, "get_members", |cluster| async {
-            cluster.get_members(self.timeout).await
+            cluster.get_members(self.shared.timeout).await
         })
     }
 
-    /// Fetch the active scheduling operator for `region_id` from PD, reconnecting on transient
-    /// transport failures.
+    /// Fetch the active scheduling operator for `region_id` from PD, scheduling background
+    /// reconnect on transient transport failures.
     // go: pd/client pd.client.GetOperator L2
     pub(crate) async fn get_operator(
         self: Arc<Self>,
         region_id: u64,
     ) -> Result<pdpb::GetOperatorResponse> {
         retry_uncounted!(self, "get_operator", |cluster| async {
-            cluster.get_operator(region_id, self.timeout).await
+            cluster.get_operator(region_id, self.shared.timeout).await
         })
     }
 
@@ -333,7 +549,7 @@ impl RetryClient<Cluster> {
             PdCmd::GetAllStores,
             |cluster| async {
                 cluster
-                    .get_all_stores_with_options(exclude_tombstone, self.timeout)
+                    .get_all_stores_with_options(exclude_tombstone, self.shared.timeout)
                     .await
                     .map(|resp| resp.stores)
             }
@@ -349,46 +565,39 @@ impl RetryClient<Cluster> {
         self: Arc<Self>,
     ) -> Result<Vec<resource_manager::ResourceGroup>> {
         let stats = pd_stats("list_resource_groups");
-        let cluster = Arc::clone(&*self.cluster.read().await);
-        let res = cluster.list_resource_groups(self.timeout).await;
+        let (cluster, _) = self.shared.current_cluster().await;
+        let res = cluster.list_resource_groups(self.shared.timeout).await;
         stats.done(res)
     }
 }
 
 #[async_trait]
 impl RetryClientTrait for RetryClient<Cluster> {
-    // These get_* functions will try multiple times to make a request, reconnecting as necessary.
-    // It does not know about encoding. Caller should take care of it.
+    // These get_* functions execute a PD RPC and trigger non-blocking background reconnect on
+    // transient failures; callers drive retries with `BackoffType::PdRpc`.
     // go: client-go util.InterceptedPDClient.GetRegion L2
     async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
         let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
-        retry!(self, "get_region", PdCmd::GetRegion, |cluster| {
+        // PD returning an empty `region` field is a logical region-miss answer (not a PD
+        // transport/leader failure), so decode it outside `retry!` without scheduling a
+        // reconnect (matching `get_region_by_id` and Go `pd/client`).
+        let timeout = self.shared.timeout;
+        let resp = retry!(self, "get_region", PdCmd::GetRegion, |cluster| {
             let key = key.clone();
-            async {
-                cluster
-                    .get_region(key.clone(), self.timeout)
-                    .await
-                    .and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-            }
-        })
+            async move { cluster.get_region(key, timeout).await }
+        })?;
+        region_from_response(resp, || Error::RegionForKeyNotFound { key })
     }
 
     // go: client-go util.InterceptedPDClient.GetPrevRegion L2
     async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
         let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
-        retry!(self, "get_prev_region", PdCmd::GetPrevRegion, |cluster| {
+        let timeout = self.shared.timeout;
+        let resp = retry!(self, "get_prev_region", PdCmd::GetPrevRegion, |cluster| {
             let key = key.clone();
-            async {
-                cluster
-                    .get_prev_region(key.clone(), self.timeout)
-                    .await
-                    .and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-            }
-        })
+            async move { cluster.get_prev_region(key, timeout).await }
+        })?;
+        region_from_response(resp, || Error::RegionForKeyNotFound { key })
     }
 
     // go: client-go util.InterceptedPDClient.GetRegionByID L2
@@ -402,7 +611,11 @@ impl RetryClientTrait for RetryClient<Cluster> {
             self,
             "get_region_by_id",
             PdCmd::GetRegionById,
-            |cluster| async { cluster.get_region_by_id(region_id, self.timeout).await }
+            |cluster| async {
+                cluster
+                    .get_region_by_id(region_id, self.shared.timeout)
+                    .await
+            }
         )?;
         region_from_response(resp, || Error::RegionNotFoundInResponse { region_id })
     }
@@ -416,7 +629,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         limit: i32,
     ) -> Result<Vec<RegionWithLeader>> {
         let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
-        let timeout = self.timeout;
+        let timeout = self.shared.timeout;
         let resp = retry!(self, "scan_regions", PdCmd::ScanRegions, |cluster| {
             let start_key = start_key.clone();
             let end_key = end_key.clone();
@@ -443,42 +656,26 @@ impl RetryClientTrait for RetryClient<Cluster> {
         let stats = pd_stats("batch_scan_regions");
         let start = Instant::now();
         let result = async {
-            let mut last_err = Ok(());
-            for attempt in 0..LEADER_CHANGE_RETRY {
-                let res = {
-                    let cluster = Arc::clone(&*self.cluster.read().await);
-                    cluster
-                        .batch_scan_regions(
-                            ranges.clone(),
-                            limit,
-                            contain_all_key_range,
-                            need_buckets,
-                            self.timeout,
-                        )
-                        .await
-                };
-                match stats.done(res) {
-                    Ok(r) => return Ok(r),
-                    // Do not reconnect or sleep when PD does not support BatchScanRegions; the
-                    // caller immediately falls back to ScanRegions.
-                    Err(e) if is_unimplemented_error(&e) => return Err(e),
-                    Err(e) => last_err = Err(e),
-                }
-
-                let mut reconnect_count = MAX_REQUEST_COUNT;
-                while let Err(e) = self.reconnect(RECONNECT_INTERVAL_SEC).await {
-                    reconnect_count -= 1;
-                    if reconnect_count == 0 {
-                        return Err(e);
-                    }
-                    sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
-                }
-                if attempt + 1 < LEADER_CHANGE_RETRY {
-                    sleep(retry_backoff(attempt)).await;
+            let (cluster, epoch) = self.current_cluster().await;
+            let res = cluster
+                .batch_scan_regions(
+                    ranges,
+                    limit,
+                    contain_all_key_range,
+                    need_buckets,
+                    self.shared.timeout,
+                )
+                .await;
+            match stats.done(res) {
+                Ok(r) => Ok(r),
+                // Do not reconnect when PD does not support BatchScanRegions; the caller
+                // immediately falls back to ScanRegions.
+                Err(e) if is_unimplemented_error(&e) => Err(e),
+                Err(e) => {
+                    self.schedule_reconnect(epoch);
+                    Err(e)
                 }
             }
-            last_err?;
-            unreachable!();
         }
         .await;
         metrics::pd_cmd(PdCmd::BatchScanRegions, start.elapsed(), result.is_ok());
@@ -491,36 +688,21 @@ impl RetryClientTrait for RetryClient<Cluster> {
         let stats = pd_stats("get_store");
         let start = Instant::now();
         let result = async {
-            let mut last_err = Ok(());
-            for attempt in 0..LEADER_CHANGE_RETRY {
-                let cluster = Arc::clone(&*self.cluster.read().await);
-                let res = cluster
-                    .get_store(id, self.timeout)
-                    .await
-                    .and_then(|resp| handle_store_response(id, resp));
-
-                match stats.done(res) {
-                    Ok(r) => return Ok(r),
-                    // Store-not-found is a permanent PD response (not a transient leader/transport
-                    // error); return immediately without reconnecting or sleeping.
-                    Err(e) if is_store_not_found_error(&e) => return Err(e),
-                    Err(e) => last_err = Err(e),
-                }
-
-                let mut reconnect_count = MAX_REQUEST_COUNT;
-                while let Err(e) = self.reconnect(RECONNECT_INTERVAL_SEC).await {
-                    reconnect_count -= 1;
-                    if reconnect_count == 0 {
-                        return Err(e);
-                    }
-                    sleep(Duration::from_secs(RECONNECT_INTERVAL_SEC)).await;
-                }
-                if attempt + 1 < LEADER_CHANGE_RETRY {
-                    sleep(retry_backoff(attempt)).await;
+            let (cluster, epoch) = self.current_cluster().await;
+            let res = cluster
+                .get_store(id, self.shared.timeout)
+                .await
+                .and_then(|resp| handle_store_response(id, resp));
+            match stats.done(res) {
+                Ok(r) => Ok(r),
+                // Store-not-found is a permanent PD response (not a transient leader/transport
+                // error); return immediately without scheduling a reconnect.
+                Err(e) if is_store_not_found_error(&e) => Err(e),
+                Err(e) => {
+                    self.schedule_reconnect(epoch);
+                    Err(e)
                 }
             }
-            last_err?;
-            unreachable!();
         }
         .await;
         metrics::pd_cmd(PdCmd::GetStore, start.elapsed(), result.is_ok());
@@ -534,7 +716,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             PdCmd::GetAllStores,
             |cluster| async {
                 cluster
-                    .get_all_stores(self.timeout)
+                    .get_all_stores(self.shared.timeout)
                     .await
                     .map(|resp| resp.stores)
             }
@@ -562,21 +744,19 @@ impl RetryClientTrait for RetryClient<Cluster> {
             PdCmd::UpdateGcSafePoint,
             |cluster| async {
                 cluster
-                    .update_safepoint(safepoint, self.timeout)
+                    .update_safepoint(safepoint, self.shared.timeout)
                     .await
                     .map(|resp| resp.new_safe_point)
             }
         )
     }
 
-    // go: pd/client pd.client.GetExternalTimestamp L2 (Go sends one RPC and fails at once; this
-    // reconnects on PD errors like the other PD calls, so a persistent "not leader" or
-    // cluster-id mismatch surfaces only after the retry budget, about 5 s or more)
+    // go: pd/client pd.client.GetExternalTimestamp L2
     async fn get_external_timestamp(self: Arc<Self>) -> Result<u64> {
         // The Go PD client observes no `cmdDuration` for GetExternalTimestamp.
         retry_uncounted!(self, "get_external_timestamp", |cluster| async {
             cluster
-                .get_external_timestamp(self.timeout)
+                .get_external_timestamp(self.shared.timeout)
                 .await
                 .map(|resp| resp.timestamp)
         })
@@ -587,7 +767,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             self,
             "load_keyspace",
             PdCmd::LoadKeyspace,
-            |cluster| async { cluster.load_keyspace(keyspace, self.timeout).await }
+            |cluster| async { cluster.load_keyspace(keyspace, self.shared.timeout).await }
         )
     }
 }
@@ -595,7 +775,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
 impl fmt::Debug for RetryClient {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt.debug_struct("pd::RetryClient")
-            .field("timeout", &self.timeout)
+            .field("timeout", &self.shared.timeout)
             .finish()
     }
 }
@@ -724,7 +904,15 @@ fn region_from_response(
 // A node-like thing that can be connected to.
 #[async_trait]
 trait Reconnect {
-    type Cl;
+    type Cl: Send + Sync;
+
+    async fn current_cluster(&self) -> (Arc<Self::Cl>, u64);
+
+    /// Triggers a non-blocking background leader/member rediscovery for `failed_epoch`
+    /// (matching Go `pdServiceDiscovery.ScheduleCheckMemberChanged`).
+    fn schedule_reconnect(&self, failed_epoch: u64);
+
+    #[cfg(test)]
     async fn reconnect(&self, interval_sec: u64) -> Result<()>;
 }
 
@@ -733,36 +921,29 @@ trait Reconnect {
 impl Reconnect for RetryClient<Cluster> {
     type Cl = Cluster;
 
+    async fn current_cluster(&self) -> (Arc<Cluster>, u64) {
+        self.shared.current_cluster().await
+    }
+
+    fn schedule_reconnect(&self, failed_epoch: u64) {
+        if let Some(worker) = self.reconnect_worker.as_ref() {
+            // Monotonically retain the highest failed epoch while still waking on repeated
+            // failures of the same epoch: a stale-epoch signal (`prev < failed_epoch`) is
+            // overwritten in place (zero lost wakes), while an out-of-order stale failure
+            // (`prev > failed_epoch`) cannot overwrite a newer epoch backward.
+            worker.trigger.send_if_modified(|slot| match *slot {
+                Some(prev) if prev > failed_epoch => false,
+                _ => {
+                    *slot = Some(failed_epoch);
+                    true
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
     async fn reconnect(&self, interval_sec: u64) -> Result<()> {
-        let reconnect_begin = Instant::now();
-        let mut state = self.reconnect_state.lock().await;
-        // If `last_connected + interval_sec` is larger or equal than `reconnect_begin`,
-        // a concurrent reconnect just succeeded while this task waited for the lock.
-        if reconnect_begin <= state.last_connected + Duration::from_secs(interval_sec) {
-            return Ok(());
-        }
-        // Coalesce concurrent waiters behind a reconnect that already failed after this task
-        // entered `reconnect()`, preventing background store refreshes and foreground TSO calls
-        // from stacking redundant full-timeout probes while PD is hung.
-        if let Some((failed_at, ref msg)) = state.last_failed {
-            if failed_at >= reconnect_begin {
-                return Err(Error::PdClientError(msg.clone()));
-            }
-        }
-        let current = Arc::clone(&*self.cluster.read().await);
-        match self.connection.reconnect(&current, self.timeout).await {
-            Ok(next) => {
-                *self.cluster.write().await = Arc::new(next);
-                self.http_client.reset().await;
-                state.last_connected = Instant::now();
-                state.last_failed = None;
-                Ok(())
-            }
-            Err(err) => {
-                state.last_failed = Some((Instant::now(), err.to_string()));
-                Err(err)
-            }
-        }
+        self.shared.reconnect(interval_sec).await
     }
 }
 
@@ -788,10 +969,18 @@ mod test {
         impl Reconnect for MockClient {
             type Cl = ();
 
+            async fn current_cluster(&self) -> (Arc<()>, u64) {
+                (Arc::clone(&*self.cluster.read().await), 0)
+            }
+
+            fn schedule_reconnect(&self, _: u64) {
+                self.reconnect_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+
             async fn reconnect(&self, _: u64) -> Result<()> {
                 self.reconnect_count
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                // Not actually unimplemented, we just don't care about the error.
                 Err(Error::Unimplemented)
             }
         }
@@ -819,7 +1008,7 @@ mod test {
                 client
                     .reconnect_count
                     .load(std::sync::atomic::Ordering::SeqCst),
-                MAX_REQUEST_COUNT
+                1
             );
 
             client
@@ -835,74 +1024,43 @@ mod test {
         })
     }
 
-    // Paused time: the retries now sleep between attempts.
-    #[tokio::test(start_paused = true)]
-    async fn test_retry() {
+    #[tokio::test]
+    async fn test_single_attempt_triggers_non_blocking_schedule_reconnect() {
         struct MockClient {
             cluster: RwLock<Arc<AtomicUsize>>,
+            scheduled_epochs: std::sync::Mutex<Vec<u64>>,
         }
 
         #[async_trait]
         impl Reconnect for MockClient {
-            type Cl = Mutex<usize>;
+            type Cl = AtomicUsize;
+
+            async fn current_cluster(&self) -> (Arc<AtomicUsize>, u64) {
+                (Arc::clone(&*self.cluster.read().await), 7)
+            }
+
+            fn schedule_reconnect(&self, epoch: u64) {
+                self.scheduled_epochs.lock().unwrap().push(epoch);
+            }
 
             async fn reconnect(&self, _: u64) -> Result<()> {
                 Ok(())
             }
         }
 
-        async fn retry_max_err(
-            client: Arc<MockClient>,
-            max_retries: Arc<AtomicUsize>,
-        ) -> Result<()> {
-            retry!(client, "test", PdCmd::GetRegion, |c| {
-                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let client = Arc::new(MockClient {
+            cluster: RwLock::new(Arc::new(AtomicUsize::new(0))),
+            scheduled_epochs: std::sync::Mutex::new(Vec::new()),
+        });
 
-                let max_retries = max_retries.fetch_sub(1, Ordering::SeqCst) - 1;
-                if max_retries == 0 {
-                    ready(Ok(()))
-                } else {
-                    ready(Err(internal_err!("whoops")))
-                }
-            })
-        }
-
-        async fn retry_max_ok(
-            client: Arc<MockClient>,
-            max_retries: Arc<AtomicUsize>,
-        ) -> Result<()> {
-            retry!(client, "test", PdCmd::GetRegion, |c| {
-                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-                let max_retries = max_retries.fetch_sub(1, Ordering::SeqCst) - 1;
-                if max_retries == 0 {
-                    ready(Ok(()))
-                } else {
-                    ready(Err(internal_err!("whoops")))
-                }
-            })
-        }
-
-        {
-            let client = Arc::new(MockClient {
-                cluster: RwLock::new(Arc::new(AtomicUsize::new(0))),
-            });
-            let max_retries = Arc::new(AtomicUsize::new(1000));
-
-            assert!(retry_max_err(client.clone(), max_retries).await.is_err());
-            assert_eq!(
-                client.cluster.read().await.load(Ordering::SeqCst),
-                LEADER_CHANGE_RETRY
-            );
-
-            let client = Arc::new(MockClient {
-                cluster: RwLock::new(Arc::new(AtomicUsize::new(0))),
-            });
-            let max_retries = Arc::new(AtomicUsize::new(2));
-
-            assert!(retry_max_ok(client.clone(), max_retries).await.is_ok());
-            assert_eq!(client.cluster.read().await.load(Ordering::SeqCst), 2);
-        }
+        let err = retry!(client, "test", PdCmd::GetRegion, |c| {
+            c.fetch_add(1, Ordering::SeqCst);
+            ready(Err::<(), Error>(internal_err!("pd failed")))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("pd failed"), "got {err:?}");
+        assert_eq!(client.cluster.read().await.load(Ordering::SeqCst), 1);
+        assert_eq!(*client.scheduled_epochs.lock().unwrap(), vec![7]);
     }
 
     #[tokio::test]
@@ -2467,5 +2625,1041 @@ mod test {
         assert_eq!(non_intercepted.snapshot().wait_pd_resp_duration, 0);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stalled_pd_rpc_does_not_block_on_synchronous_reconnect() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicBool;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct StalledPd {
+            addr: String,
+            stalled: Arc<AtomicBool>,
+            stalled_member_calls: Arc<AtomicUsize>,
+            stalled_scan_calls: Arc<AtomicUsize>,
+        }
+
+        impl NamedService for StalledPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc {
+            addr: String,
+            stalled: Arc<AtomicBool>,
+            stalled_calls: Arc<AtomicUsize>,
+        }
+
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                tonic::Response<Self::Response>,
+                                tonic::Status,
+                            >,
+                        > + Send,
+                >,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let addr = self.addr.clone();
+                let stalled = self.stalled.load(Ordering::SeqCst);
+                let stalled_calls = self.stalled_calls.clone();
+                Box::pin(async move {
+                    if stalled {
+                        stalled_calls.fetch_add(1, Ordering::SeqCst);
+                        futures::future::pending::<()>().await;
+                    }
+                    let member = pdpb::Member {
+                        member_id: 1,
+                        client_urls: vec![addr],
+                        ..Default::default()
+                    };
+                    Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 99,
+                            ..Default::default()
+                        }),
+                        members: vec![member.clone()],
+                        leader: Some(member),
+                        ..Default::default()
+                    }))
+                })
+            }
+        }
+
+        struct ScanSvc {
+            stalled: Arc<AtomicBool>,
+            stalled_calls: Arc<AtomicUsize>,
+        }
+
+        impl UnaryService<pdpb::ScanRegionsRequest> for ScanSvc {
+            type Response = pdpb::ScanRegionsResponse;
+            type Future = std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                tonic::Response<Self::Response>,
+                                tonic::Status,
+                            >,
+                        > + Send,
+                >,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::ScanRegionsRequest>) -> Self::Future {
+                let stalled = self.stalled.load(Ordering::SeqCst);
+                let stalled_calls = self.stalled_calls.clone();
+                Box::pin(async move {
+                    if stalled {
+                        stalled_calls.fetch_add(1, Ordering::SeqCst);
+                        futures::future::pending::<()>().await;
+                    }
+                    Ok(tonic::Response::new(pdpb::ScanRegionsResponse {
+                        header: Some(pdpb::ResponseHeader {
+                            cluster_id: 99,
+                            ..Default::default()
+                        }),
+                        regions: Vec::new(),
+                        ..Default::default()
+                    }))
+                })
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for StalledPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                MembersSvc {
+                                    addr: state.addr,
+                                    stalled: state.stalled,
+                                    stalled_calls: state.stalled_member_calls,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/ScanRegions" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                ScanSvc {
+                                    stalled: state.stalled,
+                                    stalled_calls: state.stalled_scan_calls,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/Tso" => tonic::Status::unimplemented("tso unused").into_http(),
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stalled_member_calls = Arc::new(AtomicUsize::new(0));
+        let stalled_scan_calls = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(StalledPd {
+                    addr: endpoint.clone(),
+                    stalled: stalled.clone(),
+                    stalled_member_calls: stalled_member_calls.clone(),
+                    stalled_scan_calls: stalled_scan_calls.clone(),
+                })
+                .serve_with_incoming(incoming),
+        );
+
+        let timeout = Duration::from_millis(200);
+        let client = Arc::new(
+            RetryClient::connect(&[endpoint], Arc::new(SecurityManager::default()), timeout)
+                .await
+                .unwrap(),
+        );
+
+        // Wait past RECONNECT_INTERVAL_SEC (1s) so a synchronous reconnect would not be skipped
+        // by the initial-connect cooldown, mirroring a steady-state cluster where PD stalls.
+        sleep(Duration::from_millis(1100)).await;
+        stalled.store(true, Ordering::SeqCst);
+
+        // Run 3 consecutive PD RPC attempts (simulating a BoPDRPC caller retrying against a
+        // stalled PD). Each attempt must incur only ~1x RPC timeout (~200ms), NOT 2x (~400ms).
+        let mut attempt_durations = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let err = client
+                .clone()
+                .scan_regions(Vec::new(), Vec::new(), 10)
+                .await
+                .unwrap_err();
+            let elapsed = t0.elapsed();
+            assert!(err.is_pd_rpc_error(), "expected PD RPC error, got {err:?}");
+            attempt_durations.push(elapsed);
+        }
+
+        // Wait briefly for the background reconnect loop to issue at least one GetMembers probe.
+        sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(stalled_scan_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            stalled_member_calls.load(Ordering::SeqCst) >= 1,
+            "background reconnect loop must still probe PD GetMembers asynchronously"
+        );
+        for (idx, dur) in attempt_durations.iter().enumerate() {
+            assert!(
+                *dur < Duration::from_millis(320),
+                "attempt {idx} took {dur:?} (timeout={timeout:?}, all={attempt_durations:?}): \
+                 PD RPC must not block on synchronous reconnect"
+            );
+        }
+
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_background_reconnect_switches_to_new_pd_leader() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicBool;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct FailoverPd {
+            member_id: u64,
+            self_addr: String,
+            peer_addr: String,
+            is_leader: Arc<AtomicBool>,
+            scan_hits: Arc<AtomicUsize>,
+        }
+
+        impl NamedService for FailoverPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc {
+            member_id: u64,
+            self_addr: String,
+            peer_addr: String,
+            is_leader: Arc<AtomicBool>,
+        }
+
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let m_self = pdpb::Member {
+                    member_id: self.member_id,
+                    client_urls: vec![self.self_addr.clone()],
+                    ..Default::default()
+                };
+                let m_peer = pdpb::Member {
+                    member_id: if self.member_id == 1 { 2 } else { 1 },
+                    client_urls: vec![self.peer_addr.clone()],
+                    ..Default::default()
+                };
+                let leader = if self.is_leader.load(Ordering::SeqCst) {
+                    m_self.clone()
+                } else {
+                    m_peer.clone()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 108,
+                        ..Default::default()
+                    }),
+                    members: vec![m_self, m_peer],
+                    leader: Some(leader),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct ScanSvc {
+            member_id: u64,
+            is_leader: Arc<AtomicBool>,
+            scan_hits: Arc<AtomicUsize>,
+        }
+
+        impl UnaryService<pdpb::ScanRegionsRequest> for ScanSvc {
+            type Response = pdpb::ScanRegionsResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::ScanRegionsRequest>) -> Self::Future {
+                self.scan_hits.fetch_add(1, Ordering::SeqCst);
+                if !self.is_leader.load(Ordering::SeqCst) {
+                    return futures::future::ready(Ok(tonic::Response::new(
+                        pdpb::ScanRegionsResponse {
+                            header: Some(pdpb::ResponseHeader {
+                                cluster_id: 108,
+                                error: Some(pdpb::Error {
+                                    r#type: pdpb::ErrorType::Unknown as i32,
+                                    message: "not leader".to_owned(),
+                                }),
+                            }),
+                            ..Default::default()
+                        },
+                    )));
+                }
+                let region = pdpb::Region {
+                    region: Some(metapb::Region {
+                        id: self.member_id * 100,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::ScanRegionsResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 108,
+                        ..Default::default()
+                    }),
+                    regions: vec![region],
+                    ..Default::default()
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for FailoverPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                MembersSvc {
+                                    member_id: state.member_id,
+                                    self_addr: state.self_addr,
+                                    peer_addr: state.peer_addr,
+                                    is_leader: state.is_leader,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/ScanRegions" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                ScanSvc {
+                                    member_id: state.member_id,
+                                    is_leader: state.is_leader,
+                                    scan_hits: state.scan_hits,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/Tso" => tonic::Status::unimplemented("tso unused").into_http(),
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = format!("{}", l1.local_addr().unwrap());
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = format!("{}", l2.local_addr().unwrap());
+
+        let pd1_leader = Arc::new(AtomicBool::new(true));
+        let pd2_leader = Arc::new(AtomicBool::new(false));
+        let pd1_hits = Arc::new(AtomicUsize::new(0));
+        let pd2_hits = Arc::new(AtomicUsize::new(0));
+
+        let s1 = tokio::spawn(
+            Server::builder()
+                .add_service(FailoverPd {
+                    member_id: 1,
+                    self_addr: addr1.clone(),
+                    peer_addr: addr2.clone(),
+                    is_leader: pd1_leader.clone(),
+                    scan_hits: pd1_hits.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(l1, true, None).unwrap()),
+        );
+        let s2 = tokio::spawn(
+            Server::builder()
+                .add_service(FailoverPd {
+                    member_id: 2,
+                    self_addr: addr2.clone(),
+                    peer_addr: addr1.clone(),
+                    is_leader: pd2_leader.clone(),
+                    scan_hits: pd2_hits.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(l2, true, None).unwrap()),
+        );
+
+        let client = Arc::new(
+            RetryClient::connect(
+                &[addr1, addr2],
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Initial RPC hits PD1 (region id 100).
+        let r1 = client
+            .clone()
+            .scan_regions(Vec::new(), Vec::new(), 10)
+            .await
+            .unwrap();
+        assert_eq!(r1[0].id(), 100);
+
+        // Immediately switch leadership from PD1 to PD2 (within <1s of initial connect!).
+        pd1_leader.store(false, Ordering::SeqCst);
+        pd2_leader.store(true, Ordering::SeqCst);
+
+        // First call fails fast on PD1 ("not leader") and schedules background reconnect.
+        let err = client
+            .clone()
+            .scan_regions(Vec::new(), Vec::new(), 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PdClientError(ref m) if m == "not leader"));
+
+        // Poll briefly until the background reconnect switches to PD2 (region id 200).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let r2 = loop {
+            match client
+                .clone()
+                .scan_regions(Vec::new(), Vec::new(), 10)
+                .await
+            {
+                Ok(regions) => break regions,
+                Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(20)).await,
+                Err(e) => panic!("failed to switch to PD2 leader: {e:?}"),
+            }
+        };
+        assert_eq!(r2[0].id(), 200);
+        assert!(pd2_hits.load(Ordering::SeqCst) >= 1);
+
+        drop(client);
+        s1.abort();
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_periodic_refresh_does_not_rebuild_cluster_when_leader_unchanged() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct SteadyPd {
+            addr: String,
+            member_calls: Arc<AtomicUsize>,
+            tso_calls: Arc<AtomicUsize>,
+            extra_follower: Arc<Mutex<Option<String>>>,
+        }
+
+        impl NamedService for SteadyPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc {
+            addr: String,
+            member_calls: Arc<AtomicUsize>,
+            extra_follower: Arc<Mutex<Option<String>>>,
+        }
+
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                self.member_calls.fetch_add(1, Ordering::SeqCst);
+                let leader = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.addr.clone()],
+                    ..Default::default()
+                };
+                let mut members = vec![leader.clone()];
+                if let Some(follower_url) = self.extra_follower.lock().unwrap().clone() {
+                    members.push(pdpb::Member {
+                        member_id: 2,
+                        client_urls: vec![follower_url],
+                        ..Default::default()
+                    });
+                }
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 202,
+                        ..Default::default()
+                    }),
+                    members,
+                    leader: Some(leader),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct EmptyRegionSvc;
+        impl UnaryService<pdpb::GetRegionRequest> for EmptyRegionSvc {
+            type Response = pdpb::GetRegionResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetRegionRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 202,
+                        ..Default::default()
+                    }),
+                    region: None,
+                    ..Default::default()
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for SteadyPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                MembersSvc {
+                                    addr: state.addr,
+                                    member_calls: state.member_calls,
+                                    extra_follower: state.extra_follower,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/GetRegion" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(EmptyRegionSvc, req).await
+                        }
+                        "/pdpb.PD/Tso" => {
+                            state.tso_calls.fetch_add(1, Ordering::SeqCst);
+                            // Keep TSO stream handler simple without breaking the oracle immediately.
+                            futures::future::pending::<http::Response<tonic::body::BoxBody>>().await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("{}", listener.local_addr().unwrap());
+        let member_calls = Arc::new(AtomicUsize::new(0));
+        let tso_calls = Arc::new(AtomicUsize::new(0));
+        let extra_follower = Arc::new(Mutex::new(None));
+
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(SteadyPd {
+                    addr: addr.clone(),
+                    member_calls: member_calls.clone(),
+                    tso_calls: tso_calls.clone(),
+                    extra_follower: extra_follower.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
+        );
+
+        // 1. Periodic refresh across multiple intervals (50ms) when leader is unchanged:
+        //    must refresh members in place WITHOUT rebuilding Cluster, bumping epoch, or resetting TSO.
+        let client = Arc::new(
+            RetryClient::connect_with_member_update_interval(
+                std::slice::from_ref(&addr),
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap(),
+        );
+        let (initial_cluster, initial_epoch) = client.current_cluster().await;
+        let calls_after_connect = member_calls.load(Ordering::SeqCst);
+        *extra_follower.lock().unwrap() = Some("http://127.0.0.1:2389".to_owned());
+
+        sleep(Duration::from_millis(260)).await;
+
+        let (later_cluster, later_epoch) = client.current_cluster().await;
+        let calls_after_ticks = member_calls.load(Ordering::SeqCst);
+        assert!(
+            calls_after_ticks >= calls_after_connect + 3,
+            "expected >= 3 periodic GetMembers refreshes, got before={calls_after_connect}, after={calls_after_ticks}"
+        );
+        assert!(
+            Arc::ptr_eq(&initial_cluster, &later_cluster),
+            "Cluster must NOT be rebuilt when PD leader is unchanged across periodic ticks"
+        );
+        assert_eq!(initial_epoch, later_epoch);
+        assert!(!later_cluster.is_tso_closed());
+        assert_eq!(
+            client.http_urls().await,
+            vec![addr.clone(), "http://127.0.0.1:2389".to_owned()],
+            "member list must refresh in place without rebuilding Cluster"
+        );
+
+        // 2. Logical RegionForKeyNotFound (empty GetRegionResponse) must NOT trigger reconnect,
+        //    and 1s throttle prevents back-to-back error probes when using normal 60s interval.
+        drop(client);
+
+        let client2 = Arc::new(
+            RetryClient::connect(
+                std::slice::from_ref(&addr),
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        );
+        let calls_before_miss = member_calls.load(Ordering::SeqCst);
+        let miss_err = client2
+            .clone()
+            .get_region(b"missing".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(miss_err, Error::RegionForKeyNotFound { .. }));
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            member_calls.load(Ordering::SeqCst),
+            calls_before_miss,
+            "RegionForKeyNotFound must not schedule a PD reconnect"
+        );
+
+        // 3. Error-triggered probes are throttled to at most once per RECONNECT_INTERVAL_SEC (1s).
+        let calls_before_throttle = member_calls.load(Ordering::SeqCst);
+        client2.schedule_reconnect(0);
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            member_calls.load(Ordering::SeqCst),
+            calls_before_throttle + 1,
+            "first error-triggered probe after initial connect must run immediately"
+        );
+        client2.schedule_reconnect(0);
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            member_calls.load(Ordering::SeqCst),
+            calls_before_throttle + 1,
+            "second error-triggered probe within 1s must be throttled"
+        );
+
+        drop(client2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stale_leader_rebuild_with_closed_tso_not_throttled() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicU64;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use futures::stream::BoxStream;
+        use futures::StreamExt;
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::StreamingService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct TransferPd {
+            member_id: u64,
+            addr1: String,
+            addr2: String,
+            reported_leader: Arc<AtomicU64>,
+            tso_ok: Arc<AtomicBool>,
+            next_logical: Arc<AtomicU64>,
+        }
+
+        impl NamedService for TransferPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc {
+            addr1: String,
+            addr2: String,
+            reported_leader: Arc<AtomicU64>,
+        }
+
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let m1 = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.addr1.clone()],
+                    ..Default::default()
+                };
+                let m2 = pdpb::Member {
+                    member_id: 2,
+                    client_urls: vec![self.addr2.clone()],
+                    ..Default::default()
+                };
+                let leader = if self.reported_leader.load(Ordering::SeqCst) == 1 {
+                    m1.clone()
+                } else {
+                    m2.clone()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 303,
+                        ..Default::default()
+                    }),
+                    members: vec![m1, m2],
+                    leader: Some(leader),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct TsoSvc {
+            member_id: u64,
+            tso_ok: Arc<AtomicBool>,
+            next_logical: Arc<AtomicU64>,
+        }
+
+        impl StreamingService<pdpb::TsoRequest> for TsoSvc {
+            type Response = pdpb::TsoResponse;
+            type ResponseStream =
+                BoxStream<'static, std::result::Result<pdpb::TsoResponse, tonic::Status>>;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::ResponseStream>, tonic::Status>,
+            >;
+
+            fn call(
+                &mut self,
+                req: tonic::Request<tonic::Streaming<pdpb::TsoRequest>>,
+            ) -> Self::Future {
+                let member_id = self.member_id;
+                let tso_ok = self.tso_ok.clone();
+                let next_logical = self.next_logical.clone();
+                let out = futures::stream::unfold(
+                    (req.into_inner(), false),
+                    move |(mut inbound, done)| {
+                        let tso_ok = tso_ok.clone();
+                        let next_logical = next_logical.clone();
+                        async move {
+                            if done {
+                                return None;
+                            }
+                            let req = match inbound.next().await {
+                                Some(Ok(r)) => r,
+                                _ => return None,
+                            };
+                            if !tso_ok.load(Ordering::SeqCst) {
+                                return Some((
+                                    Err(tonic::Status::unavailable("not leader")),
+                                    (inbound, true),
+                                ));
+                            }
+                            let logical = next_logical
+                                .fetch_add(req.count as u64, Ordering::SeqCst)
+                                + req.count as u64;
+                            let resp = pdpb::TsoResponse {
+                                header: Some(pdpb::ResponseHeader {
+                                    cluster_id: 303,
+                                    ..Default::default()
+                                }),
+                                count: req.count,
+                                timestamp: Some(pdpb::Timestamp {
+                                    physical: (member_id * 1000) as i64,
+                                    logical: logical as i64,
+                                    suffix_bits: 0,
+                                }),
+                            };
+                            Some((Ok(resp), (inbound, false)))
+                        }
+                    },
+                );
+                futures::future::ready(Ok(tonic::Response::new(out.boxed())))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for TransferPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                MembersSvc {
+                                    addr1: state.addr1,
+                                    addr2: state.addr2,
+                                    reported_leader: state.reported_leader,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/Tso" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.streaming(
+                                TsoSvc {
+                                    member_id: state.member_id,
+                                    tso_ok: state.tso_ok,
+                                    next_logical: state.next_logical,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = format!("{}", l1.local_addr().unwrap());
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = format!("{}", l2.local_addr().unwrap());
+
+        let reported_leader = Arc::new(AtomicU64::new(1));
+        let pd1_tso_ok = Arc::new(AtomicBool::new(true));
+        let pd2_tso_ok = Arc::new(AtomicBool::new(true));
+        let next_logical = Arc::new(AtomicU64::new(0));
+
+        let s1 = tokio::spawn(
+            Server::builder()
+                .add_service(TransferPd {
+                    member_id: 1,
+                    addr1: addr1.clone(),
+                    addr2: addr2.clone(),
+                    reported_leader: reported_leader.clone(),
+                    tso_ok: pd1_tso_ok.clone(),
+                    next_logical: next_logical.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(l1, true, None).unwrap()),
+        );
+        let s2 = tokio::spawn(
+            Server::builder()
+                .add_service(TransferPd {
+                    member_id: 2,
+                    addr1: addr1.clone(),
+                    addr2: addr2.clone(),
+                    reported_leader: reported_leader.clone(),
+                    tso_ok: pd2_tso_ok.clone(),
+                    next_logical: next_logical.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(l2, true, None).unwrap()),
+        );
+
+        let client = Arc::new(
+            RetryClient::connect(
+                &[addr1, addr2],
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        );
+        let ts0 = client.clone().get_timestamp().await.unwrap();
+        assert_eq!(ts0.physical, 1000);
+
+        // Phase 1: PD1's TSO dies while GetMembers still reports stale leader PD1.
+        // The first rebuild completes on epoch 1 still connected to PD1 (whose TSO dies again).
+        pd1_tso_ok.store(false, Ordering::SeqCst);
+        assert!(client.clone().get_timestamp().await.is_err());
+        let wait_stale = Instant::now() + Duration::from_secs(2);
+        while client.current_cluster().await.1 < 1 {
+            assert!(
+                Instant::now() < wait_stale,
+                "timed out waiting for first (stale-leader) rebuild"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // Phase 2: Leadership finishes transferring to PD2. The stale-leader cluster's TSO
+        // dies immediately; the follow-up probe MUST NOT be held by the 1s throttle and must
+        // switch to PD2 well under 1s.
+        reported_leader.store(2, Ordering::SeqCst);
+        let switch1_start = Instant::now();
+        let ts1 = loop {
+            match client.clone().get_timestamp().await {
+                Ok(ts) if ts.physical == 2000 => break ts,
+                Ok(_) | Err(_) if switch1_start.elapsed() < Duration::from_secs(3) => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("failed to switch to PD2: {other:?}"),
+            }
+        };
+        let switch1_elapsed = switch1_start.elapsed();
+        assert_eq!(ts1.physical, 2000);
+        assert!(client.current_cluster().await.1 >= 2);
+        assert!(
+            switch1_elapsed < Duration::from_millis(500),
+            "second probe after stale-leader rebuild was throttled: took {switch1_elapsed:?}"
+        );
+
+        // Phase 3: Even after a healthy in-place refresh sets `last_connected = Some(now)`,
+        // a closed TSO stream on the current cluster still bypasses the 1s throttle.
+        let epoch_before_refresh = client.current_cluster().await.1;
+        client.schedule_reconnect(epoch_before_refresh);
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            client.current_cluster().await.1,
+            epoch_before_refresh,
+            "healthy refresh should update in place and record last_connected"
+        );
+
+        pd2_tso_ok.store(false, Ordering::SeqCst);
+        pd1_tso_ok.store(true, Ordering::SeqCst);
+        reported_leader.store(1, Ordering::SeqCst);
+        let switch2_start = Instant::now();
+        let ts2 = loop {
+            match client.clone().get_timestamp().await {
+                Ok(ts) if ts.physical == 1000 => break ts,
+                Ok(_) | Err(_) if switch2_start.elapsed() < Duration::from_secs(3) => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("failed to switch back to PD1: {other:?}"),
+            }
+        };
+        let switch2_elapsed = switch2_start.elapsed();
+        assert_eq!(ts2.physical, 1000);
+        assert!(
+            switch2_elapsed < Duration::from_millis(500),
+            "closed-TSO probe after healthy refresh was throttled: took {switch2_elapsed:?}"
+        );
+
+        drop(client);
+        s1.abort();
+        s2.abort();
     }
 }

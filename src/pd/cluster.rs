@@ -33,7 +33,7 @@ pub struct Cluster {
     keyspace_client: keyspacepb::keyspace_client::KeyspaceClient<Channel>,
     resource_manager_client:
         resource_manager::resource_manager_client::ResourceManagerClient<Channel>,
-    members: pdpb::GetMembersResponse,
+    members: std::sync::RwLock<pdpb::GetMembersResponse>,
     tso: TimestampOracle,
 }
 
@@ -57,16 +57,17 @@ impl Cluster {
     /// Return PD member client URLs ordered with the current leader first, followed by other
     /// cluster members (deduplicated, preserving order).
     pub(crate) fn http_urls(&self) -> Vec<String> {
+        let members = self.members.read().unwrap_or_else(|e| e.into_inner());
         let mut urls = Vec::new();
         let mut seen = HashSet::new();
-        if let Some(leader) = &self.members.leader {
+        if let Some(leader) = &members.leader {
             for url in &leader.client_urls {
                 if !url.is_empty() && seen.insert(url.clone()) {
                     urls.push(url.clone());
                 }
             }
         }
-        for member in &self.members.members {
+        for member in &members.members {
             for url in &member.client_urls {
                 if !url.is_empty() && seen.insert(url.clone()) {
                     urls.push(url.clone());
@@ -74,6 +75,26 @@ impl Cluster {
             }
         }
         urls
+    }
+
+    pub(crate) fn is_tso_closed(&self) -> bool {
+        self.tso.is_closed()
+    }
+
+    fn current_leader_matches(&self, resp: &pdpb::GetMembersResponse) -> bool {
+        let current = self.members.read().unwrap_or_else(|e| e.into_inner());
+        match (current.leader.as_ref(), resp.leader.as_ref()) {
+            (Some(cur), Some(next)) => {
+                !next.client_urls.is_empty()
+                    && cur.member_id == next.member_id
+                    && cur.client_urls == next.client_urls
+            }
+            _ => false,
+        }
+    }
+
+    fn update_members_in_place(&self, resp: pdpb::GetMembersResponse) {
+        *self.members.write().unwrap_or_else(|e| e.into_inner()) = resp;
     }
 
     pub async fn get_region(
@@ -364,16 +385,84 @@ impl Connection {
             client,
             keyspace_client,
             resource_manager_client,
-            members,
+            members: std::sync::RwLock::new(members),
             tso,
         };
         Ok(cluster)
     }
 
+    fn has_other_member_urls(&self, members: &pdpb::GetMembersResponse) -> bool {
+        let leader_urls: HashSet<&str> = members
+            .leader
+            .as_ref()
+            .map(|l| l.client_urls.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        members.members.iter().any(|m| {
+            m.client_urls
+                .iter()
+                .any(|u| !u.is_empty() && !leader_urls.contains(u.as_str()))
+        })
+    }
+
+    /// Queries `GetMembers` on the current PD connection first (matching Go
+    /// `pdServiceDiscovery.updateMember`). When the leader is unchanged and the TSO oracle is
+    /// still alive, refreshes the member list in place and returns `Ok(None)` without tearing
+    /// down gRPC channels, resetting the TSO stream, or logging a reconnect warning. Rebuilds the
+    /// `Cluster` (`Ok(Some(next))`) only when `GetMembers` fails, the leader changed, or the TSO
+    /// oracle terminated.
+    // go: pd/client servicediscovery.pdServiceDiscovery.updateMember L2
+    pub(crate) async fn refresh_members_or_reconnect(
+        &self,
+        cluster: &Cluster,
+        timeout: Duration,
+    ) -> Result<Option<Cluster>> {
+        let seed_members = match cluster.get_members(timeout).await {
+            Ok(resp) => {
+                if cluster.current_leader_matches(&resp) && !cluster.is_tso_closed() {
+                    cluster.update_members_in_place(resp);
+                    return Ok(None);
+                }
+                resp
+            }
+            Err(err) => {
+                let prev = cluster
+                    .members
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if !self.has_other_member_urls(&prev) {
+                    return Err(Error::PdClientError(format!(
+                        "failed to update PD members: {err}"
+                    )));
+                }
+                prev
+            }
+        };
+        self.reconnect_with_members(cluster.id, &seed_members, timeout)
+            .await
+            .map(Some)
+    }
+
     // Re-establish connection with PD leader in asynchronous fashion without mutating
     // the caller's existing `Cluster` handle in place.
     // go: pd/client servicediscovery.pdServiceDiscovery.updateMember L2
+    #[allow(dead_code)]
     pub async fn reconnect(&self, cluster: &Cluster, timeout: Duration) -> Result<Cluster> {
+        let seed_members = cluster
+            .members
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.reconnect_with_members(cluster.id, &seed_members, timeout)
+            .await
+    }
+
+    async fn reconnect_with_members(
+        &self,
+        cluster_id: u64,
+        seed_members: &pdpb::GetMembersResponse,
+        timeout: Duration,
+    ) -> Result<Cluster> {
         warn!("updating pd client");
         let start = Instant::now();
         let ConnectedPdClients {
@@ -381,14 +470,14 @@ impl Connection {
             keyspace_client,
             resource_manager_client,
             members,
-        } = self.try_connect_leader(&cluster.members, timeout).await?;
-        let tso = TimestampOracle::new(cluster.id, &client)?;
+        } = self.try_connect_leader(seed_members, timeout).await?;
+        let tso = TimestampOracle::new(cluster_id, &client)?;
         let next = Cluster {
-            id: cluster.id,
+            id: cluster_id,
             client,
             keyspace_client,
             resource_manager_client,
-            members,
+            members: std::sync::RwLock::new(members),
             tso,
         };
 

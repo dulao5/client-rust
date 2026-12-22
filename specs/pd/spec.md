@@ -20,9 +20,9 @@ This document records the behavior of Go's `pd/client` (TSO batching, service di
 ### 1.2 `client-rust` implementation
 
 - `src/pd/cluster.rs` (`Connection`, `Cluster`), `src/pd/retry.rs` (`RetryClient`, `RetryClientTrait`):
-  - `RetryClient::connect` / `connect_with_retry` discovers the PD cluster ID and leader via `GetMembers`, establishes a `tonic::transport::Channel` with keepalive and security settings, and performs coalesced synchronous `reconnect()` on RPC failures (no background periodic membership-watcher loop is spawned).
-  - Unary RPC helpers wrap calls in `retry_core!` (with `reconnect` on transport/leader errors and `pd_client_cmd_handle_cmds_duration_seconds` metrics).
-  - `RetryClient::batch_scan_regions` short-circuits immediately on `Error::Unimplemented` or `tonic::Code::Unimplemented` without sleeping or reconnecting.
+  - `RetryClient::connect` / `connect_with_retry` discovers the PD cluster ID and leader via `GetMembers`, establishes a `tonic::transport::Channel` with keepalive and security settings, and spawns a background `run_background_reconnect` loop (`MemberUpdateInterval = 60s` periodic refresh + lossless `watch::Sender<Option<u64>>` wake signal, cleanly stopped on `Drop` via `watch` shutdown signal and `Weak` ref). On periodic refresh or error-triggered probes, `Connection::refresh_members_or_reconnect` queries `GetMembers` on the existing connection first and refreshes the member list in place without rebuilding gRPC channels, resetting the TSO stream, or emitting a `WARN` whenever the leader is unchanged and the TSO oracle is still alive.
+  - Unary RPC helpers wrap a single attempt in `retry_core!` / `retry_uncounted!` (recording `pd_client_cmd_handle_cmds_duration_seconds` metrics): on transport/leader error (excluding logical empty-region misses, `Unimplemented`, and store-not-found), they call non-blocking `schedule_reconnect(epoch)` (throttled to at most once per `RECONNECT_INTERVAL_SEC = 1s` after a completed probe, and skipping stale epochs) and return the RPC error immediately so caller `BackoffType::PdRpc` (`BoPDRPC`) loops incur 1x RPC timeout per attempt rather than stacking a synchronous reconnect timeout (`dulao5/tidb-rs#1460`).
+  - `RetryClient::batch_scan_regions` short-circuits immediately on `Error::Unimplemented` or `tonic::Code::Unimplemented` without scheduling a reconnect.
   - `RetryClient::update_safepoint` wraps PD `UpdateGCSafePoint`.
 
 ---
@@ -121,7 +121,7 @@ Line-by-line audit of `internal/apicodec` (**64** functions: `40 mapped` [`3 L1 
 | Go Symbol (`pd/client` `85a975a5ca78` / `client-go` `c3b50791b9fb`) | Go Location | `client-rust` Location | Fidelity | Notes |
 |---|---|---|---|---|
 | `servicediscovery.pdServiceDiscovery.Init` | `pd/client/servicediscovery/pd_service_discovery.go` | `src/pd/retry.rs` `RetryClient::connect`, `connect_with_retry` | L2 | `GetMembers` bootstrap + retry |
-| `servicediscovery.pdServiceDiscovery.ScheduleCheckMemberChanged` | `pd/client/servicediscovery/pd_service_discovery.go` | `src/pd/retry.rs` `RetryClient::reconnect` | L2 | Coalesced synchronous reconnect on RPC failure (no background watcher loop) |
+| `servicediscovery.pdServiceDiscovery.ScheduleCheckMemberChanged` | `pd/client/servicediscovery/pd_service_discovery.go` | `src/pd/retry.rs` `RetryClient::schedule_reconnect`, `run_background_reconnect` | L2 | Non-blocking 1-slot signal channel to background `updateMemberLoop` (`60s` periodic refresh + epoch-guarded immediate probe on RPC failure) |
 | `tso.tsoDispatcher` (`processRequests`, `deadlineWatcher`) | `pd/client/clients/tso/dispatcher.go:324` | `src/pd/timestamp.rs` `TimestampOracle` | L2 | Batched `Tso` stream, `3s` batch deadline, `15s` wait backstop |
 | `pd.client.ScanRegions` / `BatchScanRegions` | `pd/client/client.go:994-1094` | `src/pd/cluster.rs`, `src/pd/retry.rs` `scan_regions`, `batch_scan_regions` | L2 | Fast-fail on `Unimplemented`; modern & legacy response decoding |
 | `pd.handleRegionsResponse` / `handleBatchRegionsResponse` | `pd/client/client.go` | `src/pd/retry.rs` `regions_from_scan_response`, `regions_from_batch_scan_response` | L2 | Normalizes zeroed `Peer { id: 0, store_id: 0 }` leaders to `None` |
