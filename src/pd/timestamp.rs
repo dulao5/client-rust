@@ -88,6 +88,13 @@ impl TimestampOracle {
         Ok(TimestampOracle { request_tx })
     }
 
+    /// Returns `true` if the background TSO stream task has terminated (e.g. after consecutive
+    /// stream failures), so `RetryClient` knows it must rebuild the `Cluster` and spawn a fresh
+    /// `TimestampOracle` even if the PD leader member ID / URL did not change.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.request_tx.is_closed()
+    }
+
     // go: client-go oracles.pdOracle.getTimestamp L2
     /// Fetch a timestamp from PD, warning if latency exceeds `30ms` (`oracle/oracles/pd.go:252`).
     pub(crate) async fn get_timestamp(self) -> Result<Timestamp> {

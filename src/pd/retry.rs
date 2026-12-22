@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use log::warn;
-use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
@@ -87,15 +86,18 @@ pub trait RetryClientTrait: Send + Sync {
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 }
 struct ReconnectState {
-    last_connected: Instant,
+    // Timestamp of the last completed reconnect/refresh probe (`None` right after initial connect
+    // so a leader switch immediately after startup is probed without waiting RECONNECT_INTERVAL_SEC,
+    // while subsequent probes are throttled to at most once per `interval_sec`).
+    last_connected: Option<Instant>,
     last_failed: Option<(Instant, String)>,
 }
 
 struct ReconnectShared<Cl> {
     // Current active `(cluster, epoch)` handle; callers clone the `Arc` under a short read lock
     // and drop the guard before awaiting any RPC so in-flight RPCs never block concurrent RPCs or
-    // background reconnects. `epoch` increments on every successful reconnect so stale failures
-    // from an already-replaced `Cluster` do not trigger spurious reconnect probes.
+    // background reconnects. `epoch` increments on every cluster rebuild so stale failures from
+    // an already-replaced `Cluster` do not trigger spurious reconnect probes.
     cluster: RwLock<(Arc<Cl>, u64)>,
     // Serializes reconnect probes and coalesces concurrent callers behind an in-flight attempt.
     reconnect_state: tokio::sync::Mutex<ReconnectState>,
@@ -119,12 +121,14 @@ impl ReconnectShared<Cluster> {
     async fn reconnect(&self, interval_sec: u64) -> Result<()> {
         let reconnect_begin = Instant::now();
         let mut state = self.reconnect_state.lock().await;
-        // If `last_connected + interval_sec` is larger or equal than `reconnect_begin`,
-        // a concurrent reconnect just succeeded while this task waited for the lock.
-        if interval_sec > 0
-            && reconnect_begin <= state.last_connected + Duration::from_secs(interval_sec)
-        {
-            return Ok(());
+        // Throttle back-to-back probes within `interval_sec` of the last successful probe (and
+        // coalesce concurrent waiters that arrived while a probe just succeeded).
+        if interval_sec > 0 {
+            if let Some(last_connected) = state.last_connected {
+                if reconnect_begin <= last_connected + Duration::from_secs(interval_sec) {
+                    return Ok(());
+                }
+            }
         }
         // Coalesce concurrent waiters behind a reconnect that already failed after this task
         // entered `reconnect()`, preventing background store refreshes and foreground TSO calls
@@ -135,15 +139,26 @@ impl ReconnectShared<Cluster> {
             }
         }
         let (current, _) = self.current_cluster().await;
-        match self.connection.reconnect(&current, self.timeout).await {
-            Ok(next) => {
+        match self
+            .connection
+            .refresh_members_or_reconnect(&current, self.timeout)
+            .await
+        {
+            Ok(Some(next)) => {
                 {
                     let mut guard = self.cluster.write().await;
                     guard.0 = Arc::new(next);
                     guard.1 = guard.1.wrapping_add(1);
                 }
                 self.http_client.reset().await;
-                state.last_connected = Instant::now();
+                state.last_connected = Some(Instant::now());
+                state.last_failed = None;
+                Ok(())
+            }
+            Ok(None) => {
+                // Leader unchanged and TSO oracle alive: member list was refreshed in place
+                // without tearing down gRPC channels or resetting the TSO stream.
+                state.last_connected = Some(Instant::now());
                 state.last_failed = None;
                 Ok(())
             }
@@ -156,7 +171,11 @@ impl ReconnectShared<Cluster> {
 }
 
 struct ReconnectWorkerHandle {
-    tx: mpsc::Sender<u64>,
+    // Watch channel holding the highest failed cluster epoch (`None` until first RPC failure).
+    // Using `watch::Sender::send_if_modified` instead of a bounded `mpsc::channel(1)` guarantees
+    // zero lost wakes: a stale-epoch signal sitting unread can never block or drop a newer
+    // current-epoch failure, and an out-of-order stale failure can never overwrite a newer epoch.
+    trigger: watch::Sender<Option<u64>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -169,12 +188,13 @@ impl Drop for ReconnectWorkerHandle {
 // go: pd/client servicediscovery.pdServiceDiscovery.updateMemberLoop L2
 async fn run_background_reconnect(
     weak_shared: Weak<ReconnectShared<Cluster>>,
-    mut rx: mpsc::Receiver<u64>,
+    mut trigger_rx: watch::Receiver<Option<u64>>,
     mut shutdown: watch::Receiver<bool>,
+    member_update_interval: Duration,
 ) {
     let mut ticker = tokio::time::interval_at(
-        tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
-        MEMBER_UPDATE_INTERVAL,
+        tokio::time::Instant::now() + member_update_interval,
+        member_update_interval,
     );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut backoff = UPDATE_MEMBER_BACKOFF_BASE;
@@ -183,10 +203,12 @@ async fn run_background_reconnect(
         let triggered_epoch = tokio::select! {
             biased;
             _ = shutdown.changed() => break,
-            msg = rx.recv() => match msg {
-                Some(epoch) => Some(epoch),
-                None => break,
-            },
+            res = trigger_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                *trigger_rx.borrow_and_update()
+            }
             _ = ticker.tick() => None,
         };
 
@@ -201,12 +223,13 @@ async fn run_background_reconnect(
             }
         }
 
-        // On an active-epoch RPC error, probe immediately (`interval_sec = 0`) so a leader switch
-        // shortly after initial connect is discovered without waiting RECONNECT_INTERVAL_SEC.
+        // Throttle error-triggered probes with `RECONNECT_INTERVAL_SEC` (1s) so repeated RPC
+        // errors do not hammer PD; periodic ticks run every `member_update_interval` and refresh
+        // the member list in place without rebuilding when the leader is unchanged.
         let interval_sec = if triggered_epoch.is_some() {
-            0
-        } else {
             RECONNECT_INTERVAL_SEC
+        } else {
+            0
         };
         let res = tokio::select! {
             biased;
@@ -214,9 +237,15 @@ async fn run_background_reconnect(
             res = shared.reconnect(interval_sec) => res,
         };
 
-        // Drain any coalesced signal queued while this probe was already running so a burst of
-        // foreground failures does not immediately stack another back-to-back probe.
-        while rx.try_recv().is_ok() {}
+        // Mark any same-epoch wakeups that arrived during this probe as seen; if a newer epoch
+        // already superseded it, leave it unseen so the next loop iteration picks it up.
+        let current_epoch = shared.current_epoch().await;
+        let pending = *trigger_rx.borrow();
+        if let Some(pending) = pending {
+            if pending <= current_epoch && triggered_epoch == Some(pending) {
+                let _ = trigger_rx.borrow_and_update();
+            }
+        }
 
         match res {
             Ok(()) => {
@@ -240,7 +269,7 @@ async fn run_background_reconnect(
 pub struct RetryClient<Cl = Cluster> {
     shared: Arc<ReconnectShared<Cl>>,
     cluster_id: u64,
-    // Bounded 1-slot signal channel + shutdown trigger for the background reconnect loop
+    // Lossless watch-based wake signal + shutdown trigger for the background reconnect loop
     // (matching Go `pdServiceDiscovery.checkMembershipCh` / `updateMemberLoop`).
     reconnect_worker: Option<ReconnectWorkerHandle>,
 }
@@ -268,7 +297,7 @@ impl<Cl> RetryClient<Cl> {
             shared: Arc::new(ReconnectShared {
                 cluster: RwLock::new((Arc::new(cluster), 0)),
                 reconnect_state: tokio::sync::Mutex::new(ReconnectState {
-                    last_connected: Instant::now(),
+                    last_connected: None,
                     last_failed: None,
                 }),
                 connection,
@@ -382,6 +411,46 @@ impl RetryClient<Cluster> {
         retry_interval: Duration,
         max_decoding_message_size: usize,
     ) -> Result<RetryClient> {
+        Self::connect_inner(
+            endpoints,
+            security_mgr,
+            timeout,
+            max_retries,
+            retry_interval,
+            max_decoding_message_size,
+            MEMBER_UPDATE_INTERVAL,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn connect_with_member_update_interval(
+        endpoints: &[String],
+        security_mgr: Arc<SecurityManager>,
+        timeout: Duration,
+        member_update_interval: Duration,
+    ) -> Result<RetryClient> {
+        Self::connect_inner(
+            endpoints,
+            security_mgr,
+            timeout,
+            1,
+            Duration::from_millis(10),
+            crate::Config::default().grpc_max_decoding_message_size,
+            member_update_interval,
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        endpoints: &[String],
+        security_mgr: Arc<SecurityManager>,
+        timeout: Duration,
+        max_retries: usize,
+        retry_interval: Duration,
+        max_decoding_message_size: usize,
+        member_update_interval: Duration,
+    ) -> Result<RetryClient> {
         let connection =
             Connection::new(security_mgr).with_max_decoding_message_size(max_decoding_message_size);
         let connected = connection
@@ -391,25 +460,26 @@ impl RetryClient<Cluster> {
         let shared = Arc::new(ReconnectShared {
             cluster: RwLock::new((Arc::new(connected), 0)),
             reconnect_state: tokio::sync::Mutex::new(ReconnectState {
-                last_connected: Instant::now(),
+                last_connected: None,
                 last_failed: None,
             }),
             connection,
             http_client: super::http::PdHttpClient::new(),
             timeout,
         });
-        let (tx, rx) = mpsc::channel(1);
+        let (trigger_tx, trigger_rx) = watch::channel(None);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         tokio::spawn(run_background_reconnect(
             Arc::downgrade(&shared),
-            rx,
+            trigger_rx,
             shutdown_rx,
+            member_update_interval,
         ));
         Ok(RetryClient {
             shared,
             cluster_id,
             reconnect_worker: Some(ReconnectWorkerHandle {
-                tx,
+                trigger: trigger_tx,
                 shutdown: shutdown_tx,
             }),
         })
@@ -499,33 +569,26 @@ impl RetryClientTrait for RetryClient<Cluster> {
     // go: client-go util.InterceptedPDClient.GetRegion L2
     async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
         let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
-        retry!(self, "get_region", PdCmd::GetRegion, |cluster| {
+        // PD returning an empty `region` field is a logical region-miss answer (not a PD
+        // transport/leader failure), so decode it outside `retry!` without scheduling a
+        // reconnect (matching `get_region_by_id` and Go `pd/client`).
+        let timeout = self.shared.timeout;
+        let resp = retry!(self, "get_region", PdCmd::GetRegion, |cluster| {
             let key = key.clone();
-            async {
-                cluster
-                    .get_region(key.clone(), self.shared.timeout)
-                    .await
-                    .and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-            }
-        })
+            async move { cluster.get_region(key, timeout).await }
+        })?;
+        region_from_response(resp, || Error::RegionForKeyNotFound { key })
     }
 
     // go: client-go util.InterceptedPDClient.GetPrevRegion L2
     async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
         let _pd_wait = crate::util::exec_details::PdWaitGuard::new();
-        retry!(self, "get_prev_region", PdCmd::GetPrevRegion, |cluster| {
+        let timeout = self.shared.timeout;
+        let resp = retry!(self, "get_prev_region", PdCmd::GetPrevRegion, |cluster| {
             let key = key.clone();
-            async {
-                cluster
-                    .get_prev_region(key.clone(), self.shared.timeout)
-                    .await
-                    .and_then(|resp| {
-                        region_from_response(resp, || Error::RegionForKeyNotFound { key })
-                    })
-            }
-        })
+            async move { cluster.get_prev_region(key, timeout).await }
+        })?;
+        region_from_response(resp, || Error::RegionForKeyNotFound { key })
     }
 
     // go: client-go util.InterceptedPDClient.GetRegionByID L2
@@ -855,7 +918,17 @@ impl Reconnect for RetryClient<Cluster> {
 
     fn schedule_reconnect(&self, failed_epoch: u64) {
         if let Some(worker) = self.reconnect_worker.as_ref() {
-            let _ = worker.tx.try_send(failed_epoch);
+            // Monotonically retain the highest failed epoch while still waking on repeated
+            // failures of the same epoch: a stale-epoch signal (`prev < failed_epoch`) is
+            // overwritten in place (zero lost wakes), while an out-of-order stale failure
+            // (`prev > failed_epoch`) cannot overwrite a newer epoch backward.
+            worker.trigger.send_if_modified(|slot| match *slot {
+                Some(prev) if prev > failed_epoch => false,
+                _ => {
+                    *slot = Some(failed_epoch);
+                    true
+                }
+            });
         }
     }
 
@@ -3031,5 +3104,243 @@ mod test {
         drop(client);
         s1.abort();
         s2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_periodic_refresh_does_not_rebuild_cluster_when_leader_unchanged() {
+        use std::convert::Infallible;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct SteadyPd {
+            addr: String,
+            member_calls: Arc<AtomicUsize>,
+            tso_calls: Arc<AtomicUsize>,
+            extra_follower: Arc<Mutex<Option<String>>>,
+        }
+
+        impl NamedService for SteadyPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc {
+            addr: String,
+            member_calls: Arc<AtomicUsize>,
+            extra_follower: Arc<Mutex<Option<String>>>,
+        }
+
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                self.member_calls.fetch_add(1, Ordering::SeqCst);
+                let leader = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.addr.clone()],
+                    ..Default::default()
+                };
+                let mut members = vec![leader.clone()];
+                if let Some(follower_url) = self.extra_follower.lock().unwrap().clone() {
+                    members.push(pdpb::Member {
+                        member_id: 2,
+                        client_urls: vec![follower_url],
+                        ..Default::default()
+                    });
+                }
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 202,
+                        ..Default::default()
+                    }),
+                    members,
+                    leader: Some(leader),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct EmptyRegionSvc;
+        impl UnaryService<pdpb::GetRegionRequest> for EmptyRegionSvc {
+            type Response = pdpb::GetRegionResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetRegionRequest>) -> Self::Future {
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetRegionResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 202,
+                        ..Default::default()
+                    }),
+                    region: None,
+                    ..Default::default()
+                })))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for SteadyPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                MembersSvc {
+                                    addr: state.addr,
+                                    member_calls: state.member_calls,
+                                    extra_follower: state.extra_follower,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/GetRegion" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(EmptyRegionSvc, req).await
+                        }
+                        "/pdpb.PD/Tso" => {
+                            state.tso_calls.fetch_add(1, Ordering::SeqCst);
+                            // Keep TSO stream handler simple without breaking the oracle immediately.
+                            futures::future::pending::<http::Response<tonic::body::BoxBody>>().await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("{}", listener.local_addr().unwrap());
+        let member_calls = Arc::new(AtomicUsize::new(0));
+        let tso_calls = Arc::new(AtomicUsize::new(0));
+        let extra_follower = Arc::new(Mutex::new(None));
+
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(SteadyPd {
+                    addr: addr.clone(),
+                    member_calls: member_calls.clone(),
+                    tso_calls: tso_calls.clone(),
+                    extra_follower: extra_follower.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
+        );
+
+        // 1. Periodic refresh across multiple intervals (50ms) when leader is unchanged:
+        //    must refresh members in place WITHOUT rebuilding Cluster, bumping epoch, or resetting TSO.
+        let client = Arc::new(
+            RetryClient::connect_with_member_update_interval(
+                std::slice::from_ref(&addr),
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap(),
+        );
+        let (initial_cluster, initial_epoch) = client.current_cluster().await;
+        let calls_after_connect = member_calls.load(Ordering::SeqCst);
+        *extra_follower.lock().unwrap() = Some("http://127.0.0.1:2389".to_owned());
+
+        sleep(Duration::from_millis(260)).await;
+
+        let (later_cluster, later_epoch) = client.current_cluster().await;
+        let calls_after_ticks = member_calls.load(Ordering::SeqCst);
+        assert!(
+            calls_after_ticks >= calls_after_connect + 3,
+            "expected >= 3 periodic GetMembers refreshes, got before={calls_after_connect}, after={calls_after_ticks}"
+        );
+        assert!(
+            Arc::ptr_eq(&initial_cluster, &later_cluster),
+            "Cluster must NOT be rebuilt when PD leader is unchanged across periodic ticks"
+        );
+        assert_eq!(initial_epoch, later_epoch);
+        assert!(!later_cluster.is_tso_closed());
+        assert_eq!(
+            client.http_urls().await,
+            vec![addr.clone(), "http://127.0.0.1:2389".to_owned()],
+            "member list must refresh in place without rebuilding Cluster"
+        );
+
+        // 2. Logical RegionForKeyNotFound (empty GetRegionResponse) must NOT trigger reconnect,
+        //    and 1s throttle prevents back-to-back error probes when using normal 60s interval.
+        drop(client);
+
+        let client2 = Arc::new(
+            RetryClient::connect(
+                std::slice::from_ref(&addr),
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        );
+        let calls_before_miss = member_calls.load(Ordering::SeqCst);
+        let miss_err = client2
+            .clone()
+            .get_region(b"missing".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(miss_err, Error::RegionForKeyNotFound { .. }));
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            member_calls.load(Ordering::SeqCst),
+            calls_before_miss,
+            "RegionForKeyNotFound must not schedule a PD reconnect"
+        );
+
+        // 3. Error-triggered probes are throttled to at most once per RECONNECT_INTERVAL_SEC (1s).
+        let calls_before_throttle = member_calls.load(Ordering::SeqCst);
+        client2.schedule_reconnect(0);
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            member_calls.load(Ordering::SeqCst),
+            calls_before_throttle + 1,
+            "first error-triggered probe after initial connect must run immediately"
+        );
+        client2.schedule_reconnect(0);
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            member_calls.load(Ordering::SeqCst),
+            calls_before_throttle + 1,
+            "second error-triggered probe within 1s must be throttled"
+        );
+
+        drop(client2);
+        server.abort();
     }
 }
