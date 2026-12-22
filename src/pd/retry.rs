@@ -86,9 +86,10 @@ pub trait RetryClientTrait: Send + Sync {
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta>;
 }
 struct ReconnectState {
-    // Timestamp of the last completed reconnect/refresh probe (`None` right after initial connect
-    // so a leader switch immediately after startup is probed without waiting RECONNECT_INTERVAL_SEC,
-    // while subsequent probes are throttled to at most once per `interval_sec`).
+    // Timestamp of the last completed in-place refresh probe (`None` right after initial connect
+    // or right after a cluster rebuild so a stale-leader rebuild can re-probe immediately without
+    // waiting RECONNECT_INTERVAL_SEC, while subsequent probes on a healthy cluster are throttled
+    // to at most once per `interval_sec`).
     last_connected: Option<Instant>,
     last_failed: Option<(Instant, String)>,
 }
@@ -121,9 +122,16 @@ impl ReconnectShared<Cluster> {
     async fn reconnect(&self, interval_sec: u64) -> Result<()> {
         let reconnect_begin = Instant::now();
         let mut state = self.reconnect_state.lock().await;
-        // Throttle back-to-back probes within `interval_sec` of the last successful probe (and
-        // coalesce concurrent waiters that arrived while a probe just succeeded).
-        if interval_sec > 0 {
+        let (current, _) = self.current_cluster().await;
+        // Throttle back-to-back probes within `interval_sec` of the last healthy in-place refresh
+        // (and coalesce concurrent waiters that arrived while a probe just succeeded), EXCEPT
+        // when:
+        //   1. `current.is_tso_closed()` is true (current connection's TSO stream is already
+        //      dead — e.g. leader stepped down or a rebuild landed on the old leader), OR
+        //   2. `state.last_connected` is `None` (first probe after initial connect OR first
+        //      probe after a cluster rebuild, so a rebuild that picked a stale leader can
+        //      re-probe immediately without waiting `RECONNECT_INTERVAL_SEC`).
+        if interval_sec > 0 && !current.is_tso_closed() {
             if let Some(last_connected) = state.last_connected {
                 if reconnect_begin <= last_connected + Duration::from_secs(interval_sec) {
                     return Ok(());
@@ -138,7 +146,6 @@ impl ReconnectShared<Cluster> {
                 return Err(Error::PdClientError(msg.clone()));
             }
         }
-        let (current, _) = self.current_cluster().await;
         match self
             .connection
             .refresh_members_or_reconnect(&current, self.timeout)
@@ -151,7 +158,9 @@ impl ReconnectShared<Cluster> {
                     guard.1 = guard.1.wrapping_add(1);
                 }
                 self.http_client.reset().await;
-                state.last_connected = Some(Instant::now());
+                // Clear `last_connected` on cluster rebuild so the first follow-up probe on the
+                // freshly built cluster bypasses the 1s throttle if it landed on a stale leader.
+                state.last_connected = None;
                 state.last_failed = None;
                 Ok(())
             }
@@ -3342,5 +3351,315 @@ mod test {
 
         drop(client2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stale_leader_rebuild_with_closed_tso_not_throttled() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicU64;
+        use std::task::Context;
+        use std::task::Poll;
+
+        use futures::stream::BoxStream;
+        use futures::StreamExt;
+        use tonic::codegen::http;
+        use tonic::codegen::Body;
+        use tonic::codegen::BoxFuture;
+        use tonic::codegen::Service;
+        use tonic::codegen::StdError;
+        use tonic::server::NamedService;
+        use tonic::server::StreamingService;
+        use tonic::server::UnaryService;
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct TransferPd {
+            member_id: u64,
+            addr1: String,
+            addr2: String,
+            reported_leader: Arc<AtomicU64>,
+            tso_ok: Arc<AtomicBool>,
+            next_logical: Arc<AtomicU64>,
+        }
+
+        impl NamedService for TransferPd {
+            const NAME: &'static str = "pdpb.PD";
+        }
+
+        struct MembersSvc {
+            addr1: String,
+            addr2: String,
+            reported_leader: Arc<AtomicU64>,
+        }
+
+        impl UnaryService<pdpb::GetMembersRequest> for MembersSvc {
+            type Response = pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+
+            fn call(&mut self, _req: tonic::Request<pdpb::GetMembersRequest>) -> Self::Future {
+                let m1 = pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.addr1.clone()],
+                    ..Default::default()
+                };
+                let m2 = pdpb::Member {
+                    member_id: 2,
+                    client_urls: vec![self.addr2.clone()],
+                    ..Default::default()
+                };
+                let leader = if self.reported_leader.load(Ordering::SeqCst) == 1 {
+                    m1.clone()
+                } else {
+                    m2.clone()
+                };
+                futures::future::ready(Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 303,
+                        ..Default::default()
+                    }),
+                    members: vec![m1, m2],
+                    leader: Some(leader),
+                    ..Default::default()
+                })))
+            }
+        }
+
+        struct TsoSvc {
+            member_id: u64,
+            tso_ok: Arc<AtomicBool>,
+            next_logical: Arc<AtomicU64>,
+        }
+
+        impl StreamingService<pdpb::TsoRequest> for TsoSvc {
+            type Response = pdpb::TsoResponse;
+            type ResponseStream =
+                BoxStream<'static, std::result::Result<pdpb::TsoResponse, tonic::Status>>;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::ResponseStream>, tonic::Status>,
+            >;
+
+            fn call(
+                &mut self,
+                req: tonic::Request<tonic::Streaming<pdpb::TsoRequest>>,
+            ) -> Self::Future {
+                let member_id = self.member_id;
+                let tso_ok = self.tso_ok.clone();
+                let next_logical = self.next_logical.clone();
+                let out = futures::stream::unfold(
+                    (req.into_inner(), false),
+                    move |(mut inbound, done)| {
+                        let tso_ok = tso_ok.clone();
+                        let next_logical = next_logical.clone();
+                        async move {
+                            if done {
+                                return None;
+                            }
+                            let req = match inbound.next().await {
+                                Some(Ok(r)) => r,
+                                _ => return None,
+                            };
+                            if !tso_ok.load(Ordering::SeqCst) {
+                                return Some((
+                                    Err(tonic::Status::unavailable("not leader")),
+                                    (inbound, true),
+                                ));
+                            }
+                            let logical = next_logical
+                                .fetch_add(req.count as u64, Ordering::SeqCst)
+                                + req.count as u64;
+                            let resp = pdpb::TsoResponse {
+                                header: Some(pdpb::ResponseHeader {
+                                    cluster_id: 303,
+                                    ..Default::default()
+                                }),
+                                count: req.count,
+                                timestamp: Some(pdpb::Timestamp {
+                                    physical: (member_id * 1000) as i64,
+                                    logical: logical as i64,
+                                    suffix_bits: 0,
+                                }),
+                            };
+                            Some((Ok(resp), (inbound, false)))
+                        }
+                    },
+                );
+                futures::future::ready(Ok(tonic::Response::new(out.boxed())))
+            }
+        }
+
+        impl<B> Service<http::Request<B>> for TransferPd
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                let state = self.clone();
+                Box::pin(async move {
+                    let resp = match path.as_str() {
+                        "/pdpb.PD/GetMembers" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.unary(
+                                MembersSvc {
+                                    addr1: state.addr1,
+                                    addr2: state.addr2,
+                                    reported_leader: state.reported_leader,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        "/pdpb.PD/Tso" => {
+                            let mut grpc =
+                                tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                            grpc.streaming(
+                                TsoSvc {
+                                    member_id: state.member_id,
+                                    tso_ok: state.tso_ok,
+                                    next_logical: state.next_logical,
+                                },
+                                req,
+                            )
+                            .await
+                        }
+                        other => panic!("unexpected PD path: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = format!("{}", l1.local_addr().unwrap());
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = format!("{}", l2.local_addr().unwrap());
+
+        let reported_leader = Arc::new(AtomicU64::new(1));
+        let pd1_tso_ok = Arc::new(AtomicBool::new(true));
+        let pd2_tso_ok = Arc::new(AtomicBool::new(true));
+        let next_logical = Arc::new(AtomicU64::new(0));
+
+        let s1 = tokio::spawn(
+            Server::builder()
+                .add_service(TransferPd {
+                    member_id: 1,
+                    addr1: addr1.clone(),
+                    addr2: addr2.clone(),
+                    reported_leader: reported_leader.clone(),
+                    tso_ok: pd1_tso_ok.clone(),
+                    next_logical: next_logical.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(l1, true, None).unwrap()),
+        );
+        let s2 = tokio::spawn(
+            Server::builder()
+                .add_service(TransferPd {
+                    member_id: 2,
+                    addr1: addr1.clone(),
+                    addr2: addr2.clone(),
+                    reported_leader: reported_leader.clone(),
+                    tso_ok: pd2_tso_ok.clone(),
+                    next_logical: next_logical.clone(),
+                })
+                .serve_with_incoming(TcpIncoming::from_listener(l2, true, None).unwrap()),
+        );
+
+        let client = Arc::new(
+            RetryClient::connect(
+                &[addr1, addr2],
+                Arc::new(SecurityManager::default()),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        );
+        let ts0 = client.clone().get_timestamp().await.unwrap();
+        assert_eq!(ts0.physical, 1000);
+
+        // Phase 1: PD1's TSO dies while GetMembers still reports stale leader PD1.
+        // The first rebuild completes on epoch 1 still connected to PD1 (whose TSO dies again).
+        pd1_tso_ok.store(false, Ordering::SeqCst);
+        assert!(client.clone().get_timestamp().await.is_err());
+        let wait_stale = Instant::now() + Duration::from_secs(2);
+        while client.current_cluster().await.1 < 1 {
+            assert!(
+                Instant::now() < wait_stale,
+                "timed out waiting for first (stale-leader) rebuild"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // Phase 2: Leadership finishes transferring to PD2. The stale-leader cluster's TSO
+        // dies immediately; the follow-up probe MUST NOT be held by the 1s throttle and must
+        // switch to PD2 well under 1s.
+        reported_leader.store(2, Ordering::SeqCst);
+        let switch1_start = Instant::now();
+        let ts1 = loop {
+            match client.clone().get_timestamp().await {
+                Ok(ts) if ts.physical == 2000 => break ts,
+                Ok(_) | Err(_) if switch1_start.elapsed() < Duration::from_secs(3) => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("failed to switch to PD2: {other:?}"),
+            }
+        };
+        let switch1_elapsed = switch1_start.elapsed();
+        assert_eq!(ts1.physical, 2000);
+        assert!(client.current_cluster().await.1 >= 2);
+        assert!(
+            switch1_elapsed < Duration::from_millis(500),
+            "second probe after stale-leader rebuild was throttled: took {switch1_elapsed:?}"
+        );
+
+        // Phase 3: Even after a healthy in-place refresh sets `last_connected = Some(now)`,
+        // a closed TSO stream on the current cluster still bypasses the 1s throttle.
+        let epoch_before_refresh = client.current_cluster().await.1;
+        client.schedule_reconnect(epoch_before_refresh);
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            client.current_cluster().await.1,
+            epoch_before_refresh,
+            "healthy refresh should update in place and record last_connected"
+        );
+
+        pd2_tso_ok.store(false, Ordering::SeqCst);
+        pd1_tso_ok.store(true, Ordering::SeqCst);
+        reported_leader.store(1, Ordering::SeqCst);
+        let switch2_start = Instant::now();
+        let ts2 = loop {
+            match client.clone().get_timestamp().await {
+                Ok(ts) if ts.physical == 1000 => break ts,
+                Ok(_) | Err(_) if switch2_start.elapsed() < Duration::from_secs(3) => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("failed to switch back to PD1: {other:?}"),
+            }
+        };
+        let switch2_elapsed = switch2_start.elapsed();
+        assert_eq!(ts2.physical, 1000);
+        assert!(
+            switch2_elapsed < Duration::from_millis(500),
+            "closed-TSO probe after healthy refresh was throttled: took {switch2_elapsed:?}"
+        );
+
+        drop(client);
+        s1.abort();
+        s2.abort();
     }
 }
