@@ -365,8 +365,9 @@ impl DiagClient {
         locate_key_with_pd(self.pd.as_ref(), self.keyspace, key).await
     }
 
-    /// Issue a single-region `MvccGetByStartTs` RPC (`CommandPri::Low`) against the region
-    /// containing `key`, retrying region and transport errors within `retry_backoff`.
+    /// Issue a single-region `MvccGetByStartTs` RPC (`CommandPri::Low`, 3600 s execution
+    /// deadline matching Go `pkg/store/helper/helper.go:242`) against the region containing `key`,
+    /// retrying region and transport errors within `retry_backoff`.
     ///
     /// Returns the resolved [`RegionWithLeader`] (with decoded keyspace bounds when enabled)
     /// alongside the raw [`kvrpcpb::MvccGetByStartTsResponse`] (with `key` decoded from keyspace
@@ -421,6 +422,10 @@ pub(crate) async fn locate_key_with_pd(
     decode_region_keyspace(region, keyspace)
 }
 
+/// Per-RPC execution deadline for `MvccGetByStartTs` (matching Go `pkg/store/helper/helper.go:242`
+/// `SendReq(..., time.Hour)` and `client-go` `region_request.go:1395`).
+const MVCC_GET_BY_START_TS_TIMEOUT: Duration = Duration::from_secs(3600);
+
 pub(crate) async fn mvcc_get_by_start_ts_in_region_with_pd(
     pd: Arc<impl PdClient>,
     keyspace: Keyspace,
@@ -458,6 +463,7 @@ pub(crate) async fn mvcc_get_by_start_ts_in_region_with_pd(
             continue;
         }
         req.set_api_version(keyspace.api_version());
+        req.set_max_execution_duration(MVCC_GET_BY_START_TS_TIMEOUT);
 
         let resp_any = match store.client.dispatch(&req).await {
             Ok(resp) => resp,
@@ -1446,6 +1452,11 @@ mod tests {
                     r.context.as_ref().map(|c| c.priority),
                     Some(kvrpcpb::CommandPri::Low as i32),
                     "MvccGetByStartTs must use CommandPri::Low"
+                );
+                assert_eq!(
+                    r.context.as_ref().map(|c| c.max_execution_duration_ms),
+                    Some(3_600_000),
+                    "MvccGetByStartTs must carry 3600 s execution deadline"
                 );
                 let n = calls_hook.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
