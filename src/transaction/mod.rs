@@ -61,6 +61,8 @@ pub use lock::LockResolver;
 pub use lock::LockResolverState;
 pub use lock::ResolveLocksContext;
 pub use lock::ResolveLocksOptions;
+pub use lock::ResolvingLock;
+pub(crate) use lock::ResolvingLocksGuard;
 pub(crate) use requests::new_store_safe_ts_request;
 mod snapshot;
 mod sync_client;

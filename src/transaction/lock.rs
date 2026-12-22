@@ -35,6 +35,7 @@ use crate::request::plan::is_grpc_error;
 use crate::request::CollectSingle;
 use crate::request::Keyspace;
 use crate::request::Plan;
+use crate::request::TruncateKeyspace;
 use crate::store::RegionStore;
 use crate::timestamp::TimestampExt;
 use crate::transaction::requests;
@@ -1133,6 +1134,17 @@ async fn resolve_lock_with_retry(
 /// client-go `ResolvedCacheSize` (txnlock/lock_resolver.go:44).
 pub const RESOLVED_CACHE_SIZE: usize = 2048;
 
+/// An in-flight lock currently being resolved by a snapshot read (`client-go`
+/// `txnlock.ResolvingLock`, `txnkv/txnlock/lock_resolver.go:88-93`).
+// go: client-go txnlock.ResolvingLock L1
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvingLock {
+    pub txn_id: u64,
+    pub lock_txn_id: u64,
+    pub key: Vec<u8>,
+    pub primary: Vec<u8>,
+}
+
 /// The lock-resolution state that client-go keeps per `KVStore`, shared by every request of
 /// one cluster client (reached through [`PdClient::lock_resolver_state`]):
 ///
@@ -1141,11 +1153,27 @@ pub const RESOLVED_CACHE_SIZE: usize = 2048;
 ///   `getResolved` :265) — R6;
 /// - the region-wide `ResolveLock` requests in flight, client-go's `resolveRegionSf`
 ///   singleflight (internal/client/client_collapse.go:82, keyed by region and start_ts),
-///   so that concurrent readers of one locked region send one request — R12.
+///   so that concurrent readers of one locked region send one request — R12;
+/// - the in-flight snapshot-read lock resolutions, `LockResolver.mu.resolving` /
+///   `resolvingConcurrency` (`lock_resolver.go:460-495, 652-669`) for `DATA_LOCK_WAITS`.
 #[derive(Default)]
 pub struct LockResolverState {
     resolved: std::sync::Mutex<ResolvedCache>,
     in_flight: std::sync::Mutex<HashMap<(u64, u64), InFlight>>,
+    resolving: std::sync::Mutex<ResolvingLocksMap>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvingLockEntry {
+    lock_txn_id: u64,
+    key: Vec<u8>,
+    primary: Vec<u8>,
+}
+
+#[derive(Default)]
+struct ResolvingLocksMap {
+    resolving: HashMap<u64, Vec<Option<Vec<ResolvingLockEntry>>>>,
+    resolving_concurrency: HashMap<u64, usize>,
 }
 
 /// The low-resolution timestamp (client-go `GetLowResolutionTimestamp`, pd.go:577): the
@@ -1278,6 +1306,180 @@ impl LockResolverState {
         let result = send.await;
         let _ = tx.send(result.is_ok());
         result
+    }
+
+    fn entries_from_locks(
+        locks: &[kvrpcpb::LockInfo],
+        keyspace: Keyspace,
+    ) -> Vec<ResolvingLockEntry> {
+        locks
+            .iter()
+            .map(|lock| {
+                let key = if matches!(keyspace, Keyspace::Enable { .. }) && lock.key.len() >= 4 {
+                    Key::from(lock.key.clone())
+                        .truncate_keyspace(keyspace)
+                        .into()
+                } else {
+                    lock.key.clone()
+                };
+                let primary = if matches!(keyspace, Keyspace::Enable { .. })
+                    && lock.primary_lock.len() >= 4
+                {
+                    Key::from(lock.primary_lock.clone())
+                        .truncate_keyspace(keyspace)
+                        .into()
+                } else {
+                    lock.primary_lock.clone()
+                };
+                ResolvingLockEntry {
+                    lock_txn_id: lock.lock_version,
+                    key,
+                    primary,
+                }
+            })
+            .collect()
+    }
+
+    // go: client-go txnlock.LockResolver.RecordResolvingLocks L1
+    /// Record locks being resolved by a snapshot read with `caller_start_ts` and return a token
+    /// for subsequent [`Self::update_resolving_locks`] / [`Self::resolve_locks_done`] calls.
+    pub fn record_resolving_locks(
+        &self,
+        locks: &[kvrpcpb::LockInfo],
+        caller_start_ts: u64,
+    ) -> usize {
+        self.record_resolving_locks_in_keyspace(locks, caller_start_ts, Keyspace::Disable)
+    }
+
+    pub(crate) fn record_resolving_locks_in_keyspace(
+        &self,
+        locks: &[kvrpcpb::LockInfo],
+        caller_start_ts: u64,
+        keyspace: Keyspace,
+    ) -> usize {
+        let entries = Self::entries_from_locks(locks, keyspace);
+        let mut guard = self.resolving.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = guard.resolving.entry(caller_start_ts).or_default();
+        let token = slots.len();
+        slots.push(Some(entries));
+        *guard
+            .resolving_concurrency
+            .entry(caller_start_ts)
+            .or_insert(0) += 1;
+        token
+    }
+
+    // go: client-go txnlock.LockResolver.UpdateResolvingLocks L1
+    /// Update the locks recorded for `(caller_start_ts, token)` on a subsequent retry iteration.
+    pub fn update_resolving_locks(
+        &self,
+        locks: &[kvrpcpb::LockInfo],
+        caller_start_ts: u64,
+        token: usize,
+    ) {
+        self.update_resolving_locks_in_keyspace(locks, caller_start_ts, token, Keyspace::Disable);
+    }
+
+    pub(crate) fn update_resolving_locks_in_keyspace(
+        &self,
+        locks: &[kvrpcpb::LockInfo],
+        caller_start_ts: u64,
+        token: usize,
+        keyspace: Keyspace,
+    ) {
+        let entries = Self::entries_from_locks(locks, keyspace);
+        let mut guard = self.resolving.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slots) = guard.resolving.get_mut(&caller_start_ts) {
+            if let Some(slot) = slots.get_mut(token) {
+                *slot = Some(entries);
+            }
+        }
+    }
+
+    // go: client-go txnlock.LockResolver.ResolveLocksDone L1
+    /// Clear the locks recorded for `(caller_start_ts, token)` once the read finishes or aborts.
+    pub fn resolve_locks_done(&self, caller_start_ts: u64, token: usize) {
+        let mut guard = self.resolving.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slots) = guard.resolving.get_mut(&caller_start_ts) {
+            if let Some(slot) = slots.get_mut(token) {
+                *slot = None;
+            }
+        }
+        if let Some(count) = guard.resolving_concurrency.get_mut(&caller_start_ts) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.resolving.remove(&caller_start_ts);
+                guard.resolving_concurrency.remove(&caller_start_ts);
+            }
+        }
+    }
+
+    // go: client-go txnlock.LockResolver.Resolving L1
+    /// Return a snapshot of all locks currently being resolved by snapshot reads on this client.
+    pub fn resolving(&self) -> Vec<ResolvingLock> {
+        let guard = self.resolving.lock().unwrap_or_else(|e| e.into_inner());
+        let mut result = Vec::new();
+        for (&txn_id, slots) in &guard.resolving {
+            for slot in slots.iter().flatten() {
+                for entry in slot {
+                    result.push(ResolvingLock {
+                        txn_id,
+                        lock_txn_id: entry.lock_txn_id,
+                        key: entry.key.clone(),
+                        primary: entry.primary.clone(),
+                    });
+                }
+            }
+        }
+        result
+    }
+}
+
+/// RAII guard mirroring `client-go`'s `RecordResolvingLocks` / `UpdateResolvingLocks` /
+/// `defer ResolveLocksDone` across an entire snapshot read retry loop (including backoff sleeps),
+/// ensuring future cancellation or panic never leaks entries in [`LockResolverState`].
+pub(crate) struct ResolvingLocksGuard<PdC: PdClient> {
+    pd_client: Arc<PdC>,
+    recorded: Option<(u64, usize)>,
+}
+
+impl<PdC: PdClient> ResolvingLocksGuard<PdC> {
+    pub(crate) fn new(pd_client: Arc<PdC>) -> Self {
+        Self {
+            pd_client,
+            recorded: None,
+        }
+    }
+
+    pub(crate) fn record_or_update(
+        &mut self,
+        caller_start_ts: u64,
+        locks: &[kvrpcpb::LockInfo],
+        keyspace: Keyspace,
+    ) {
+        let Some(state) = self.pd_client.lock_resolver_state() else {
+            return;
+        };
+        match self.recorded {
+            None => {
+                let token =
+                    state.record_resolving_locks_in_keyspace(locks, caller_start_ts, keyspace);
+                self.recorded = Some((caller_start_ts, token));
+            }
+            Some((recorded_ts, token)) => {
+                state.update_resolving_locks_in_keyspace(locks, recorded_ts, token, keyspace);
+            }
+        }
+    }
+}
+
+impl<PdC: PdClient> Drop for ResolvingLocksGuard<PdC> {
+    fn drop(&mut self) {
+        if let Some((caller_start_ts, token)) = self.recorded.take() {
+            if let Some(state) = self.pd_client.lock_resolver_state() {
+                state.resolve_locks_done(caller_start_ts, token);
+            }
+        }
     }
 }
 
@@ -4579,6 +4781,262 @@ mod tests {
             assert!(
                 outcome.accessible.is_empty(),
                 "undetermined action={raw_action} must not classify lock as ReadVerdict::Access"
+            );
+        }
+    }
+
+    #[test]
+    fn resolving_locks_state_lifecycle_and_concurrency() {
+        let state = LockResolverState::default();
+        assert!(state.resolving().is_empty());
+
+        let lock1 = kvrpcpb::LockInfo {
+            key: b"k1".to_vec(),
+            primary_lock: b"p1".to_vec(),
+            lock_version: 100,
+            ..Default::default()
+        };
+        let lock2 = kvrpcpb::LockInfo {
+            key: b"k2".to_vec(),
+            primary_lock: b"p2".to_vec(),
+            lock_version: 200,
+            ..Default::default()
+        };
+        let lock3 = kvrpcpb::LockInfo {
+            key: b"k3".to_vec(),
+            primary_lock: b"p3".to_vec(),
+            lock_version: 300,
+            ..Default::default()
+        };
+
+        // Two concurrent snapshot reads sharing caller_start_ts = 500.
+        let tok_a = state.record_resolving_locks(std::slice::from_ref(&lock1), 500);
+        let tok_b = state.record_resolving_locks(std::slice::from_ref(&lock2), 500);
+        assert_eq!(tok_a, 0);
+        assert_eq!(tok_b, 1);
+
+        let snap = state.resolving();
+        assert_eq!(snap.len(), 2);
+        assert!(snap.contains(&ResolvingLock {
+            txn_id: 500,
+            lock_txn_id: 100,
+            key: b"k1".to_vec(),
+            primary: b"p1".to_vec(),
+        }));
+        assert!(snap.contains(&ResolvingLock {
+            txn_id: 500,
+            lock_txn_id: 200,
+            key: b"k2".to_vec(),
+            primary: b"p2".to_vec(),
+        }));
+
+        // Update slot A in place.
+        state.update_resolving_locks(std::slice::from_ref(&lock3), 500, tok_a);
+        let snap = state.resolving();
+        assert_eq!(snap.len(), 2);
+        assert!(snap.contains(&ResolvingLock {
+            txn_id: 500,
+            lock_txn_id: 300,
+            key: b"k3".to_vec(),
+            primary: b"p3".to_vec(),
+        }));
+        assert!(snap.contains(&ResolvingLock {
+            txn_id: 500,
+            lock_txn_id: 200,
+            key: b"k2".to_vec(),
+            primary: b"p2".to_vec(),
+        }));
+
+        // Completing slot A keeps slot B intact.
+        state.resolve_locks_done(500, tok_a);
+        assert_eq!(
+            state.resolving(),
+            vec![ResolvingLock {
+                txn_id: 500,
+                lock_txn_id: 200,
+                key: b"k2".to_vec(),
+                primary: b"p2".to_vec(),
+            }]
+        );
+
+        // Completing slot B removes the caller_start_ts bucket completely.
+        state.resolve_locks_done(500, tok_b);
+        assert!(state.resolving().is_empty());
+
+        // Keyspace truncation strips 4-byte prefix and safely handles short keys.
+        let ks = Keyspace::Enable { keyspace_id: 7 };
+        let enc_lock = kvrpcpb::LockInfo {
+            key: Key::from(b"row1".to_vec())
+                .encode_keyspace(ks, KeyMode::Txn)
+                .into(),
+            primary_lock: Key::from(b"pk1".to_vec())
+                .encode_keyspace(ks, KeyMode::Txn)
+                .into(),
+            lock_version: 400,
+            ..Default::default()
+        };
+        let short_lock = kvrpcpb::LockInfo {
+            key: b"xy".to_vec(),
+            primary_lock: b"z".to_vec(),
+            lock_version: 401,
+            ..Default::default()
+        };
+        let tok_ks = state.record_resolving_locks_in_keyspace(&[enc_lock, short_lock], 600, ks);
+        let snap = state.resolving();
+        assert_eq!(
+            snap,
+            vec![
+                ResolvingLock {
+                    txn_id: 600,
+                    lock_txn_id: 400,
+                    key: b"row1".to_vec(),
+                    primary: b"pk1".to_vec(),
+                },
+                ResolvingLock {
+                    txn_id: 600,
+                    lock_txn_id: 401,
+                    key: b"xy".to_vec(),
+                    primary: b"z".to_vec(),
+                },
+            ]
+        );
+        state.resolve_locks_done(600, tok_ks);
+        assert!(state.resolving().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolving_locks_guard_cleans_up_on_drop_and_snapshot_read_records() {
+        use crate::request::Plan;
+        use crate::request::PlanBuilder;
+        use crate::transaction::requests::new_get_request;
+
+        let pd = Arc::new(MockPdClient::new(MockKvClient::default()));
+        {
+            let mut guard = ResolvingLocksGuard::new(pd.clone());
+            guard.record_or_update(
+                777,
+                &[kvrpcpb::LockInfo {
+                    key: b"gk".to_vec(),
+                    primary_lock: b"gp".to_vec(),
+                    lock_version: 88,
+                    ..Default::default()
+                }],
+                Keyspace::Disable,
+            );
+            assert_eq!(pd.lock_resolver_state().unwrap().resolving().len(), 1);
+        }
+        assert!(
+            pd.lock_resolver_state().unwrap().resolving().is_empty(),
+            "dropping ResolvingLocksGuard must clear resolving entries"
+        );
+
+        // Snapshot Get through ResolveLock::execute with read_hints: Some records during
+        // CheckTxnStatus + backoff sleep and clears on completion; write path (read_hints: None)
+        // must NOT record.
+        for is_read in [true, false] {
+            let observed_during_resolve =
+                Arc::new(std::sync::Mutex::new(Vec::<ResolvingLock>::new()));
+            let observed_c = observed_during_resolve.clone();
+            let pd_cell: Arc<std::sync::OnceLock<Arc<MockPdClient>>> =
+                Arc::new(std::sync::OnceLock::new());
+            let pd_cell_c = pd_cell.clone();
+            let get_calls = Arc::new(AtomicUsize::new(0));
+            let get_calls_c = get_calls.clone();
+
+            let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if req.is::<kvrpcpb::GetRequest>() {
+                    if get_calls_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(Box::new(kvrpcpb::GetResponse {
+                            error: Some(kvrpcpb::KeyError {
+                                locked: Some(kvrpcpb::LockInfo {
+                                    key: b"rk".to_vec(),
+                                    primary_lock: b"rp".to_vec(),
+                                    lock_version: 555,
+                                    lock_ttl: 60_000,
+                                    lock_type: kvrpcpb::Op::Put as i32,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"val".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    if let Some(pd_ref) = pd_cell_c.get() {
+                        *observed_c.lock().unwrap() =
+                            pd_ref.lock_resolver_state().unwrap().resolving();
+                    }
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        lock_ttl: 0,
+                        commit_version: 0,
+                        action: kvrpcpb::Action::LockNotExistRollback as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in snapshot resolving test");
+            });
+
+            let pd = Arc::new(MockPdClient::new(kv));
+            pd_cell.set(pd.clone()).ok().unwrap();
+
+            let ts = Timestamp::from_version(999);
+            let req = new_get_request(b"rk".to_vec(), 999);
+            let resp = if is_read {
+                PlanBuilder::new(pd.clone(), Keyspace::Disable, req)
+                    .resolve_lock_for_read(
+                        ts,
+                        Backoff::no_jitter_backoff(1, 1, 3),
+                        Keyspace::Disable,
+                        ReadLockHints::new(999),
+                        false,
+                    )
+                    .retry_multi_region(Backoff::no_backoff())
+                    .merge(CollectSingle)
+                    .plan()
+                    .execute()
+                    .await
+                    .unwrap()
+            } else {
+                PlanBuilder::new(pd.clone(), Keyspace::Disable, req)
+                    .resolve_lock(ts, Backoff::no_jitter_backoff(1, 1, 3), Keyspace::Disable)
+                    .retry_multi_region(Backoff::no_backoff())
+                    .merge(CollectSingle)
+                    .plan()
+                    .execute()
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(resp.value, b"val");
+
+            let seen = observed_during_resolve.lock().unwrap().clone();
+            if is_read {
+                assert_eq!(
+                    seen,
+                    vec![ResolvingLock {
+                        txn_id: 999,
+                        lock_txn_id: 555,
+                        key: b"rk".to_vec(),
+                        primary: b"rp".to_vec(),
+                    }],
+                    "snapshot read path must record resolving lock while resolving"
+                );
+            } else {
+                assert!(
+                    seen.is_empty(),
+                    "non-read path (read_hints = None) must not record resolving lock"
+                );
+            }
+            assert!(
+                pd.lock_resolver_state().unwrap().resolving().is_empty(),
+                "resolving locks must be empty after request finishes"
             );
         }
     }

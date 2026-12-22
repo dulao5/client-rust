@@ -489,7 +489,7 @@ impl Client {
     /// Diagnostic HTTP calls use an independent per-address HTTP/1.1 client isolated from
     /// `SafeTsCache`'s `PdHttpClient`.
     pub fn diag_client(&self) -> super::DiagClient {
-        super::DiagClient::new(self.pd.clone())
+        super::DiagClient::new(self.pd.clone(), self.keyspace)
     }
 
     /// Fetch MVCC debug metadata for `key` (`MvccGetByKey`).

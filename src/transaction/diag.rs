@@ -10,7 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::backoff::Backoff;
 use crate::internal_err;
+use crate::metrics::BackoffType;
 use crate::pd::DiagHttpClient;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
@@ -20,7 +22,12 @@ use crate::proto::metapb;
 use crate::proto::pdpb;
 use crate::proto::resource_manager;
 use crate::region::RegionWithLeader;
+use crate::request::keyspace::decode_range_checked;
+use crate::request::keyspace::encode_range_bytes;
+use crate::request::keyspace::KeyMode;
+use crate::request::keyspace::Keyspace;
 use crate::store::StoreType;
+use crate::transaction::ResolvingLock;
 use crate::Error;
 use crate::Result;
 
@@ -32,12 +39,17 @@ use crate::Result;
 pub struct DiagClient {
     pd: Arc<PdRpcClient>,
     diag_http: Arc<DiagHttpClient>,
+    keyspace: Keyspace,
 }
 
 impl DiagClient {
-    pub(crate) fn new(pd: Arc<PdRpcClient>) -> Self {
+    pub(crate) fn new(pd: Arc<PdRpcClient>, keyspace: Keyspace) -> Self {
         let diag_http = pd.diag_http_client();
-        Self { pd, diag_http }
+        Self {
+            pd,
+            diag_http,
+            keyspace,
+        }
     }
 
     /// Fetch all stores from PD (`GetAllStores` RPC).
@@ -252,6 +264,109 @@ impl DiagClient {
     pub async fn connect_grpc(&self, addr: &str) -> Result<tonic::transport::Channel> {
         self.pd.security_mgr().connect(addr, |ch| ch).await
     }
+
+    /// Return a point-in-time snapshot of all locks currently being resolved on snapshot read
+    /// paths (`get`, `batch_get`, `scan`) for this client.
+    // go: client-go txnlock.LockResolver.Resolving L1
+    pub fn resolving_locks(&self) -> Vec<ResolvingLock> {
+        self.pd
+            .lock_resolver_state()
+            .map(crate::transaction::LockResolverState::resolving)
+            .unwrap_or_default()
+    }
+
+    /// Fetch the active scheduling operator (if any) for `region_id` from PD (`GetOperator` RPC).
+    ///
+    /// Matches Go `pd/client` (`client.go:1345-1364`): returns the raw
+    /// [`pdpb::GetOperatorResponse`] without converting `header.error` (such as
+    /// `"operator not found"`) into an `Err`.
+    // go: pd/client pd.client.GetOperator L2
+    pub async fn get_operator(&self, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
+        self.pd
+            .pd_retry_client()
+            .clone()
+            .get_operator(region_id)
+            .await
+    }
+
+    /// Check whether `region_id` currently has a running `scatter-region` operator on PD.
+    ///
+    /// Matches `client-go` `KVStore.CheckRegionInScattering` (`tikv/split_region.go:320-338`):
+    /// returns `Ok(true)` iff PD reports `desc == b"scatter-region"` and
+    /// `status == pdpb::OperatorStatus::Running`, `Ok(false)` for any other response (including
+    /// `"operator not found"`), and retries transport errors using `BackoffType::RegionMiss`
+    /// within a 20 s time budget.
+    // go: client-go tikv.KVStore.CheckRegionInScattering L2
+    pub async fn check_region_in_scattering(&self, region_id: u64) -> Result<bool> {
+        let mut bo = Backoff::time_budget(20_000).start();
+        self.check_region_in_scattering_with_backoff(region_id, &mut bo)
+            .await
+    }
+
+    pub(crate) async fn check_region_in_scattering_with_backoff(
+        &self,
+        region_id: u64,
+        bo: &mut Backoff,
+    ) -> Result<bool> {
+        loop {
+            match self.get_operator(region_id).await {
+                Ok(resp) => {
+                    return Ok(resp.desc == b"scatter-region"
+                        && resp.status == pdpb::OperatorStatus::Running as i32);
+                }
+                Err(err) => {
+                    bo.backoff(BackoffType::RegionMiss, err).await?;
+                }
+            }
+        }
+    }
+
+    /// Load and cache all regions overlapping `[start_key, end_key)` (empty `end_key` = `+inf`)
+    /// directly from PD, preserving each region's full [`metapb::Region`] metadata (`peers`,
+    /// epoch) and leader peer.
+    ///
+    /// Handles API v2 keyspace encoding/decoding for `[start_key, end_key)` and returned region
+    /// bounds when the client is configured with a keyspace.
+    // go: client-go locate.RegionCache.LoadRegionsInKeyRange L2
+    pub async fn load_regions_in_key_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_sleep_ms: u64,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let (start, end) = if matches!(self.keyspace, Keyspace::Enable { .. }) {
+            encode_range_bytes(start_key, end_key, self.keyspace, KeyMode::Txn)
+        } else {
+            (start_key.to_vec(), end_key.to_vec())
+        };
+        let mut bo = Backoff::time_budget(max_sleep_ms).start();
+        let regions = self
+            .pd
+            .load_regions_in_key_range(&mut bo, start, end)
+            .await?;
+        if !matches!(self.keyspace, Keyspace::Enable { .. }) {
+            return Ok(regions);
+        }
+        regions
+            .into_iter()
+            .map(|region| {
+                let (decoded_start, decoded_end) = decode_range_checked(
+                    &region.region.start_key,
+                    &region.region.end_key,
+                    self.keyspace,
+                    KeyMode::Txn,
+                )?;
+                let mut meta = (*region.region).clone();
+                meta.start_key = decoded_start;
+                meta.end_key = decoded_end;
+                let has_down_peers = region.has_down_peers();
+                let mut decoded =
+                    RegionWithLeader::new(meta, region.leader).with_down_peers(has_down_peers);
+                decoded.buckets = region.buckets;
+                Ok(decoded)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +404,10 @@ mod tests {
         stores: Vec<metapb::Store>,
         region: metapb::Region,
         get_members_calls: Arc<AtomicUsize>,
+        /// 0 = running scatter-region, 1 = finished scatter-region, 2 = running balance-leader,
+        /// 3 = header.error "operator not found" with empty desc, 4 = fail once with Unavailable then running scatter-region.
+        operator_mode: Arc<AtomicU8>,
+        operator_calls: Arc<AtomicUsize>,
     }
 
     impl NamedService for MockPdService {
@@ -460,6 +579,131 @@ mod tests {
                             }
                         }
                         Ok(grpc.unary(H(this.region), req).await)
+                    }
+                    "/pdpb.PD/ScanRegions" => {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        struct H(metapb::Region);
+                        impl UnaryService<pdpb::ScanRegionsRequest> for H {
+                            type Response = pdpb::ScanRegionsResponse;
+                            type Future = std::future::Ready<
+                                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+                            >;
+                            fn call(
+                                &mut self,
+                                _req: tonic::Request<pdpb::ScanRegionsRequest>,
+                            ) -> Self::Future {
+                                let leader = self.0.peers.first().cloned();
+                                std::future::ready(Ok(tonic::Response::new(
+                                    pdpb::ScanRegionsResponse {
+                                        header: Some(pdpb::ResponseHeader {
+                                            cluster_id: 42,
+                                            ..Default::default()
+                                        }),
+                                        regions: vec![pdpb::Region {
+                                            region: Some(self.0.clone()),
+                                            leader,
+                                            ..Default::default()
+                                        }],
+                                        ..Default::default()
+                                    },
+                                )))
+                            }
+                        }
+                        Ok(grpc.unary(H(this.region), req).await)
+                    }
+                    "/pdpb.PD/GetOperator" => {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        let mode = this.operator_mode.load(Ordering::SeqCst);
+                        let call_idx = this.operator_calls.fetch_add(1, Ordering::SeqCst);
+                        struct H(u8, usize);
+                        impl UnaryService<pdpb::GetOperatorRequest> for H {
+                            type Response = pdpb::GetOperatorResponse;
+                            type Future = std::future::Ready<
+                                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+                            >;
+                            fn call(
+                                &mut self,
+                                req: tonic::Request<pdpb::GetOperatorRequest>,
+                            ) -> Self::Future {
+                                let region_id = req.into_inner().region_id;
+                                match self.0 {
+                                    0 => std::future::ready(Ok(tonic::Response::new(
+                                        pdpb::GetOperatorResponse {
+                                            header: Some(pdpb::ResponseHeader {
+                                                cluster_id: 42,
+                                                ..Default::default()
+                                            }),
+                                            region_id,
+                                            desc: b"scatter-region".to_vec(),
+                                            status: pdpb::OperatorStatus::Running as i32,
+                                            ..Default::default()
+                                        },
+                                    ))),
+                                    1 => std::future::ready(Ok(tonic::Response::new(
+                                        pdpb::GetOperatorResponse {
+                                            header: Some(pdpb::ResponseHeader {
+                                                cluster_id: 42,
+                                                ..Default::default()
+                                            }),
+                                            region_id,
+                                            desc: b"scatter-region".to_vec(),
+                                            status: pdpb::OperatorStatus::Success as i32,
+                                            ..Default::default()
+                                        },
+                                    ))),
+                                    2 => std::future::ready(Ok(tonic::Response::new(
+                                        pdpb::GetOperatorResponse {
+                                            header: Some(pdpb::ResponseHeader {
+                                                cluster_id: 42,
+                                                ..Default::default()
+                                            }),
+                                            region_id,
+                                            desc: b"balance-leader".to_vec(),
+                                            status: pdpb::OperatorStatus::Running as i32,
+                                            ..Default::default()
+                                        },
+                                    ))),
+                                    3 => std::future::ready(Ok(tonic::Response::new(
+                                        pdpb::GetOperatorResponse {
+                                            header: Some(pdpb::ResponseHeader {
+                                                cluster_id: 42,
+                                                error: Some(pdpb::Error {
+                                                    message: "operator not found".to_owned(),
+                                                    ..Default::default()
+                                                }),
+                                            }),
+                                            region_id,
+                                            desc: Vec::new(),
+                                            status: 0,
+                                            ..Default::default()
+                                        },
+                                    ))),
+                                    _ => {
+                                        if self.1 == 0 {
+                                            std::future::ready(Err(tonic::Status::unavailable(
+                                                "transient pd operator error",
+                                            )))
+                                        } else {
+                                            std::future::ready(Ok(tonic::Response::new(
+                                                pdpb::GetOperatorResponse {
+                                                    header: Some(pdpb::ResponseHeader {
+                                                        cluster_id: 42,
+                                                        ..Default::default()
+                                                    }),
+                                                    region_id,
+                                                    desc: b"scatter-region".to_vec(),
+                                                    status: pdpb::OperatorStatus::Running as i32,
+                                                    ..Default::default()
+                                                },
+                                            )))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(grpc.unary(H(mode, call_idx), req).await)
                     }
                     _ => Ok(http::Response::builder()
                         .status(200)
@@ -790,6 +1034,8 @@ mod tests {
             ..Default::default()
         };
         let get_members_calls = Arc::new(AtomicUsize::new(0));
+        let operator_mode = Arc::new(AtomicU8::new(0));
+        let operator_calls = Arc::new(AtomicUsize::new(0));
         let rm_mode = Arc::new(AtomicU8::new(0));
         let rm_calls = Arc::new(AtomicUsize::new(0));
         let pd_service = MockPdService {
@@ -798,6 +1044,8 @@ mod tests {
             stores: stores.clone(),
             region,
             get_members_calls: get_members_calls.clone(),
+            operator_mode: operator_mode.clone(),
+            operator_calls: operator_calls.clone(),
         };
         let rm_service = MockResourceManagerService {
             groups: vec![resource_manager::ResourceGroup {
@@ -958,6 +1206,78 @@ mod tests {
             .into_inner();
         assert_eq!(info.items.len(), 1);
         assert_eq!(info.items[0].name, "cpu-logical-cores");
+
+        // resolving_locks exposes LockResolverState snapshot
+        assert!(diag.resolving_locks().is_empty());
+        let tok = diag
+            .pd
+            .lock_resolver_state()
+            .unwrap()
+            .record_resolving_locks(
+                &[kvrpcpb::LockInfo {
+                    key: b"lk".to_vec(),
+                    primary_lock: b"lp".to_vec(),
+                    lock_version: 321,
+                    ..Default::default()
+                }],
+                654,
+            );
+        assert_eq!(
+            diag.resolving_locks(),
+            vec![ResolvingLock {
+                txn_id: 654,
+                lock_txn_id: 321,
+                key: b"lk".to_vec(),
+                primary: b"lp".to_vec(),
+            }]
+        );
+        diag.pd
+            .lock_resolver_state()
+            .unwrap()
+            .resolve_locks_done(654, tok);
+        assert!(diag.resolving_locks().is_empty());
+
+        // get_operator & check_region_in_scattering (running, finished, non-scatter,
+        // header.error "operator not found", and transient gRPC retry)
+        operator_mode.store(0, Ordering::SeqCst);
+        let op = diag.get_operator(77).await.unwrap();
+        assert_eq!(op.desc, b"scatter-region");
+        assert_eq!(op.status, pdpb::OperatorStatus::Running as i32);
+        assert!(diag.check_region_in_scattering(77).await.unwrap());
+
+        operator_mode.store(1, Ordering::SeqCst);
+        assert!(!diag.check_region_in_scattering(77).await.unwrap());
+
+        operator_mode.store(2, Ordering::SeqCst);
+        assert!(!diag.check_region_in_scattering(77).await.unwrap());
+
+        operator_mode.store(3, Ordering::SeqCst);
+        let not_found_op = diag.get_operator(77).await.unwrap();
+        assert!(not_found_op
+            .header
+            .as_ref()
+            .and_then(|h| h.error.as_ref())
+            .is_some());
+        assert!(
+            !diag.check_region_in_scattering(77).await.unwrap(),
+            "PD 'operator not found' header error must return Ok(false) immediately"
+        );
+
+        operator_calls.store(0, Ordering::SeqCst);
+        operator_mode.store(4, Ordering::SeqCst);
+        assert!(diag.check_region_in_scattering(77).await.unwrap());
+        assert!(operator_calls.load(Ordering::SeqCst) >= 2);
+
+        // load_regions_in_key_range preserves metapb::Region peers and leader
+        let loaded = diag
+            .load_regions_in_key_range(b"", b"", 5_000)
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id(), 77);
+        assert_eq!(loaded[0].region.peers.len(), 1);
+        assert_eq!(loaded[0].region.peers[0].id, 78);
+        assert_eq!(loaded[0].leader.as_ref().map(|p| p.store_id), Some(1));
 
         http_srv.abort();
         kv_srv.abort();

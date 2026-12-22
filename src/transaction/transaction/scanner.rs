@@ -641,6 +641,8 @@ impl<PdC: PdClient> KVScanner<PdC> {
         let mut request_source = RequestSourceState::default();
         let mut trace_send_seq = 0u64;
         let mut trace_attempt = 0u32;
+        let mut resolving_guard =
+            crate::transaction::ResolvingLocksGuard::new(self.pd_client.clone());
 
         'locate: loop {
             let (enc_lower, enc_upper) = if !self.reverse {
@@ -865,6 +867,11 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 let Some(lock) = key_err.locked else {
                     return Err(Error::KeyError(Box::new(key_err)));
                 };
+                resolving_guard.record_or_update(
+                    self.timestamp.version(),
+                    std::slice::from_ref(&lock),
+                    keyspace,
+                );
                 let found = resolve_locks_with_expiry(
                     vec![lock],
                     self.timestamp.clone(),

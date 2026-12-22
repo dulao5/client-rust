@@ -310,6 +310,18 @@ impl RetryClient<Cluster> {
         })
     }
 
+    /// Fetch the active scheduling operator for `region_id` from PD, reconnecting on transient
+    /// transport failures.
+    // go: pd/client pd.client.GetOperator L2
+    pub(crate) async fn get_operator(
+        self: Arc<Self>,
+        region_id: u64,
+    ) -> Result<pdpb::GetOperatorResponse> {
+        retry_uncounted!(self, "get_operator", |cluster| async {
+            cluster.get_operator(region_id, self.timeout).await
+        })
+    }
+
     /// Fetch all stores from PD, optionally asking PD to exclude tombstone stores.
     pub(crate) async fn get_all_stores_with_options(
         self: Arc<Self>,
