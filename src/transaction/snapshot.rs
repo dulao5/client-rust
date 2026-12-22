@@ -185,6 +185,18 @@ impl Snapshot {
         self.transaction.rpc_target_observer()
     }
 
+    /// Attach or clear an opt-in per-attempt [`RpcTraceObserver`](crate::RpcTraceObserver)
+    /// invoked with [`RpcTraceEvent`](crate::RpcTraceEvent) after each KV or coprocessor RPC
+    /// attempt completes.
+    pub fn set_rpc_trace_observer(&mut self, observer: Option<crate::RpcTraceObserver>) {
+        self.transaction.set_rpc_trace_observer(observer);
+    }
+
+    /// Return the currently attached [`RpcTraceObserver`](crate::RpcTraceObserver), if any.
+    pub fn rpc_trace_observer(&self) -> Option<&crate::RpcTraceObserver> {
+        self.transaction.rpc_trace_observer()
+    }
+
     /// A [`CopSender`](crate::CopSender) reading at the snapshot's timestamp, inheriting its
     /// configured [`ReplicaRead`] policy: one coprocessor RPC per region with
     /// client-go `SendReqCtx` semantics, for callers that build and schedule the tasks

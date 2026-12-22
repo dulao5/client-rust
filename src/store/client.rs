@@ -267,7 +267,16 @@ impl KvClient for KvRpcClient {
         if let Some(batch) = &self.batch {
             if let Some((cmd, timeout)) = request.encoded_batch_cmd(request.default_timeout()) {
                 let start = std::time::Instant::now();
-                let result = batch.send(cmd, timeout).await;
+                let result =
+                    batch
+                        .send_with_batch_len(cmd, timeout)
+                        .await
+                        .map(|(resp_cmd, batch_len)| {
+                            crate::util::exec_details::record_batch_receive_cmd(
+                                &resp_cmd, batch_len,
+                            );
+                            resp_cmd
+                        });
                 return request.batch_response(result, start.elapsed());
             }
         }
