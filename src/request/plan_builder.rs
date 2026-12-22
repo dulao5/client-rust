@@ -76,6 +76,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 snapshot_runtime_stats: None,
                 rpc_target_observer: None,
                 rpc_trace_observer: None,
+                source_stmt: None,
                 target_addr: None,
                 target_region_id: 0,
                 trace_send_seq: 0,
@@ -109,6 +110,14 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// [`RpcTraceEvent`](crate::RpcTraceEvent) after each RPC attempt completes.
     pub fn rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
         self.plan.rpc_trace_observer = observer;
+        self
+    }
+
+    /// Attach optional [`SourceStmtInfo`](crate::SourceStmtInfo) injected into
+    /// `kvrpcpb::Context.source_stmt.{connection_id, session_alias}` on every outbound RPC
+    /// attempt.
+    pub fn source_stmt(mut self, info: Option<crate::SourceStmtInfo>) -> Self {
+        self.plan.source_stmt = info;
         self
     }
 

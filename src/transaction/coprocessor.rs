@@ -149,6 +149,18 @@ impl Request for CoprocessorRpc {
         ctx.is_retry_request = is_retry_request;
     }
 
+    fn set_source_stmt(&mut self, connection_id: u64, session_alias: &str) {
+        let ctx = self
+            .inner
+            .context
+            .get_or_insert_with(kvrpcpb::Context::default);
+        let src = ctx
+            .source_stmt
+            .get_or_insert_with(kvrpcpb::SourceStmt::default);
+        src.connection_id = connection_id;
+        src.session_alias = session_alias.to_owned();
+    }
+
     fn set_lock_hints(&mut self, resolved: Vec<u64>, committed: Vec<u64>) {
         let ctx = self
             .inner

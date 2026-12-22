@@ -269,6 +269,7 @@ pub(crate) fn is_pessimistic(lock: &kvrpcpb::LockInfo) -> bool {
 ///
 /// `region_backoff`: region-error retries of the resolution's own requests, the caller's
 /// `RetryOptions::region_backoff` (client-go resolves with the read's `Backoffer`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_locks_with_expiry(
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
@@ -277,6 +278,7 @@ pub(crate) async fn resolve_locks_with_expiry(
     region_backoff: Backoff,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
 ) -> Result<ReadLocks> {
     resolve_locks_impl(
         locks,
@@ -288,6 +290,7 @@ pub(crate) async fn resolve_locks_with_expiry(
         region_backoff,
         rpc_target_observer,
         rpc_trace_observer,
+        source_stmt,
     )
     .await
 }
@@ -307,6 +310,7 @@ pub async fn resolve_locks(
         false,
         false,
         DEFAULT_REGION_BACKOFF,
+        None,
         None,
         None,
     )
@@ -606,6 +610,7 @@ pub(crate) async fn resolve_locks_for_read(
     region_backoff: Backoff,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
 ) -> Result<ReadLocks> {
     resolve_locks_impl(
         locks,
@@ -617,6 +622,7 @@ pub(crate) async fn resolve_locks_for_read(
         region_backoff,
         rpc_target_observer,
         rpc_trace_observer,
+        source_stmt,
     )
     .await
 }
@@ -633,6 +639,7 @@ pub(crate) async fn resolve_locks_impl(
     region_backoff: Backoff,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
 ) -> Result<ReadLocks> {
     debug!("resolving locks");
     reject_shared_locks(&locks)?;
@@ -650,7 +657,8 @@ pub(crate) async fn resolve_locks_impl(
     let mut lock_resolver = LockResolver::new(ResolveLocksContext::default())
         .with_region_backoff(region_backoff.clone())
         .with_rpc_target_observer(rpc_target_observer.clone())
-        .with_rpc_trace_observer(rpc_trace_observer.clone());
+        .with_rpc_trace_observer(rpc_trace_observer.clone())
+        .with_source_stmt(source_stmt.clone());
     // Regions already swept by ResolveLock, per transaction.
     let mut clean_regions: HashMap<u64, HashSet<RegionVerId>> = HashMap::new();
     // We must check txn status for *all* locks, not only TTL-expired ones.
@@ -747,6 +755,7 @@ pub(crate) async fn resolve_locks_impl(
                 regions,
                 rpc_target_observer.clone(),
                 rpc_trace_observer.clone(),
+                source_stmt.clone(),
             )
             .await?;
         }
@@ -938,6 +947,7 @@ fn resolve_in_background(
                 &mut regions,
                 None,
                 None,
+                None,
             )
             .await
             {
@@ -956,6 +966,7 @@ fn resolve_in_background(
 // go: client-go txnlock.LockResolver.resolvePessimisticLock L2
 /// Roll back one pessimistic lock, leaving the rest of its transaction alone. This is
 /// client-go's `resolvePessimisticLock`.
+#[allow(clippy::too_many_arguments)]
 async fn pessimistic_rollback_lock(
     lock: &kvrpcpb::LockInfo,
     pd_client: Arc<impl PdClient>,
@@ -963,6 +974,7 @@ async fn pessimistic_rollback_lock(
     region_backoff: Backoff,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
 ) -> Result<()> {
     metrics::lock_resolver(LockMetric::QueryResolveLocks);
     if lock.key == lock.primary_lock {
@@ -988,6 +1000,7 @@ async fn pessimistic_rollback_lock(
     let plan = crate::request::PlanBuilder::new(pd_client, keyspace, req)
         .rpc_target_observer(rpc_target_observer)
         .rpc_trace_observer(rpc_trace_observer)
+        .source_stmt(source_stmt)
         .retry_multi_region(region_backoff)
         .extract_error()
         .plan();
@@ -1019,6 +1032,7 @@ async fn resolve_lock_with_retry(
     clean_regions: &mut HashSet<RegionVerId>,
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
 ) -> Result<()> {
     let start_version = lock.lock_version;
     let is_txn_file = lock.is_txn_file;
@@ -1047,6 +1061,7 @@ async fn resolve_lock_with_retry(
             match crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
                 .rpc_target_observer(rpc_target_observer.clone())
                 .rpc_trace_observer(rpc_trace_observer.clone())
+                .source_stmt(source_stmt.clone())
                 .single_region_with_store(store.clone())
                 .await
             {
@@ -1564,6 +1579,8 @@ pub struct LockResolver {
     rpc_target_observer: Option<crate::RpcTargetObserver>,
     /// Optional per-attempt RPC trace observer inherited from synchronous caller paths.
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    /// Optional `Context.source_stmt` metadata inherited from synchronous caller paths.
+    source_stmt: Option<crate::SourceStmtInfo>,
 }
 
 impl LockResolver {
@@ -1574,6 +1591,7 @@ impl LockResolver {
             region_backoff: DEFAULT_REGION_BACKOFF,
             rpc_target_observer: None,
             rpc_trace_observer: None,
+            source_stmt: None,
         }
     }
 
@@ -1601,6 +1619,15 @@ impl LockResolver {
     #[must_use]
     pub fn with_rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
         self.rpc_trace_observer = observer;
+        self
+    }
+
+    /// Attach optional [`SourceStmtInfo`](crate::SourceStmtInfo) for synchronous
+    /// lock-resolution RPCs (`CheckTxnStatus`, `CheckSecondaryLocks`, `PessimisticRollback`,
+    /// `BatchResolveLock`).
+    #[must_use]
+    pub fn with_source_stmt(mut self, info: Option<crate::SourceStmtInfo>) -> Self {
+        self.source_stmt = info;
         self
     }
 
@@ -1645,6 +1672,7 @@ impl LockResolver {
                     self.region_backoff.clone(),
                     self.rpc_target_observer.clone(),
                     self.rpc_trace_observer.clone(),
+                    self.source_stmt.clone(),
                 )
                 .await?;
                 // client-go goes on with the zero `TxnStatus{}` (lock_resolver.go:533), which
@@ -1682,6 +1710,7 @@ impl LockResolver {
                     self.region_backoff.clone(),
                     self.rpc_target_observer.clone(),
                     self.rpc_trace_observer.clone(),
+                    self.source_stmt.clone(),
                 )
                 .await?;
                 // lock_resolver.go:571 then :624 with the status as answered.
@@ -1801,6 +1830,7 @@ impl LockResolver {
                         self.region_backoff.clone(),
                         self.rpc_target_observer.clone(),
                         self.rpc_trace_observer.clone(),
+                        self.source_stmt.clone(),
                     )
                     .await?;
                     continue;
@@ -1819,6 +1849,7 @@ impl LockResolver {
                     self.region_backoff.clone(),
                     self.rpc_target_observer.clone(),
                     self.rpc_trace_observer.clone(),
+                    self.source_stmt.clone(),
                 )
                 .await?;
                 continue;
@@ -1964,6 +1995,7 @@ impl LockResolver {
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
             .rpc_target_observer(self.rpc_target_observer.clone())
             .rpc_trace_observer(self.rpc_trace_observer.clone())
+            .source_stmt(self.source_stmt.clone())
             .retry_multi_region(self.region_backoff.clone())
             .merge(CollectSingle)
             .extract_error()
@@ -2031,6 +2063,7 @@ impl LockResolver {
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
             .rpc_target_observer(self.rpc_target_observer.clone())
             .rpc_trace_observer(self.rpc_trace_observer.clone())
+            .source_stmt(self.source_stmt.clone())
             .preserve_shard()
             .retry_multi_region(self.region_backoff.clone())
             .extract_error()
@@ -2058,6 +2091,7 @@ impl LockResolver {
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
             .rpc_target_observer(self.rpc_target_observer.clone())
             .rpc_trace_observer(self.rpc_trace_observer.clone())
+            .source_stmt(self.source_stmt.clone())
             .single_region_with_store(store.clone())
             .await?
             .extract_error()
@@ -2372,6 +2406,7 @@ mod tests {
             DEFAULT_REGION_BACKOFF,
             None,
             None,
+            None,
         )
         .await
         .expect_err("shared lock wrapper must be rejected by resolve_locks_impl");
@@ -2390,6 +2425,7 @@ mod tests {
             false,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
             None,
             None,
         )
@@ -2461,6 +2497,7 @@ mod tests {
             DEFAULT_REGION_BACKOFF,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2526,6 +2563,7 @@ mod tests {
             DEFAULT_REGION_BACKOFF,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2586,6 +2624,7 @@ mod tests {
             DEFAULT_REGION_BACKOFF,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2644,6 +2683,7 @@ mod tests {
             DEFAULT_REGION_BACKOFF,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2657,6 +2697,7 @@ mod tests {
             Keyspace::Disable,
             false,
             DEFAULT_REGION_BACKOFF,
+            None,
             None,
             None,
         )
@@ -2752,6 +2793,7 @@ mod tests {
                 Keyspace::Disable,
                 true,
                 DEFAULT_REGION_BACKOFF,
+                None,
                 None,
                 None,
             )
@@ -3079,6 +3121,7 @@ mod tests {
             DEFAULT_REGION_BACKOFF,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3098,6 +3141,7 @@ mod tests {
             Keyspace::Disable,
             true,
             DEFAULT_REGION_BACKOFF,
+            None,
             None,
             None,
         )
@@ -3180,6 +3224,7 @@ mod tests {
             &mut clean_regions,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3207,6 +3252,7 @@ mod tests {
             keyspace,
             backoff,
             &mut clean_regions,
+            None,
             None,
             None,
         )
@@ -4035,6 +4081,7 @@ mod tests {
             &mut clean_regions,
             None,
             None,
+            None,
         )
         .await;
         assert!(matches!(res, Err(Error::KeyError(_))));
@@ -4394,6 +4441,7 @@ mod tests {
                 for_read,
                 false,
                 Backoff::no_backoff(),
+                None,
                 None,
                 None,
             )
@@ -4769,6 +4817,7 @@ mod tests {
                 Keyspace::Disable,
                 true,
                 Backoff::no_backoff(),
+                None,
                 None,
                 None,
             )

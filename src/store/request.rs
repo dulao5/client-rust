@@ -97,6 +97,10 @@ pub trait Request: Any + Sync + Send + 'static {
     /// `internal/locate/region_request.go:937-939`, and `actionPrewrite.handleSingleBatch`,
     /// `txnkv/transaction/prewrite.go:286-288`). Requests without a `kvrpcpb::Context` ignore it.
     fn set_is_retry_request(&mut self, _is_retry: bool) {}
+    /// Populate `Context.source_stmt.{connection_id, session_alias}` on outbound TiKV requests
+    /// (mirroring TiDB `injectTraceClient`, `pkg/store/driver/tikv_driver.go:416-446`), preserving
+    /// any pre-existing `start_ts` / `stmt_id`. Requests without a `kvrpcpb::Context` ignore it.
+    fn set_source_stmt(&mut self, _connection_id: u64, _session_alias: &str) {}
     // go: client-go locate.patchRequestSource L2
     /// Rewrite `Context.request_source` for the replica this attempt is sent to, as client-go's
     /// `patchRequestSource` does (see [`patch_request_source`]). Only the transactional reads
@@ -503,6 +507,15 @@ macro_rules! impl_request {
             fn set_is_retry_request(&mut self, is_retry: bool) {
                 let ctx = self.context.get_or_insert(kvrpcpb::Context::default());
                 ctx.is_retry_request = is_retry;
+            }
+
+            fn set_source_stmt(&mut self, connection_id: u64, session_alias: &str) {
+                let ctx = self.context.get_or_insert_with(kvrpcpb::Context::default);
+                let src = ctx
+                    .source_stmt
+                    .get_or_insert_with(kvrpcpb::SourceStmt::default);
+                src.connection_id = connection_id;
+                src.session_alias = session_alias.to_owned();
             }
 
             fn patch_request_source(&mut self, state: &mut RequestSourceState, is_leader: bool) {

@@ -144,6 +144,29 @@ impl PartialEq for RpcTraceObserver {
 
 impl Eq for RpcTraceObserver {}
 
+/// Connection and session-alias metadata injected into `kvrpcpb::Context.source_stmt`
+/// on outbound TiKV RPCs (mirroring TiDB `injectTraceClient`,
+/// `pkg/store/driver/tikv_driver.go:416-446`).
+///
+/// Only `connection_id` and `session_alias` are written; any pre-existing `start_ts` or
+/// `stmt_id` on `Context.source_stmt` is preserved.
+// go: tidb driver.injectTraceClient L2
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceStmtInfo {
+    pub connection_id: u64,
+    pub session_alias: String,
+}
+
+impl SourceStmtInfo {
+    /// Creates a [`SourceStmtInfo`] with the given `connection_id` and `session_alias`.
+    pub fn new(connection_id: u64, session_alias: impl Into<String>) -> Self {
+        Self {
+            connection_id,
+            session_alias: session_alias.into(),
+        }
+    }
+}
+
 /// Maps an internal [`Request::label`](crate::store::Request::label) to `client-go`
 /// `tikvrpc.CmdType.String()` (`tikvrpc/tikvrpc.go:129-174`).
 // go: client-go tikvrpc.CmdType.String L2

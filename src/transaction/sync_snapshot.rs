@@ -113,6 +113,17 @@ impl SyncSnapshot {
     pub fn rpc_trace_observer(&self) -> Option<&crate::RpcTraceObserver> {
         self.inner.rpc_trace_observer()
     }
+
+    /// Attach or clear optional [`SourceStmtInfo`](crate::SourceStmtInfo) injected into
+    /// `kvrpcpb::Context.source_stmt.{connection_id, session_alias}` on outbound TiKV RPCs.
+    pub fn set_source_stmt(&mut self, info: Option<crate::SourceStmtInfo>) {
+        self.inner.set_source_stmt(info);
+    }
+
+    /// Return the currently attached [`SourceStmtInfo`](crate::SourceStmtInfo), if any.
+    pub fn source_stmt(&self) -> Option<&crate::SourceStmtInfo> {
+        self.inner.source_stmt()
+    }
 }
 
 #[cfg(test)]

@@ -101,6 +101,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         None
     }
 
+    /// Optional `Context.source_stmt` metadata attached to the underlying `Dispatch` plan.
+    #[doc(hidden)]
+    fn source_stmt(&self) -> Option<crate::SourceStmtInfo> {
+        None
+    }
+
     /// Advance the `(send_seq, attempt)` grouping coordinates for an attempt inside the active
     /// `SendReqCtx`-equivalent loop (allocating a fresh `send_seq` with `attempt = 0` on the
     /// first attempt, or incrementing `attempt` on an in-loop retry). No-op when untraced.
@@ -214,6 +220,8 @@ pub struct Dispatch<Req: KvRequest> {
     /// Optional per-attempt RPC trace observer (`client-go` OpenTracing RPC span +
     /// `buildSpanInfoFromResp` + `batchRecvLoop` receive event).
     pub(crate) rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    /// Optional `Context.source_stmt.{connection_id, session_alias}` injected on outbound RPCs.
+    pub(crate) source_stmt: Option<crate::SourceStmtInfo>,
     /// Target store address captured in `apply_store` only when `rpc_target_observer` or
     /// `rpc_trace_observer` is `Some`.
     pub(crate) target_addr: Option<String>,
@@ -452,6 +460,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         self.rpc_trace_observer.clone()
     }
 
+    fn source_stmt(&self) -> Option<crate::SourceStmtInfo> {
+        self.source_stmt.clone()
+    }
+
     fn prepare_trace_attempt(&mut self) {
         if self.rpc_trace_observer.is_some() {
             if self.trace_send_seq == 0 {
@@ -633,23 +645,29 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         let hints = self.lock_hints.as_ref().and_then(ReadLockHints::get_all);
         let deadline = self.read_timeout.as_ref().and_then(ReadTimeout::current);
         let clear_replica_read = !self.request.is_read_req() && self.request.has_replica_read();
+        let source_stmt = self.source_stmt.as_ref();
         let changed;
-        let request = if hints.is_some() || deadline.is_some() || clear_replica_read {
-            let mut request = self.request.clone();
-            if clear_replica_read {
-                request.clear_replica_read();
-            }
-            if let Some((resolved, committed)) = hints {
-                request.set_lock_hints(resolved, committed);
-            }
-            if let Some(deadline) = deadline {
-                request.set_max_execution_duration(deadline);
-            }
-            changed = request;
-            &changed
-        } else {
-            &self.request
-        };
+        let request =
+            if hints.is_some() || deadline.is_some() || clear_replica_read || source_stmt.is_some()
+            {
+                let mut request = self.request.clone();
+                if clear_replica_read {
+                    request.clear_replica_read();
+                }
+                if let Some((resolved, committed)) = hints {
+                    request.set_lock_hints(resolved, committed);
+                }
+                if let Some(deadline) = deadline {
+                    request.set_max_execution_duration(deadline);
+                }
+                if let Some(info) = source_stmt {
+                    request.set_source_stmt(info.connection_id, &info.session_alias);
+                }
+                changed = request;
+                &changed
+            } else {
+                &self.request
+            };
         if let (Some(observer), Some(addr)) = (&self.rpc_target_observer, &self.target_addr) {
             observer.observe(addr);
         }
@@ -2692,6 +2710,10 @@ macro_rules! forward_target_plan_methods {
             self.inner.rpc_trace_observer()
         }
 
+        fn source_stmt(&self) -> Option<crate::SourceStmtInfo> {
+            self.inner.source_stmt()
+        }
+
         fn prepare_trace_attempt(&mut self) {
             self.inner.prepare_trace_attempt();
         }
@@ -2896,10 +2918,7 @@ where
         let mut result = inner.execute().await?;
         let mut collected_pairs: Vec<kvrpcpb::KvPair> = Vec::new();
         let mut lock_backoff = LockBackoff::new(self.backoff.clone());
-        let mut resolving_guard = self
-            .read_hints
-            .is_some()
-            .then(|| crate::transaction::ResolvingLocksGuard::new(self.pd_client.clone()));
+        let mut resolving_guard: Option<crate::transaction::ResolvingLocksGuard<PdC>> = None;
         loop {
             let (mut locks, partial) = result.take_locks_with_batch_get_partial();
             if locks.is_empty() {
@@ -2950,14 +2969,17 @@ where
             let pd_client = self.pd_client.clone();
             let rpc_target_observer = self.inner.rpc_target_observer();
             let rpc_trace_observer = self.inner.rpc_trace_observer();
+            let source_stmt = self.inner.source_stmt();
             // go: client-go txnsnapshot.KVSnapshot.handleBatchGetLocks L2
             let found = match &self.read_hints {
                 // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
                 // ForRead, then `resolvedLocks.Put(IgnoreLocks)` / `committedLocks.Put(AccessLocks)`.
                 Some(hints) => {
-                    if let Some(guard) = resolving_guard.as_mut() {
-                        guard.record_or_update(self.timestamp.version(), &locks, self.keyspace);
-                    }
+                    resolving_guard
+                        .get_or_insert_with(|| {
+                            crate::transaction::ResolvingLocksGuard::new(pd_client.clone())
+                        })
+                        .record_or_update(self.timestamp.version(), &locks, self.keyspace);
                     let read = resolve_locks_for_read(
                         locks,
                         self.timestamp.clone(),
@@ -2967,6 +2989,7 @@ where
                         self.region_backoff.clone(),
                         rpc_target_observer,
                         rpc_trace_observer,
+                        source_stmt,
                     )
                     .await?;
                     hints.record(self.timestamp.version(), &read);
@@ -2981,6 +3004,7 @@ where
                         self.region_backoff.clone(),
                         rpc_target_observer,
                         rpc_trace_observer,
+                        source_stmt,
                     )
                     .await?
                 }
