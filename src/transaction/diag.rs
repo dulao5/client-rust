@@ -22,13 +22,18 @@ use crate::proto::metapb;
 use crate::proto::pdpb;
 use crate::proto::resource_manager;
 use crate::region::RegionWithLeader;
+use crate::request::keyspace::decode_key_checked;
 use crate::request::keyspace::decode_range_checked;
 use crate::request::keyspace::encode_range_bytes;
+use crate::request::keyspace::EncodeKeyspace;
 use crate::request::keyspace::KeyMode;
 use crate::request::keyspace::Keyspace;
+use crate::store::Request as StoreRequest;
 use crate::store::StoreType;
+use crate::transaction::requests::new_mvcc_get_by_start_ts_request;
 use crate::transaction::ResolvingLock;
 use crate::Error;
+use crate::Key;
 use crate::Result;
 
 /// Read-only diagnostic facade for querying PD, TiKV, TiFlash, and cluster nodes.
@@ -349,23 +354,159 @@ impl DiagClient {
         }
         regions
             .into_iter()
-            .map(|region| {
-                let (decoded_start, decoded_end) = decode_range_checked(
-                    &region.region.start_key,
-                    &region.region.end_key,
-                    self.keyspace,
-                    KeyMode::Txn,
-                )?;
-                let mut meta = (*region.region).clone();
-                meta.start_key = decoded_start;
-                meta.end_key = decoded_end;
-                let has_down_peers = region.has_down_peers();
-                let mut decoded =
-                    RegionWithLeader::new(meta, region.leader).with_down_peers(has_down_peers);
-                decoded.buckets = region.buckets;
-                Ok(decoded)
-            })
+            .map(|region| decode_region_keyspace(region, self.keyspace))
             .collect()
+    }
+
+    /// Locate the region containing `key` through `RegionCache` (reading through to PD on cache
+    /// miss), handling API v2 keyspace encoding/decoding when enabled.
+    // go: client-go locate.RegionCache.LocateKey L2
+    pub async fn locate_key(&self, key: &[u8]) -> Result<RegionWithLeader> {
+        locate_key_with_pd(self.pd.as_ref(), self.keyspace, key).await
+    }
+
+    /// Issue a single-region `MvccGetByStartTs` RPC (`CommandPri::Low`) against the region
+    /// containing `key`, retrying region and transport errors within `retry_backoff`.
+    ///
+    /// Returns the resolved [`RegionWithLeader`] (with decoded keyspace bounds when enabled)
+    /// alongside the raw [`kvrpcpb::MvccGetByStartTsResponse`] (with `key` decoded from keyspace
+    /// prefix when non-empty and `error` / `info` preserved intact for the caller).
+    // go: client-go tikvrpc.CmdMvccGetByStartTs L2
+    pub async fn mvcc_get_by_start_ts_in_region(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        retry_backoff: Backoff,
+    ) -> Result<(RegionWithLeader, kvrpcpb::MvccGetByStartTsResponse)> {
+        mvcc_get_by_start_ts_in_region_with_pd(
+            self.pd.clone(),
+            self.keyspace,
+            key,
+            start_ts,
+            retry_backoff,
+        )
+        .await
+    }
+}
+
+fn decode_region_keyspace(
+    region: RegionWithLeader,
+    keyspace: Keyspace,
+) -> Result<RegionWithLeader> {
+    if !matches!(keyspace, Keyspace::Enable { .. }) {
+        return Ok(region);
+    }
+    let (decoded_start, decoded_end) = decode_range_checked(
+        &region.region.start_key,
+        &region.region.end_key,
+        keyspace,
+        KeyMode::Txn,
+    )?;
+    let mut meta = (*region.region).clone();
+    meta.start_key = decoded_start;
+    meta.end_key = decoded_end;
+    let has_down_peers = region.has_down_peers();
+    let mut decoded = RegionWithLeader::new(meta, region.leader).with_down_peers(has_down_peers);
+    decoded.buckets = region.buckets;
+    Ok(decoded)
+}
+
+pub(crate) async fn locate_key_with_pd(
+    pd: &impl PdClient,
+    keyspace: Keyspace,
+    key: &[u8],
+) -> Result<RegionWithLeader> {
+    let encoded_key = Key::from(key.to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+    let region = pd.region_for_key(&encoded_key).await?;
+    decode_region_keyspace(region, keyspace)
+}
+
+pub(crate) async fn mvcc_get_by_start_ts_in_region_with_pd(
+    pd: Arc<impl PdClient>,
+    keyspace: Keyspace,
+    key: &[u8],
+    start_ts: u64,
+    mut retry_backoff: Backoff,
+) -> Result<(RegionWithLeader, kvrpcpb::MvccGetByStartTsResponse)> {
+    if retry_backoff.is_unstarted_time_budget() {
+        retry_backoff = retry_backoff.start();
+    }
+    let encoded_key = Key::from(key.to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+
+    loop {
+        let region = match pd.region_for_key(&encoded_key).await {
+            Ok(region) => region,
+            Err(err) => {
+                retry_backoff.backoff(BackoffType::PdRpc, err).await?;
+                continue;
+            }
+        };
+
+        let store = match pd.clone().map_region_to_store(region.clone()).await {
+            Ok(store) => store,
+            Err(err) => {
+                pd.invalidate_region_cache(region.ver_id()).await;
+                retry_backoff.backoff(BackoffType::RegionMiss, err).await?;
+                continue;
+            }
+        };
+
+        let mut req = new_mvcc_get_by_start_ts_request(start_ts);
+        if let Err(err) = req.set_leader(&region) {
+            pd.invalidate_region_cache(region.ver_id()).await;
+            retry_backoff.backoff(BackoffType::RegionMiss, err).await?;
+            continue;
+        }
+        req.set_api_version(keyspace.api_version());
+
+        let resp_any = match store.client.dispatch(&req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                pd.invalidate_region_cache(region.ver_id()).await;
+                retry_backoff.backoff(BackoffType::TikvRpc, err).await?;
+                continue;
+            }
+        };
+
+        let mut resp = resp_any
+            .downcast::<kvrpcpb::MvccGetByStartTsResponse>()
+            .map(|b| *b)
+            .map_err(|_| internal_err!("unexpected response type for MvccGetByStartTs"))?;
+
+        if let Some(region_err) = resp.region_error.take() {
+            let ver_id = region.ver_id();
+            if let Some(not_leader) = region_err.not_leader.as_ref() {
+                if let Some(leader) = not_leader.leader.clone() {
+                    let _ = pd.update_leader(ver_id, leader).await;
+                } else {
+                    pd.invalidate_region_cache(ver_id).await;
+                }
+            } else if let Some(epoch_not_match) = region_err.epoch_not_match.as_ref() {
+                let leader_hint = region.leader.as_ref().map(|p| p.store_id);
+                let _ = pd
+                    .on_region_epoch_not_match(
+                        ver_id,
+                        leader_hint,
+                        epoch_not_match.current_regions.clone(),
+                    )
+                    .await;
+            } else {
+                pd.invalidate_region_cache(ver_id).await;
+            }
+            retry_backoff
+                .backoff(
+                    BackoffType::RegionMiss,
+                    Error::RegionError(Box::new(region_err)),
+                )
+                .await?;
+            continue;
+        }
+
+        if !resp.key.is_empty() && matches!(keyspace, Keyspace::Enable { .. }) {
+            resp.key = decode_key_checked(&resp.key, keyspace, KeyMode::Txn)?;
+        }
+        let decoded_region = decode_region_keyspace(region, keyspace)?;
+        return Ok((decoded_region, resp));
     }
 }
 
@@ -1282,5 +1423,142 @@ mod tests {
         http_srv.abort();
         kv_srv.abort();
         pd_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn locate_key_and_mvcc_get_by_start_ts_in_region_retry_and_keyspace() {
+        use std::any::Any;
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::mock::MockKvClient;
+        use crate::mock::MockPdClient;
+        use crate::proto::errorpb;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let r = req
+                    .downcast_ref::<kvrpcpb::MvccGetByStartTsRequest>()
+                    .expect("expected MvccGetByStartTsRequest");
+                assert_eq!(r.start_ts, 424242);
+                assert_eq!(
+                    r.context.as_ref().map(|c| c.priority),
+                    Some(kvrpcpb::CommandPri::Low as i32),
+                    "MvccGetByStartTs must use CommandPri::Low"
+                );
+                let n = calls_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
+                        region_error: Some(errorpb::Error {
+                            epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
+                    key: b"found_key".to_vec(),
+                    info: Some(kvrpcpb::MvccInfo::default()),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+
+        // locate_key resolves region containing key (MockPdClient splits at [0..10], [10..250], [250..])
+        let region = locate_key_with_pd(pd.as_ref(), Keyspace::Disable, b"a")
+            .await
+            .unwrap();
+        assert_eq!(region.id(), 2);
+
+        // Retry on EpochNotMatch then succeed on attempt #2
+        let (resolved_region, resp) = mvcc_get_by_start_ts_in_region_with_pd(
+            pd.clone(),
+            Keyspace::Disable,
+            b"a",
+            424242,
+            Backoff::no_jitter_backoff(1, 5, 3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(resolved_region.id(), 2);
+        assert_eq!(resp.key, b"found_key");
+        assert!(resp.info.is_some());
+
+        // Error string in response is preserved intact (not converted to Err)
+        let pd_err = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::MvccGetByStartTsRequest>());
+                Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
+                    error: "mock tikv mvcc error".to_owned(),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let (_, err_resp) = mvcc_get_by_start_ts_in_region_with_pd(
+            pd_err,
+            Keyspace::Disable,
+            b"a",
+            424242,
+            Backoff::no_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(err_resp.error, "mock tikv mvcc error");
+
+        // Exhausted backoff on persistent RegionError terminates cleanly
+        let pd_stuck = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                assert!(req.is::<kvrpcpb::MvccGetByStartTsRequest>());
+                Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
+                    region_error: Some(errorpb::Error {
+                        region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let exhausted = mvcc_get_by_start_ts_in_region_with_pd(
+            pd_stuck,
+            Keyspace::Disable,
+            b"a",
+            424242,
+            Backoff::no_backoff(),
+        )
+        .await;
+        assert!(exhausted.is_err());
+
+        // API v2 keyspace decoding strips prefix on returned key
+        let ks = Keyspace::Enable { keyspace_id: 7 };
+        let encoded_found: Vec<u8> = Key::from(b"user_key".to_vec())
+            .encode_keyspace(ks, KeyMode::Txn)
+            .into();
+        let pd_ks = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let r = req
+                    .downcast_ref::<kvrpcpb::MvccGetByStartTsRequest>()
+                    .expect("expected MvccGetByStartTsRequest");
+                assert_eq!(
+                    r.context.as_ref().map(|c| c.api_version),
+                    Some(kvrpcpb::ApiVersion::V2 as i32)
+                );
+                Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
+                    key: encoded_found.clone(),
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let (_, ks_resp) = mvcc_get_by_start_ts_in_region_with_pd(
+            pd_ks,
+            ks,
+            b"user_key",
+            100,
+            Backoff::no_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ks_resp.key, b"user_key");
     }
 }

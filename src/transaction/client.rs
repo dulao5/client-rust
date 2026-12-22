@@ -506,6 +506,22 @@ impl Client {
         mvcc_get_by_key_with_pd(self.pd.clone(), self.keyspace, key, retry_backoff).await
     }
 
+    /// Issue a single-region `MvccGetByStartTs` RPC (`CommandPri::Low`) against the region
+    /// containing `key`, retrying region and transport errors within `retry_backoff`.
+    pub async fn mvcc_get_by_start_ts_in_region(
+        &self,
+        key: &[u8],
+        start_ts: u64,
+        retry_backoff: Backoff,
+    ) -> Result<(
+        crate::region::RegionWithLeader,
+        crate::proto::kvrpcpb::MvccGetByStartTsResponse,
+    )> {
+        self.diag_client()
+            .mvcc_get_by_start_ts_in_region(key, start_ts, retry_backoff)
+            .await
+    }
+
     /// Resolve a single [`ProtoLockInfo`] and return milliseconds remaining until the lock expires.
     ///
     /// Returns `0` when the lock was resolved/cleaned or has no live TTL remaining, or `> 0` when

@@ -111,6 +111,7 @@ pub enum CmdType {
     CheckSecondaryLocks,
     TxnHeartBeat,
     MvccGetByKey,
+    MvccGetByStartTs,
     StoreSafeTs,
 }
 
@@ -152,6 +153,7 @@ impl CmdType {
             CmdType::CheckSecondaryLocks => "CheckSecondaryLocks",
             CmdType::TxnHeartBeat => "TxnHeartBeat",
             CmdType::MvccGetByKey => "MvccGetByKey",
+            CmdType::MvccGetByStartTs => "MvccGetByStartTs",
             CmdType::StoreSafeTs => "StoreSafeTS",
         }
     }
