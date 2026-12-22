@@ -1291,6 +1291,21 @@ impl SingleKey for kvrpcpb::MvccGetByKeyRequest {
 
 impl HasLocks for kvrpcpb::MvccGetByKeyResponse {}
 
+pub fn new_mvcc_get_by_start_ts_request(start_ts: u64) -> kvrpcpb::MvccGetByStartTsRequest {
+    let mut req = kvrpcpb::MvccGetByStartTsRequest::default();
+    req.start_ts = start_ts;
+    req.context
+        .get_or_insert_with(kvrpcpb::Context::default)
+        .priority = kvrpcpb::CommandPri::Low as i32;
+    req
+}
+
+impl KvRequest for kvrpcpb::MvccGetByStartTsRequest {
+    type Response = kvrpcpb::MvccGetByStartTsResponse;
+}
+
+impl HasLocks for kvrpcpb::MvccGetByStartTsResponse {}
+
 pub fn new_store_safe_ts_request(
     start_key: Vec<u8>,
     end_key: Vec<u8>,

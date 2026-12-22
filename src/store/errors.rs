@@ -52,6 +52,7 @@ has_region_error!(kvrpcpb::DeleteRangeResponse);
 has_region_error!(kvrpcpb::GcResponse);
 has_region_error!(kvrpcpb::UnsafeDestroyRangeResponse);
 has_region_error!(kvrpcpb::MvccGetByKeyResponse);
+has_region_error!(kvrpcpb::MvccGetByStartTsResponse);
 has_region_error!(kvrpcpb::RawGetResponse);
 has_region_error!(kvrpcpb::RawBatchGetResponse);
 has_region_error!(kvrpcpb::RawGetKeyTtlResponse);
@@ -116,6 +117,13 @@ has_str_error!(kvrpcpb::UnsafeDestroyRangeResponse);
 
 // `MvccGetByKey` returns the raw response directly so callers inspect both `error` and `info`.
 impl HasKeyErrors for kvrpcpb::MvccGetByKeyResponse {
+    fn key_errors(&mut self) -> Option<Vec<Error>> {
+        None
+    }
+}
+
+// `MvccGetByStartTs` returns the raw response directly so callers inspect `error`, `key`, and `info`.
+impl HasKeyErrors for kvrpcpb::MvccGetByStartTsResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
         None
     }

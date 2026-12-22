@@ -219,7 +219,8 @@ no_wall_time!(
     GcResponse,
     DeleteRangeResponse,
     UnsafeDestroyRangeResponse,
-    MvccGetByKeyResponse
+    MvccGetByKeyResponse,
+    MvccGetByStartTsResponse
 );
 
 // go: client-go tikvrpc.patchCmdCtx L3
@@ -711,6 +712,14 @@ impl_request!(
     mvcc_get_by_key,
     "kv_mvcc_get_by_key",
     MvccGetByKey
+);
+// go: client-go tikvrpc.Request.MvccGetByStartTs L3
+impl_request!(
+    MvccGetByStartTsRequest,
+    MvccGetByStartTsResponse,
+    mvcc_get_by_start_ts,
+    "kv_mvcc_get_by_start_ts",
+    MvccGetByStartTs
 );
 
 // go: client-go tikvrpc.Request.StoreSafeTS L2

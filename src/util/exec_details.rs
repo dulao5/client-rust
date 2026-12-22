@@ -189,6 +189,7 @@ pub(crate) fn cmd_type_from_label(label: &'static str) -> &'static str {
         "kv_delete_range" => "DeleteRange",
         "unsafe_destroy_range" => "UnsafeDestroyRange",
         "kv_mvcc_get_by_key" => "MvccGetByKey",
+        "kv_mvcc_get_by_start_ts" => "MvccGetByStartTs",
         "coprocessor" => "Cop",
         "raw_get" => "RawGet",
         "raw_batch_get" => "RawBatchGet",
