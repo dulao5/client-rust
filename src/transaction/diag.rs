@@ -465,19 +465,23 @@ pub(crate) async fn mvcc_get_by_start_ts_in_region_with_pd(
         req.set_api_version(keyspace.api_version());
         req.set_max_execution_duration(MVCC_GET_BY_START_TS_TIMEOUT);
 
-        let resp_any = match store.client.dispatch(&req).await {
-            Ok(resp) => resp,
+        // Downcast synchronously before any `.await` so the non-`Send` `Box<dyn Any>` never
+        // crosses a suspension point (keeping the returned future `Send`).
+        let dispatch_res = store.client.dispatch(&req).await.map(|resp_any| {
+            resp_any
+                .downcast::<kvrpcpb::MvccGetByStartTsResponse>()
+                .map(|b| *b)
+                .map_err(|_| internal_err!("unexpected response type for MvccGetByStartTs"))
+        });
+        let mut resp = match dispatch_res {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(err),
             Err(err) => {
                 pd.invalidate_region_cache(region.ver_id()).await;
                 retry_backoff.backoff(BackoffType::TikvRpc, err).await?;
                 continue;
             }
         };
-
-        let mut resp = resp_any
-            .downcast::<kvrpcpb::MvccGetByStartTsResponse>()
-            .map(|b| *b)
-            .map_err(|_| internal_err!("unexpected response type for MvccGetByStartTs"))?;
 
         if let Some(region_err) = resp.region_error.take() {
             let ver_id = region.ver_id();
@@ -1476,22 +1480,24 @@ mod tests {
             },
         )));
 
-        // locate_key resolves region containing key (MockPdClient splits at [0..10], [10..250], [250..])
-        let region = locate_key_with_pd(pd.as_ref(), Keyspace::Disable, b"a")
-            .await
-            .unwrap();
+        // Ensure the futures returned by locate_key and mvcc_get_by_start_ts_in_region are Send
+        // (required by async trait callers such as tidb-rs).
+        fn assert_send<T: Send>(_: &T) {}
+        let locate_fut = locate_key_with_pd(pd.as_ref(), Keyspace::Disable, b"a");
+        assert_send(&locate_fut);
+        let region = locate_fut.await.unwrap();
         assert_eq!(region.id(), 2);
 
         // Retry on EpochNotMatch then succeed on attempt #2
-        let (resolved_region, resp) = mvcc_get_by_start_ts_in_region_with_pd(
+        let mvcc_fut = mvcc_get_by_start_ts_in_region_with_pd(
             pd.clone(),
             Keyspace::Disable,
             b"a",
             424242,
             Backoff::no_jitter_backoff(1, 5, 3),
-        )
-        .await
-        .unwrap();
+        );
+        assert_send(&mvcc_fut);
+        let (resolved_region, resp) = mvcc_fut.await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(resolved_region.id(), 2);
         assert_eq!(resp.key, b"found_key");
