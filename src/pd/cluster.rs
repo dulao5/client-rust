@@ -18,6 +18,7 @@ use tonic::Request;
 use super::timestamp::TimestampOracle;
 use crate::internal_err;
 use crate::proto::keyspacepb;
+use crate::proto::meta_storagepb;
 use crate::proto::pdpb;
 use crate::proto::resource_manager;
 use crate::util::log::GoDuration;
@@ -26,6 +27,21 @@ use crate::Result;
 use crate::SecurityManager;
 use crate::Timestamp;
 
+/// Computes the etcd/MetaStorage exclusive prefix upper bound for `key`
+/// (`pd/client/meta_storage_client.go:41-52`).
+// go: pd/client getPrefix L1
+pub fn meta_storage_prefix_end(key: &[u8]) -> Vec<u8> {
+    let mut end = key.to_vec();
+    for i in (0..end.len()).rev() {
+        if end[i] < 0xff {
+            end[i] += 1;
+            end.truncate(i + 1);
+            return end;
+        }
+    }
+    vec![0]
+}
+
 /// A PD cluster.
 pub struct Cluster {
     id: u64,
@@ -33,6 +49,7 @@ pub struct Cluster {
     keyspace_client: keyspacepb::keyspace_client::KeyspaceClient<Channel>,
     resource_manager_client:
         resource_manager::resource_manager_client::ResourceManagerClient<Channel>,
+    meta_storage_client: meta_storagepb::meta_storage_client::MetaStorageClient<Channel>,
     members: std::sync::RwLock<pdpb::GetMembersResponse>,
     tso: TimestampOracle,
 }
@@ -237,6 +254,77 @@ impl Cluster {
         Ok(resp.groups)
     }
 
+    // go: pd/client pd.client.GetResourceGroup L2
+    pub async fn get_resource_group(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Option<resource_manager::ResourceGroup>> {
+        let mut req = tonic::Request::new(resource_manager::GetResourceGroupRequest {
+            resource_group_name: name.to_owned(),
+            with_ru_stats: false,
+            keyspace_id: None,
+        });
+        req.set_timeout(timeout);
+        let mut client = self.resource_manager_client.clone();
+        let resp = client.get_resource_group(req).await?.into_inner();
+        if let Some(err) = resp.error {
+            return Err(Error::ResourceGroupError {
+                name: name.to_owned(),
+                message: err.message,
+            });
+        }
+        Ok(resp.group)
+    }
+
+    // go: pd/client pd.client.Get L2
+    pub async fn meta_storage_get(
+        &self,
+        key: Vec<u8>,
+        range_end: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<meta_storagepb::GetResponse> {
+        let mut req = tonic::Request::new(meta_storagepb::GetRequest {
+            header: Some(meta_storagepb::RequestHeader {
+                cluster_id: self.id,
+                source: String::new(),
+            }),
+            key,
+            range_end,
+            limit: 0,
+            revision: 0,
+        });
+        req.set_timeout(timeout);
+        let mut client = self.meta_storage_client.clone();
+        let resp = client.get(req).await?.into_inner();
+        if let Some(err) = resp.header.as_ref().and_then(|h| h.error.as_ref()) {
+            return Err(Error::PdClientError(err.message.clone()));
+        }
+        Ok(resp)
+    }
+
+    // go: pd/client pd.client.Watch L2
+    pub async fn meta_storage_watch(
+        &self,
+        key: Vec<u8>,
+        range_end: Vec<u8>,
+        start_revision: i64,
+        prev_kv: bool,
+    ) -> Result<tonic::Streaming<meta_storagepb::WatchResponse>> {
+        let req = tonic::Request::new(meta_storagepb::WatchRequest {
+            header: Some(meta_storagepb::RequestHeader {
+                cluster_id: self.id,
+                source: String::new(),
+            }),
+            key,
+            range_end,
+            start_revision,
+            prev_kv,
+        });
+        let mut client = self.meta_storage_client.clone();
+        Ok(client.watch(req).await?.into_inner())
+    }
+
     pub async fn get_timestamp(&self) -> Result<Timestamp> {
         self.tso.clone().get_timestamp().await
     }
@@ -366,6 +454,7 @@ impl Connection {
             client,
             keyspace_client,
             resource_manager_client,
+            meta_storage_client,
             members,
         } = init_retry(max_retries, retry_interval, || async {
             match self.try_connect_leader(&members, timeout).await {
@@ -385,6 +474,7 @@ impl Connection {
             client,
             keyspace_client,
             resource_manager_client,
+            meta_storage_client,
             members: std::sync::RwLock::new(members),
             tso,
         };
@@ -469,6 +559,7 @@ impl Connection {
             client,
             keyspace_client,
             resource_manager_client,
+            meta_storage_client,
             members,
         } = self.try_connect_leader(seed_members, timeout).await?;
         let tso = TimestampOracle::new(cluster_id, &client)?;
@@ -477,6 +568,7 @@ impl Connection {
             client,
             keyspace_client,
             resource_manager_client,
+            meta_storage_client,
             members: std::sync::RwLock::new(members),
             tso,
         };
@@ -552,8 +644,10 @@ impl Connection {
         let keyspace_client = keyspacepb::keyspace_client::KeyspaceClient::new(ch.clone())
             .max_decoding_message_size(self.max_decoding_message_size);
         let resource_manager_client =
-            resource_manager::resource_manager_client::ResourceManagerClient::new(ch)
+            resource_manager::resource_manager_client::ResourceManagerClient::new(ch.clone())
                 .max_decoding_message_size(self.max_decoding_message_size);
+        let meta_storage_client = meta_storagepb::meta_storage_client::MetaStorageClient::new(ch)
+            .max_decoding_message_size(self.max_decoding_message_size);
         let mut req = tonic::Request::new(pdpb::GetMembersRequest::default());
         req.set_timeout(timeout);
         let resp: pdpb::GetMembersResponse = client.get_members(req).await?.into_inner();
@@ -576,6 +670,7 @@ impl Connection {
             client,
             keyspace_client,
             resource_manager_client,
+            meta_storage_client,
             members: resp,
         })
     }
@@ -701,6 +796,7 @@ struct ConnectedPdClients {
     keyspace_client: keyspacepb::keyspace_client::KeyspaceClient<Channel>,
     resource_manager_client:
         resource_manager::resource_manager_client::ResourceManagerClient<Channel>,
+    meta_storage_client: meta_storagepb::meta_storage_client::MetaStorageClient<Channel>,
     members: pdpb::GetMembersResponse,
 }
 

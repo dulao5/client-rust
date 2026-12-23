@@ -161,6 +161,25 @@ impl Request for CoprocessorRpc {
         src.session_alias = session_alias.to_owned();
     }
 
+    fn kvrpc_context(&self) -> Option<&kvrpcpb::Context> {
+        self.inner.context.as_ref()
+    }
+
+    fn set_override_priority_if_unset(&mut self, priority: u64) {
+        if priority == 0 {
+            return;
+        }
+        let rc = self
+            .inner
+            .context
+            .get_or_insert_with(kvrpcpb::Context::default)
+            .resource_control_context
+            .get_or_insert_with(kvrpcpb::ResourceControlContext::default);
+        if rc.override_priority == 0 {
+            rc.override_priority = priority;
+        }
+    }
+
     fn set_lock_hints(&mut self, resolved: Vec<u64>, committed: Vec<u64>) {
         let ctx = self
             .inner

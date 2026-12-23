@@ -106,6 +106,7 @@ pub mod proto;
 #[doc(hidden)]
 pub mod raw;
 pub mod request;
+pub mod resource_control;
 #[doc(hidden)]
 pub mod transaction;
 
@@ -172,6 +173,30 @@ pub use crate::request::ReplicaRead;
 pub use crate::request::ReplicaReadType;
 #[doc(inline)]
 pub use crate::request::RetryOptions;
+#[doc(inline)]
+pub use crate::resource_control::current_ru_details;
+#[doc(inline)]
+pub use crate::resource_control::extract_response_info;
+#[doc(inline)]
+pub use crate::resource_control::parse_pd_controller_config;
+#[doc(inline)]
+pub use crate::resource_control::with_ru_details;
+#[doc(inline)]
+pub use crate::resource_control::KvCalculator;
+#[doc(inline)]
+pub use crate::resource_control::MetaStorageWatchStream;
+#[doc(inline)]
+pub use crate::resource_control::RequestUnitConfig;
+#[doc(inline)]
+pub use crate::resource_control::ResourceGroupController;
+#[doc(inline)]
+pub use crate::resource_control::ResourceGroupProvider;
+#[doc(inline)]
+pub use crate::resource_control::RuConsumption;
+#[doc(inline)]
+pub use crate::resource_control::RuDetails;
+#[doc(inline)]
+pub use crate::resource_control::RuDetailsSnapshot;
 #[doc(inline)]
 pub use crate::timestamp::Timestamp;
 #[doc(inline)]

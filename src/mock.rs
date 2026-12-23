@@ -194,6 +194,9 @@ pub struct MockPdClient {
     /// Optional store liveness state (default: every store reachable, never probed).
     #[new(default)]
     store_liveness: Option<StoreLiveness>,
+    /// Optional client-side resource group controller attached for tests.
+    #[new(default)]
+    resource_control: Option<Arc<crate::ResourceGroupController>>,
 }
 
 #[async_trait]
@@ -300,6 +303,15 @@ impl MockPdClient {
                 .boxed()
             }))
         })
+    }
+
+    /// Attach a [`ResourceGroupController`](crate::ResourceGroupController) to this mock PD client.
+    pub fn with_resource_control(
+        mut self,
+        controller: Arc<crate::ResourceGroupController>,
+    ) -> MockPdClient {
+        self.resource_control = Some(controller);
+        self
     }
 
     pub fn with_map_region_to_store_hook<F>(mut self, hook: F) -> MockPdClient
@@ -462,6 +474,10 @@ impl PdClient for MockPdClient {
 
     fn cluster_id(&self) -> u64 {
         self.cluster_id
+    }
+
+    fn resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
+        self.resource_control.clone()
     }
 
     fn store_liveness(&self) -> Option<&StoreLiveness> {

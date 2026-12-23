@@ -142,6 +142,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             trace_attempt: self.trace_attempt,
             request_source: self.request_source.clone(),
             stale_read: self.stale_read.as_ref().map(StaleRead::for_region),
+            resource_control: self.resource_control.clone(),
         }
     }
 

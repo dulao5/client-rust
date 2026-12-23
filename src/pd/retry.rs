@@ -17,9 +17,11 @@ use tokio::time::sleep;
 use crate::internal_err;
 use crate::metrics;
 use crate::metrics::PdCmd;
+use crate::pd::cluster::meta_storage_prefix_end;
 use crate::pd::Cluster;
 use crate::pd::Connection;
 use crate::proto::keyspacepb;
+use crate::proto::meta_storagepb;
 use crate::proto::metapb;
 use crate::proto::pdpb::Timestamp;
 use crate::proto::pdpb::{self};
@@ -568,6 +570,55 @@ impl RetryClient<Cluster> {
         let (cluster, _) = self.shared.current_cluster().await;
         let res = cluster.list_resource_groups(self.shared.timeout).await;
         stats.done(res)
+    }
+
+    // go: pd/client pd.client.GetResourceGroup L2
+    pub(crate) async fn get_resource_group(
+        self: Arc<Self>,
+        name: &str,
+    ) -> Result<Option<resource_manager::ResourceGroup>> {
+        let stats = pd_stats("get_resource_group");
+        let (cluster, _) = self.shared.current_cluster().await;
+        let res = cluster.get_resource_group(name, self.shared.timeout).await;
+        stats.done(res)
+    }
+
+    // go: pd/client pd.client.Get L2
+    pub(crate) async fn meta_storage_get(
+        self: Arc<Self>,
+        key: Vec<u8>,
+        prefix: bool,
+    ) -> Result<meta_storagepb::GetResponse> {
+        let stats = pd_stats("meta_storage_get");
+        let range_end = if prefix {
+            meta_storage_prefix_end(&key)
+        } else {
+            Vec::new()
+        };
+        let (cluster, _) = self.shared.current_cluster().await;
+        let res = cluster
+            .meta_storage_get(key, range_end, self.shared.timeout)
+            .await;
+        stats.done(res)
+    }
+
+    // go: pd/client pd.client.Watch L2
+    pub(crate) async fn meta_storage_watch(
+        self: Arc<Self>,
+        key: Vec<u8>,
+        prefix: bool,
+        start_revision: i64,
+        prev_kv: bool,
+    ) -> Result<tonic::Streaming<meta_storagepb::WatchResponse>> {
+        let range_end = if prefix {
+            meta_storage_prefix_end(&key)
+        } else {
+            Vec::new()
+        };
+        let (cluster, _) = self.shared.current_cluster().await;
+        cluster
+            .meta_storage_watch(key, range_end, start_revision, prev_kv)
+            .await
     }
 }
 

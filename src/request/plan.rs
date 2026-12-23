@@ -236,6 +236,8 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) request_source: crate::store::RequestSourceState,
     /// `Some` for a read sent as a stale read (see [`StaleRead`]).
     pub(crate) stale_read: Option<StaleRead>,
+    /// Optional client-side resource group controller (RU accounting and per-group priority override).
+    pub(crate) resource_control: Option<Arc<crate::ResourceGroupController>>,
 }
 
 // go: client-go txnsnapshot.KVSnapshot.SetIsStalenessReadOnly L2
@@ -646,28 +648,72 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         let deadline = self.read_timeout.as_ref().and_then(ReadTimeout::current);
         let clear_replica_read = !self.request.is_read_req() && self.request.has_replica_read();
         let source_stmt = self.source_stmt.as_ref();
-        let changed;
-        let request =
-            if hints.is_some() || deadline.is_some() || clear_replica_read || source_stmt.is_some()
+
+        // Client-side resource control pre-RPC hook (client-go `interceptedClient.SendRequest`,
+        // `client_interceptor.go:48-66`): computes base RU cost, validates resource group, and fills
+        // `override_priority` when currently unset (`0`).
+        let mut rc_active: Option<(Arc<crate::ResourceGroupController>, bool)> = None;
+        let mut rc_override_priority: u64 = 0;
+        let ru_details = if let Some(controller) = &self.resource_control {
+            let ctx = self.request.kvrpc_context();
+            let rg_name = ctx
+                .and_then(|c| c.resource_control_context.as_ref())
+                .map_or("", |rc| rc.resource_group_name.as_str());
+            let req_source = ctx.map_or("", |c| c.request_source.as_str());
+            let (is_write, write_bytes) =
+                crate::resource_control::request_write_info(&self.request);
+            if let Some((consumption, priority)) = controller
+                .on_request(rg_name, req_source, is_write, write_bytes, 1)
+                .await?
             {
-                let mut request = self.request.clone();
-                if clear_replica_read {
-                    request.clear_replica_read();
+                rc_override_priority = u64::from(priority);
+                let details = crate::resource_control::current_ru_details();
+                if let Some(d) = &details {
+                    d.update(&consumption, Duration::ZERO);
                 }
-                if let Some((resolved, committed)) = hints {
-                    request.set_lock_hints(resolved, committed);
-                }
-                if let Some(deadline) = deadline {
-                    request.set_max_execution_duration(deadline);
-                }
-                if let Some(info) = source_stmt {
-                    request.set_source_stmt(info.connection_id, &info.session_alias);
-                }
-                changed = request;
-                &changed
+                rc_active = Some((Arc::clone(controller), is_write));
+                details
             } else {
-                &self.request
-            };
+                None
+            }
+        } else {
+            None
+        };
+
+        let need_rc_priority = rc_override_priority != 0
+            && self
+                .request
+                .kvrpc_context()
+                .and_then(|c| c.resource_control_context.as_ref())
+                .is_none_or(|rc| rc.override_priority == 0);
+        let changed;
+        let request = if hints.is_some()
+            || deadline.is_some()
+            || clear_replica_read
+            || source_stmt.is_some()
+            || need_rc_priority
+        {
+            let mut request = self.request.clone();
+            if clear_replica_read {
+                request.clear_replica_read();
+            }
+            if let Some((resolved, committed)) = hints {
+                request.set_lock_hints(resolved, committed);
+            }
+            if let Some(deadline) = deadline {
+                request.set_max_execution_duration(deadline);
+            }
+            if let Some(info) = source_stmt {
+                request.set_source_stmt(info.connection_id, &info.session_alias);
+            }
+            if need_rc_priority {
+                request.set_override_priority_if_unset(rc_override_priority);
+            }
+            changed = request;
+            &changed
+        } else {
+            &self.request
+        };
         if let (Some(observer), Some(addr)) = (&self.rpc_target_observer, &self.target_addr) {
             observer.observe(addr);
         }
@@ -685,6 +731,14 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             (kv_client.dispatch(request).await, None)
         };
         let result = stats.done(result);
+        if let (Some((controller, is_write)), Ok(resp)) = (rc_active, &result) {
+            let (read_bytes, kv_cpu) =
+                crate::resource_control::extract_response_info(resp.as_ref());
+            let consumption = controller.on_response(is_write, read_bytes, kv_cpu);
+            if let Some(d) = &ru_details {
+                d.update(&consumption, Duration::ZERO);
+            }
+        }
         if let (Some(observer), Some((start, duration, batch_receive))) =
             (&self.rpc_trace_observer, trace_timing)
         {

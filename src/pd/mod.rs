@@ -11,6 +11,8 @@ mod timestamp;
 pub(crate) use self::client::kv_client_of_type_with;
 pub use self::client::PdClient;
 pub use self::client::PdRpcClient;
+#[cfg(test)]
+pub(crate) use self::cluster::meta_storage_prefix_end;
 pub use self::cluster::Cluster;
 pub use self::cluster::Connection;
 pub(crate) use self::diag_http::DiagHttpClient;

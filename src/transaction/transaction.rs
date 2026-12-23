@@ -1563,6 +1563,7 @@ pub(super) struct OwnedReadContext {
     pub task_id: u64,
     pub resource_group_tag: Vec<u8>,
     pub resource_group_name: String,
+    pub override_priority: u64,
     pub replica_read: ReplicaRead,
     pub stale_read: bool,
 }
@@ -1577,6 +1578,7 @@ impl OwnedReadContext {
             task_id: options.task_id,
             resource_group_tag: options.resource_group_tag.clone(),
             resource_group_name: options.resource_group_name.clone(),
+            override_priority: options.override_priority,
             replica_read: options.replica_read.clone(),
             // Stale reads are for read-only transactions (client-go has them on `KVSnapshot`
             // only: `SetIsStalenessReadOnly`).
@@ -1595,6 +1597,7 @@ pub(super) fn apply_read_context(
         .is_some_and(|s| !s.is_empty());
     let has_rg_tag = !read_ctx.resource_group_tag.is_empty();
     let has_rg_name = !read_ctx.resource_group_name.is_empty();
+    let has_override_priority = read_ctx.override_priority != 0;
     if read_ctx.priority.is_none()
         && read_ctx.isolation_level.is_none()
         && !has_source
@@ -1602,6 +1605,7 @@ pub(super) fn apply_read_context(
         && read_ctx.task_id == 0
         && !has_rg_tag
         && !has_rg_name
+        && !has_override_priority
     {
         return;
     }
@@ -1627,10 +1631,16 @@ pub(super) fn apply_read_context(
     if has_rg_tag {
         ctx.resource_group_tag = read_ctx.resource_group_tag.clone();
     }
-    if has_rg_name {
-        ctx.resource_control_context
-            .get_or_insert_with(Default::default)
-            .resource_group_name = read_ctx.resource_group_name.clone();
+    if has_rg_name || has_override_priority {
+        let rc = ctx
+            .resource_control_context
+            .get_or_insert_with(Default::default);
+        if has_rg_name {
+            rc.resource_group_name = read_ctx.resource_group_name.clone();
+        }
+        if has_override_priority {
+            rc.override_priority = read_ctx.override_priority;
+        }
     }
 }
 
@@ -1913,6 +1923,10 @@ pub struct TransactionOptions {
     pub(super) resource_group_tag: Vec<u8>,
     /// Resource group name forwarded in `Context.resource_control_context.resource_group_name`.
     pub(super) resource_group_name: String,
+    /// Optional explicit override for `Context.resource_control_context.override_priority`
+    /// (`0` leaves it unset so an installed [`ResourceGroupController`](crate::ResourceGroupController)
+    /// populates the group's configured priority; non-zero e.g. `1` for runaway `COOLDOWN` is preserved).
+    pub(super) override_priority: u64,
     /// Replica-read routing policy for transactional reads (`get`, `batch_get`, `scan`, `scanner`).
     pub(super) replica_read: ReplicaRead,
     /// Send `get` / `batch_get` as stale reads (client-go `KVSnapshot.isStaleness`).
@@ -1953,6 +1967,7 @@ impl TransactionOptions {
             task_id: 0,
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
+            override_priority: 0,
             replica_read: ReplicaRead::leader(),
             stale_read: false,
             check_level: CheckLevel::Panic,
@@ -1978,6 +1993,7 @@ impl TransactionOptions {
             task_id: 0,
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
+            override_priority: 0,
             replica_read: ReplicaRead::leader(),
             stale_read: false,
             check_level: CheckLevel::Panic,
@@ -2117,6 +2133,15 @@ impl TransactionOptions {
     #[must_use]
     pub fn resource_group_name(mut self, name: impl Into<String>) -> TransactionOptions {
         self.resource_group_name = name.into();
+        self
+    }
+
+    /// Set TiKV `Context.resource_control_context.override_priority` for this transaction's reads
+    /// (`0` = unset, allowing an attached [`ResourceGroupController`](crate::ResourceGroupController)
+    /// to supply the group priority; non-zero e.g. `1` for runaway `COOLDOWN` is preserved).
+    #[must_use]
+    pub fn override_priority(mut self, priority: u64) -> TransactionOptions {
+        self.override_priority = priority;
         self
     }
 

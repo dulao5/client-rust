@@ -85,6 +85,9 @@ pub struct ScanOptions {
     pub resource_group_tag: Vec<u8>,
     /// Resource group name forwarded in `Context.resource_control_context.resource_group_name`.
     pub resource_group_name: String,
+    /// Optional explicit override for `Context.resource_control_context.override_priority`
+    /// (`0` falls back to `TransactionOptions::override_priority`).
+    pub override_priority: u64,
     /// Optional override for `Context.priority` (falls back to `TransactionOptions::priority` when `None`).
     pub priority: Option<kvrpcpb::CommandPri>,
     /// Optional override for `Context.isolation_level` (falls back to
@@ -109,6 +112,7 @@ impl Default for ScanOptions {
             task_id: 0,
             resource_group_tag: Vec::new(),
             resource_group_name: String::new(),
+            override_priority: 0,
             priority: None,
             isolation_level: None,
             request_source: None,
@@ -189,6 +193,13 @@ impl ScanOptions {
     #[must_use]
     pub fn resource_group_name(mut self, name: impl Into<String>) -> Self {
         self.resource_group_name = name.into();
+        self
+    }
+
+    /// Set `Context.resource_control_context.override_priority` (`0` inherits transaction default).
+    #[must_use]
+    pub fn override_priority(mut self, priority: u64) -> Self {
+        self.override_priority = priority;
         self
     }
 
@@ -364,6 +375,11 @@ impl<PdC: PdClient> KVScanner<PdC> {
         } else {
             txn_options.resource_group_name.clone()
         };
+        let override_priority = if scan_options.override_priority != 0 {
+            scan_options.override_priority
+        } else {
+            txn_options.override_priority
+        };
         let replica_read = scan_options
             .replica_read
             .unwrap_or_else(|| txn_options.replica_read.clone());
@@ -376,6 +392,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
             task_id,
             resource_group_tag,
             resource_group_name,
+            override_priority,
             replica_read,
             // client-go's `Scanner` never sends stale reads (txnsnapshot/scan.go:245).
             stale_read: false,
