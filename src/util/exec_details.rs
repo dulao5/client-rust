@@ -747,16 +747,15 @@ impl SnapshotRuntimeStats {
         });
     }
 
-    /// Records an RPC or region error label, capping distinct keys at 16
-    /// (`client-go` `RequestErrorStats.RecordRPCErrorStats`,
-    /// `internal/locate/region_request.go:190-201`).
+    /// Records an RPC or region error label, matching `client-go`
+    /// `RequestErrorStats.RecordRPCErrorStats` (`internal/locate/region_request.go:190-201`):
+    /// checks `err_stats.len() < 16` first, so once 16 distinct keys are recorded every
+    /// subsequent error (including already-recorded keys) increments `other_err_cnt`.
     // go: client-go locate.RequestErrorStats.RecordRPCErrorStats L1
     pub(crate) fn record_rpc_error(&self, err_label: &str) {
         let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cnt) = g.err_stats.get_mut(err_label) {
-            *cnt += 1;
-        } else if g.err_stats.len() < 16 {
-            g.err_stats.insert(err_label.to_owned(), 1);
+        if g.err_stats.len() < 16 {
+            *g.err_stats.entry(err_label.to_owned()).or_insert(0) += 1;
         } else {
             g.other_err_cnt += 1;
         }
@@ -1404,10 +1403,15 @@ mod tests {
         stats.record_backoff("regionMiss", 4);
         stats.record_backoff("txnLockFast", 1);
 
-        // Error stats cap at 16 distinct keys, overflowing into other_err_cnt.
+        // Error stats check len < 16 first (client-go region_request.go:195-200):
+        // before reaching 16 distinct keys, duplicate labels increment their own counter;
+        // once 16 distinct keys are present, EVERY subsequent error (including existing keys)
+        // increments other_err_cnt.
+        stats.record_rpc_error("err_00");
         for i in 0..16 {
             stats.record_rpc_error(&format!("err_{i:02}"));
         }
+        // Now len == 16: both an existing label ("err_00") and new labels go to other_err_cnt.
         stats.record_rpc_error("err_00");
         stats.record_rpc_error("err_overflow_1");
         stats.record_rpc_error("err_overflow_2");
@@ -1433,7 +1437,7 @@ mod tests {
 
         assert_eq!(snap.rpc_stats.err_stats.len(), 16);
         assert_eq!(snap.rpc_stats.err_stats.get("err_00"), Some(&2));
-        assert_eq!(snap.rpc_stats.other_err_cnt, 2);
+        assert_eq!(snap.rpc_stats.other_err_cnt, 3);
 
         assert_eq!(snap.backoff_times.get("regionMiss"), Some(&2));
         assert_eq!(snap.backoff_sleep_ms.get("regionMiss"), Some(&6));
