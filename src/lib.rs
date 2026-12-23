@@ -215,6 +215,7 @@ pub use crate::transaction::SyncTransactionClient;
 pub use crate::transaction::Transaction;
 #[doc(inline)]
 pub use crate::transaction::TransactionOptions;
+pub use crate::transaction::DEFAULT_GRPC_CONNECT_TIMEOUT;
 #[doc(inline)]
 pub use crate::util::exec_details::current_exec_details;
 #[doc(inline)]

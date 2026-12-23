@@ -53,6 +53,7 @@ pub use copr_sender::CopStaleRead;
 pub use copr_sender::RegionLocation;
 mod diag;
 pub use diag::DiagClient;
+pub use diag::DEFAULT_GRPC_CONNECT_TIMEOUT;
 mod lock;
 pub mod lowering;
 mod requests;

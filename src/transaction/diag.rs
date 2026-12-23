@@ -36,6 +36,10 @@ use crate::Error;
 use crate::Key;
 use crate::Result;
 
+/// Default connect timeout for [`DiagClient::connect_grpc`], matching `grpc-go`'s
+/// `defaultConnectParams.MinConnectTimeout` (`20s`, `google.golang.org/grpc/dialoptions.go`).
+pub const DEFAULT_GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Read-only diagnostic facade for querying PD, TiKV, TiFlash, and cluster nodes.
 ///
 /// Obtained via [`TransactionClient::diag_client`](crate::TransactionClient::diag_client).
@@ -262,12 +266,29 @@ impl DiagClient {
     }
 
     /// Open a gRPC [`tonic::transport::Channel`] to `addr` using the cluster's
-    /// [`SecurityManager`](crate::SecurityManager) (TLS and HTTP/2 keepalive settings).
+    /// [`SecurityManager`](crate::SecurityManager) (TLS, HTTP/2 keepalive, and a default
+    /// [`DEFAULT_GRPC_CONNECT_TIMEOUT`] `Endpoint::connect_timeout` matching `grpc-go`'s 20 s
+    /// `minConnectTimeout` on both initial dial and reconnects).
     ///
     /// Note: exposing `tonic::transport::Channel` ties this method to the crate's `tonic` major
     /// version (`0.12`).
     pub async fn connect_grpc(&self, addr: &str) -> Result<tonic::transport::Channel> {
-        self.pd.security_mgr().connect(addr, |ch| ch).await
+        self.connect_grpc_with_timeout(addr, DEFAULT_GRPC_CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// Open a gRPC [`tonic::transport::Channel`] to `addr` using the cluster's
+    /// [`SecurityManager`](crate::SecurityManager) with an explicit `Endpoint::connect_timeout`
+    /// applied to both the initial dial and any subsequent reconnects on the returned channel.
+    pub async fn connect_grpc_with_timeout(
+        &self,
+        addr: &str,
+        timeout: Duration,
+    ) -> Result<tonic::transport::Channel> {
+        self.pd
+            .security_mgr()
+            .connect_with_timeout(addr, timeout, |ch| ch)
+            .await
     }
 
     /// Return a point-in-time snapshot of all locks currently being resolved on snapshot read
@@ -1577,5 +1598,155 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ks_resp.key, b"user_key");
+    }
+
+    #[tokio::test]
+    async fn test_connect_grpc_with_timeout_bounds_initial_dial_and_reconnect() {
+        use std::io::Write;
+        use tokio::sync::oneshot;
+        use tonic::transport::Identity;
+        use tonic::transport::ServerTlsConfig;
+
+        use crate::common::security::tests::{
+            TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM,
+        };
+
+        assert_eq!(DEFAULT_GRPC_CONNECT_TIMEOUT, Duration::from_secs(20));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::File::create(&ca_path)
+            .unwrap()
+            .write_all(TEST_CA_CERT_PEM.as_bytes())
+            .unwrap();
+
+        let server_tls = || {
+            ServerTlsConfig::new().identity(Identity::from_pem(
+                TEST_SERVER_CERT_PEM,
+                TEST_SERVER_KEY_PEM,
+            ))
+        };
+
+        // 1. Start a TLS mock Diagnostics gRPC server on an ephemeral port we can later rebind.
+        let diag_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let diag_sock_addr = diag_listener.local_addr().unwrap();
+        let diag_addr = diag_sock_addr.to_string();
+        let diag_incoming = TcpIncoming::from_listener(diag_listener, true, None).unwrap();
+        let (diag_shutdown_tx, diag_shutdown_rx) = oneshot::channel::<()>();
+        let diag_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .tls_config(server_tls())
+                .unwrap()
+                .add_service(MockDiagnosticsService)
+                .serve_with_incoming_shutdown(diag_incoming, async move {
+                    let _ = diag_shutdown_rx.await;
+                })
+                .await;
+        });
+
+        // 2. Start a TLS mock PD gRPC server so TransactionClient boots with TLS SecurityManager.
+        let pd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_incoming = TcpIncoming::from_listener(pd_listener, true, None).unwrap();
+        let pd_service = MockPdService {
+            addr: pd_addr.clone(),
+            http_addr: pd_addr.clone(),
+            stores: Vec::new(),
+            region: metapb::Region::default(),
+            get_members_calls: Arc::new(AtomicUsize::new(0)),
+            operator_mode: Arc::new(AtomicU8::new(0)),
+            operator_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let pd_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .tls_config(server_tls())
+                .unwrap()
+                .add_service(pd_service)
+                .serve_with_incoming(pd_incoming)
+                .await;
+        });
+
+        // 3. Start a stalled TCP listener that accepts sockets and never completes the TLS handshake.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap().to_string();
+        let stalled_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = stalled_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let client = TransactionClient::new_with_config(
+            vec![pd_addr.clone()],
+            Config::default()
+                .with_timeout(Duration::from_secs(2))
+                .with_security(ca_path.to_str().unwrap(), "", ""),
+        )
+        .await
+        .unwrap();
+        let diag = client.diag_client();
+
+        // Initial dial to stalled peer must fail cleanly at the configured connect timeout (not hang).
+        let start = tokio::time::Instant::now();
+        let err = diag
+            .connect_grpc_with_timeout(&stalled_addr, Duration::from_millis(200))
+            .await
+            .expect_err("stalled handshake must time out");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+            "expected connect timeout near 200ms, got elapsed={elapsed:?}, err={err:?}"
+        );
+
+        // Cached channel connected via connect_grpc_with_timeout must also bound subsequent reconnects.
+        let ch = diag
+            .connect_grpc_with_timeout(&diag_addr, Duration::from_millis(250))
+            .await
+            .unwrap();
+        let mut diag_grpc = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch.clone());
+        let info = diag_grpc
+            .server_info(diagnosticspb::ServerInfoRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(info.items.len(), 1);
+
+        // Shut down the healthy TLS server and rebind the exact same port to a stalled listener.
+        let _ = diag_shutdown_tx.send(());
+        let _ = diag_srv.await;
+        let rebound_listener = TcpListener::bind(diag_sock_addr).await.unwrap();
+        let rebound_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = rebound_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        // Issue RPCs on the cached channel without any per-request timeout: the first call may
+        // observe the old connection closing immediately, and the reconnect attempt against the
+        // stalled listener must fail within the baked-in 250ms connect_timeout rather than hanging.
+        let mut saw_bounded_reconnect_err = false;
+        for _ in 0..3 {
+            let call_start = tokio::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                diag_grpc.server_info(diagnosticspb::ServerInfoRequest::default()),
+            )
+            .await
+            .expect("cached channel reconnect must not hang past 3s");
+            assert!(res.is_err(), "RPC to stalled rebound server must fail");
+            if call_start.elapsed() >= Duration::from_millis(150) {
+                saw_bounded_reconnect_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_bounded_reconnect_err,
+            "expected cached channel reconnect to hit the 250ms Endpoint::connect_timeout"
+        );
+
+        rebound_srv.abort();
+        stalled_srv.abort();
+        pd_srv.abort();
     }
 }
