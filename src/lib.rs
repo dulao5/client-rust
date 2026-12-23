@@ -139,6 +139,8 @@ pub use common::Result;
 #[doc(inline)]
 pub use config::Config;
 #[doc(inline)]
+pub use config::DEFAULT_TIKV_DIAL_TIMEOUT;
+#[doc(inline)]
 pub use store::BatchConfig;
 
 #[doc(inline)]
