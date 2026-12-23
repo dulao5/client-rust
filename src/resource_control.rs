@@ -578,6 +578,49 @@ impl ResourceGroupProvider for PdRpcClient {
     }
 }
 
+/// Non-owning [`ResourceGroupProvider`] adapter holding [`Weak<PdRpcClient>`] so installing a
+/// [`ResourceGroupController`] on `PdRpcClient.resource_control` does not create an `Arc`
+/// reference cycle (`PdRpcClient -> ResourceGroupController -> PdRpcClient`).
+struct WeakPdProvider(Weak<PdRpcClient>);
+
+#[async_trait]
+impl ResourceGroupProvider for WeakPdProvider {
+    async fn get_resource_group(
+        &self,
+        name: &str,
+    ) -> Result<Option<resource_manager::ResourceGroup>> {
+        let Some(pd) = self.0.upgrade() else {
+            return Err(Error::PdClientError("pd client closed".to_owned()));
+        };
+        pd.get_resource_group(name).await
+    }
+
+    async fn meta_storage_get(
+        &self,
+        key: Vec<u8>,
+        prefix: bool,
+    ) -> Result<meta_storagepb::GetResponse> {
+        let Some(pd) = self.0.upgrade() else {
+            return Err(Error::PdClientError("pd client closed".to_owned()));
+        };
+        pd.meta_storage_get(key, prefix).await
+    }
+
+    async fn meta_storage_watch(
+        &self,
+        key: Vec<u8>,
+        prefix: bool,
+        start_revision: i64,
+        prev_kv: bool,
+    ) -> Result<MetaStorageWatchStream> {
+        let Some(pd) = self.0.upgrade() else {
+            return Err(Error::PdClientError("pd client closed".to_owned()));
+        };
+        pd.meta_storage_watch(key, prefix, start_revision, prev_kv)
+            .await
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CachedGroup {
     meta: resource_manager::ResourceGroup,
@@ -697,8 +740,17 @@ impl ResourceGroupController {
     }
 
     /// Loads a [`ResourceGroupController`] from a live [`PdRpcClient`].
+    ///
+    /// Stores a [`Weak`] handle to `pd` inside the controller so installing the controller on
+    /// `pd` (`TransactionClient::init_resource_group_controller`) does not form an `Arc` cycle.
     pub async fn load_from_pd(pd: Arc<PdRpcClient>) -> Result<Arc<Self>> {
-        Self::load_with_provider(pd).await
+        let provider: Arc<dyn ResourceGroupProvider> =
+            Arc::new(WeakPdProvider(Arc::downgrade(&pd)));
+        // Keep `pd` alive for the initial MetaStorage load; once returned, the controller holds
+        // only the Weak handle.
+        let ctl = Self::load_with_provider(provider).await?;
+        drop(pd);
+        Ok(ctl)
     }
 
     /// Enables or disables request interception (`client-go` `ResourceControlSwitch`).
@@ -2145,5 +2197,93 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn weak_pd_provider_breaks_controller_cycle_and_returns_closed_err() {
+        let dead: Weak<PdRpcClient> = Weak::new();
+        let provider = WeakPdProvider(dead);
+
+        let err1 = provider.get_resource_group("default").await.unwrap_err();
+        assert!(matches!(err1, Error::PdClientError(ref m) if m.contains("closed")));
+
+        let err2 = provider
+            .meta_storage_get(CONTROLLER_CONFIG_PATH.as_bytes().to_vec(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, Error::PdClientError(ref m) if m.contains("closed")));
+
+        let err3 = provider
+            .meta_storage_watch(CONTROLLER_CONFIG_PATH.as_bytes().to_vec(), true, 0, false)
+            .await
+            .err()
+            .expect("watch must fail when pd client is closed");
+        assert!(matches!(err3, Error::PdClientError(ref m) if m.contains("closed")));
+
+        // Verify an owning PD wrapper holding `resource_control: Arc<ResourceGroupController>`
+        // drops cleanly (strong count -> 0 for both owner and controller) when the controller
+        // holds only a `Weak` back-reference to the owner.
+        struct FakePdOwner {
+            inner: FakeProvider,
+            rc: Mutex<Option<Arc<ResourceGroupController>>>,
+        }
+        struct WeakFakePd(Weak<FakePdOwner>);
+        #[async_trait]
+        impl ResourceGroupProvider for WeakFakePd {
+            async fn get_resource_group(
+                &self,
+                name: &str,
+            ) -> Result<Option<resource_manager::ResourceGroup>> {
+                let Some(owner) = self.0.upgrade() else {
+                    return Err(Error::PdClientError("pd client closed".to_owned()));
+                };
+                owner.inner.get_resource_group(name).await
+            }
+            async fn meta_storage_get(
+                &self,
+                key: Vec<u8>,
+                prefix: bool,
+            ) -> Result<meta_storagepb::GetResponse> {
+                let Some(owner) = self.0.upgrade() else {
+                    return Err(Error::PdClientError("pd client closed".to_owned()));
+                };
+                owner.inner.meta_storage_get(key, prefix).await
+            }
+            async fn meta_storage_watch(
+                &self,
+                key: Vec<u8>,
+                prefix: bool,
+                start_revision: i64,
+                prev_kv: bool,
+            ) -> Result<MetaStorageWatchStream> {
+                let Some(owner) = self.0.upgrade() else {
+                    return Err(Error::PdClientError("pd client closed".to_owned()));
+                };
+                owner
+                    .inner
+                    .meta_storage_watch(key, prefix, start_revision, prev_kv)
+                    .await
+            }
+        }
+
+        let owner = Arc::new(FakePdOwner {
+            inner: FakeProvider::new(None, vec![]),
+            rc: Mutex::new(None),
+        });
+        let ctl = ResourceGroupController::load_with_provider_and_retry(
+            Arc::new(WeakFakePd(Arc::downgrade(&owner))),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        ctl.start_watch();
+        *owner.rc.lock().unwrap() = Some(Arc::clone(&ctl));
+
+        let owner_weak = Arc::downgrade(&owner);
+        let ctl_weak = Arc::downgrade(&ctl);
+        drop(ctl);
+        drop(owner);
+        assert_eq!(owner_weak.strong_count(), 0, "pd owner must not leak");
+        assert_eq!(ctl_weak.strong_count(), 0, "controller must not leak");
     }
 }
