@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,8 @@ impl Drop for AbortOnDrop {
 
 struct CachedDiagConn {
     sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    local_addr: Option<SocketAddr>,
+    remote_addr: Option<SocketAddr>,
     last_used: tokio::time::Instant,
     _conn_guard: AbortOnDrop,
 }
@@ -194,8 +197,8 @@ impl DiagHttpClient {
         // 1. Fast path: reuse an open keep-alive HTTP/1.1 connection for this exact address.
         if let Some(cached) = self.take_cached_conn(&target_key).await {
             let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match execute_on_conn_with_timeout(cached, req, &uri, path_and_query, remaining).await {
+            let url = format_request_url(&uri, path_and_query);
+            match execute_on_conn_until_deadline(cached, req, &url, deadline).await {
                 Ok((status, resp_body, reusable)) => {
                     if let Some(conn) = reusable {
                         self.put_cached_conn(target_key, conn).await;
@@ -218,9 +221,8 @@ impl DiagHttpClient {
         // 2. Cold / retry path: dial a fresh TCP (and optional rustls TLS) connection.
         let tls_config = self.get_tls_config(security_mgr).await?;
         let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (status, resp_body, reusable) = self
-            .dial_and_execute_http1(&uri, req, tls_config, remaining)
+            .dial_and_execute_http1(&uri, req, tls_config, deadline)
             .await?;
         if let Some(conn) = reusable {
             self.put_cached_conn(target_key, conn).await;
@@ -276,7 +278,7 @@ impl DiagHttpClient {
         uri: &Uri,
         req: Request<Full<Bytes>>,
         tls_config: Option<Arc<rustls::ClientConfig>>,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
         let raw_host = uri.host().ok_or_else(|| {
             Error::PdClientError(format!("diagnostic HTTP URL '{uri}' missing host"))
@@ -289,18 +291,17 @@ impl DiagHttpClient {
         let default_port = if tls_config.is_some() { 443 } else { 80 };
         let port = uri.port_u16().unwrap_or(default_port);
         let path_and_query = req.uri().to_string();
+        let url = format_request_url(uri, &path_and_query);
 
-        tokio::time::timeout(timeout, async {
-            let stream = TcpStream::connect((connect_host.as_str(), port))
+        let conn = tokio::time::timeout_at(deadline, async {
+            let stream = connect_tcp_go(&connect_host, port)
                 .await
-                .map_err(|e| {
-                    Error::PdClientError(format!(
-                        "failed to connect to diagnostic HTTP endpoint {connect_host}:{port}: {e}"
-                    ))
-                })?;
+                .map_err(|e| Error::PdClientError(format!("Get \"{url}\": {e}")))?;
             let _ = stream.set_nodelay(true);
+            let local_addr = stream.local_addr().ok();
+            let remote_addr = stream.peer_addr().ok();
 
-            let conn = match tls_config {
+            match tls_config {
                 Some(cfg) => {
                     let server_name =
                         ServerName::try_from(connect_host.clone()).map_err(|e| {
@@ -319,23 +320,24 @@ impl DiagHttpClient {
                             // unrelated TCP/timeout failures.
                             *self.tls_config.lock().await = None;
                             return Err(Error::PdClientError(format!(
-                                "TLS handshake with diagnostic HTTP endpoint {connect_host}:{port} failed: {e}"
+                                "Get \"{url}\": {}",
+                                go_tls_handshake_io_error(local_addr, remote_addr, &e)
                             )));
                         }
                     };
-                    handshake_http1(TokioIo::new(tls_stream)).await?
+                    handshake_http1(TokioIo::new(tls_stream), &url, local_addr, remote_addr).await
                 }
-                None => handshake_http1(TokioIo::new(stream)).await?,
-            };
-            execute_on_conn(conn, req).await
+                None => handshake_http1(TokioIo::new(stream), &url, local_addr, remote_addr).await,
+            }
         })
         .await
         .map_err(|_| {
-            let url = format_request_url(uri, &path_and_query);
             Error::PdClientError(format!(
-                "diagnostic HTTP request to '{url}' timed out after {timeout:?}"
+                "Get \"{url}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
             ))
-        })?
+        })??;
+
+        execute_on_conn_until_deadline(conn, req, &url, deadline).await
     }
 }
 
@@ -505,27 +507,52 @@ fn response_requests_close(headers: &http::HeaderMap) -> bool {
     })
 }
 
-async fn execute_on_conn(
+async fn execute_on_conn_until_deadline(
     mut conn: CachedDiagConn,
     req: Request<Full<Bytes>>,
+    url: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
-    conn.sender.ready().await.map_err(|e| {
-        Error::PdClientError(format!("diagnostic HTTP/1.1 connection not ready: {e}"))
-    })?;
-    let resp = conn
-        .sender
-        .send_request(req)
-        .await
-        .map_err(|e| Error::PdClientError(format!("diagnostic HTTP request failed: {e}")))?;
+    let local = conn.local_addr;
+    let remote = conn.remote_addr;
+
+    // Phase 1 (headers): matches Go `http.Client.Do` — errors carry `Get "<url>": ` and timeout
+    // reports `(Client.Timeout exceeded while awaiting headers)`.
+    let resp = tokio::time::timeout_at(deadline, async {
+        conn.sender.ready().await.map_err(|e| {
+            Error::PdClientError(format!(
+                "Get \"{url}\": {}",
+                go_hyper_error(&e, local, remote, false)
+            ))
+        })?;
+        conn.sender.send_request(req).await.map_err(|e| {
+            Error::PdClientError(format!(
+                "Get \"{url}\": {}",
+                go_hyper_error(&e, local, remote, false)
+            ))
+        })
+    })
+    .await
+    .map_err(|_| {
+        Error::PdClientError(format!(
+            "Get \"{url}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+        ))
+    })??;
+
     let status = resp.status();
     let peer_close = response_requests_close(resp.headers());
-    // Diagnostic responses (e.g. `/pd/api/v1/regions` on large clusters) can exceed 16 MiB, so do
-    // not impose `PdHttpClient`'s 16 MiB cap; callers bound duration with `timeout`.
+
+    // Phase 2 (body): Go `io.ReadAll(resp.Body)` runs after `http.Client.Do` returns, so both
+    // I/O errors and body-read timeouts are bare without the `Get "<url>": ` prefix.
     let body = Vec::from(
-        resp.into_body()
-            .collect()
+        tokio::time::timeout_at(deadline, resp.into_body().collect())
             .await
-            .map_err(|e| Error::PdClientError(format!("failed to read diagnostic HTTP body: {e}")))?
+            .map_err(|_| {
+                Error::PdClientError(
+                    "context deadline exceeded (Client.Timeout or context cancellation while reading body)".to_owned(),
+                )
+            })?
+            .map_err(|e| Error::PdClientError(go_hyper_error(&e, local, remote, true)))?
             .to_bytes(),
     );
     conn.last_used = tokio::time::Instant::now();
@@ -534,38 +561,263 @@ async fn execute_on_conn(
     Ok((status, body, reusable))
 }
 
-async fn execute_on_conn_with_timeout(
-    conn: CachedDiagConn,
-    req: Request<Full<Bytes>>,
-    uri: &Uri,
-    path_and_query: &str,
-    timeout: Duration,
-) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
-    tokio::time::timeout(timeout, execute_on_conn(conn, req))
-        .await
-        .map_err(|_| {
-            let url = format_request_url(uri, path_and_query);
-            Error::PdClientError(format!(
-                "diagnostic HTTP request to '{url}' timed out after {timeout:?}"
-            ))
-        })?
-}
-
-async fn handshake_http1<IO>(io: IO) -> Result<CachedDiagConn>
+async fn handshake_http1<IO>(
+    io: IO,
+    url: &str,
+    local_addr: Option<SocketAddr>,
+    remote_addr: Option<SocketAddr>,
+) -> Result<CachedDiagConn>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let (sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
-        .map_err(|e| Error::PdClientError(format!("diagnostic HTTP/1.1 handshake failed: {e}")))?;
+        .map_err(|e| {
+            Error::PdClientError(format!(
+                "Get \"{url}\": {}",
+                go_hyper_error(&e, local_addr, remote_addr, false)
+            ))
+        })?;
     let handle = tokio::spawn(async move {
         let _ = conn.await;
     });
     Ok(CachedDiagConn {
         sender,
+        local_addr,
+        remote_addr,
         last_used: tokio::time::Instant::now(),
         _conn_guard: AbortOnDrop(handle),
     })
+}
+
+fn find_io_error<'a>(mut err: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
+    loop {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return Some(io_err);
+        }
+        err = err.source()?;
+    }
+}
+
+fn split_host_only(host_port: &str) -> &str {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(host_port)
+    } else if host_port.matches(':').count() == 1 {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+    } else {
+        host_port
+    }
+}
+
+fn go_dns_lookup_error(host_port: &str, io_err: &std::io::Error) -> Option<String> {
+    let msg = io_err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if !lower.contains("failed to lookup address information")
+        && !lower.contains("name or service not known")
+        && !lower.contains("nodename nor servname")
+        && !lower.contains("no address associated with hostname")
+        && !lower.contains("temporary failure in name resolution")
+    {
+        return None;
+    }
+    let host = split_host_only(host_port);
+    if lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no address associated with hostname")
+    {
+        Some(format!("dial tcp: lookup {host}: no such host"))
+    } else {
+        let detail = msg
+            .split_once(": ")
+            .map(|(_, tail)| tail.to_ascii_lowercase())
+            .unwrap_or(lower);
+        Some(format!("dial tcp: lookup {host}: {detail}"))
+    }
+}
+
+fn go_syscall_errno_text(io_err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+
+    if cfg!(target_os = "linux") {
+        match io_err.raw_os_error() {
+            Some(99) => return "cannot assign requested address".to_owned(),
+            Some(101) => return "network is unreachable".to_owned(),
+            Some(110) => return "connection timed out".to_owned(),
+            Some(112) => return "host is down".to_owned(),
+            Some(113) => return "no route to host".to_owned(),
+            _ => {}
+        }
+    } else {
+        // Darwin / BSD ($GOROOT/src/syscall/zerrors_darwin_arm64.go).
+        match io_err.raw_os_error() {
+            Some(49) => return "can't assign requested address".to_owned(),
+            Some(51) => return "network is unreachable".to_owned(),
+            Some(60) => return "operation timed out".to_owned(),
+            Some(64) => return "host is down".to_owned(),
+            Some(65) => return "no route to host".to_owned(),
+            _ => {}
+        }
+    }
+    match io_err.kind() {
+        ErrorKind::ConnectionRefused => "connection refused".to_owned(),
+        ErrorKind::ConnectionReset => "connection reset by peer".to_owned(),
+        ErrorKind::ConnectionAborted => "software caused connection abort".to_owned(),
+        ErrorKind::BrokenPipe => "broken pipe".to_owned(),
+        ErrorKind::AddrInUse => "address already in use".to_owned(),
+        ErrorKind::AddrNotAvailable => {
+            if cfg!(target_os = "linux") {
+                "cannot assign requested address".to_owned()
+            } else {
+                "can't assign requested address".to_owned()
+            }
+        }
+        ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        ErrorKind::HostUnreachable => "no route to host".to_owned(),
+        ErrorKind::NetworkUnreachable => "network is unreachable".to_owned(),
+        _ => {
+            let msg = io_err.to_string();
+            msg.split_once(" (os error ")
+                .map(|(head, _)| head)
+                .unwrap_or(&msg)
+                .to_ascii_lowercase()
+        }
+    }
+}
+
+// go: client-go pd/client/http.Client.requestWithRetry L2 (Go net.OpError dial tcp wording for tidb-rs#1491)
+fn go_dial_tcp_error(authority: &str, io_err: &std::io::Error) -> String {
+    if let Some(dns) = go_dns_lookup_error(authority, io_err) {
+        return dns;
+    }
+    if io_err.kind() == std::io::ErrorKind::TimedOut && io_err.raw_os_error().is_none() {
+        return format!("dial tcp {authority}: i/o timeout");
+    }
+    format!(
+        "dial tcp {authority}: connect: {}",
+        go_syscall_errno_text(io_err)
+    )
+}
+
+async fn connect_tcp_go(host: &str, port: u16) -> std::result::Result<TcpStream, String> {
+    let bare_host = host.trim_matches(['[', ']']);
+    let authority = if bare_host.contains(':') {
+        format!("[{bare_host}]:{port}")
+    } else {
+        format!("{bare_host}:{port}")
+    };
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        let sock_addr = SocketAddr::new(ip, port);
+        return TcpStream::connect(sock_addr)
+            .await
+            .map_err(|e| go_dial_tcp_error(&sock_addr.to_string(), &e));
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|e| go_dial_tcp_error(&authority, &e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("dial tcp: lookup {bare_host}: no such host"));
+    }
+    let mut first_err: Option<(SocketAddr, std::io::Error)> = None;
+    for sock_addr in addrs {
+        match TcpStream::connect(sock_addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some((sock_addr, e));
+                }
+            }
+        }
+    }
+    let (failed_addr, err) = first_err.expect("addrs is non-empty");
+    Err(go_dial_tcp_error(&failed_addr.to_string(), &err))
+}
+
+fn go_tcp_op_error(
+    op: &str,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    err: &str,
+) -> String {
+    match (local, remote) {
+        (Some(l), Some(r)) => format!("{op} tcp {l}->{r}: {err}"),
+        (None, Some(r)) => format!("{op} tcp {r}: {err}"),
+        (Some(l), None) => format!("{op} tcp {l}: {err}"),
+        (None, None) => format!("{op} tcp: {err}"),
+    }
+}
+
+fn go_conn_io_error(
+    op: &str,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    io_err: &std::io::Error,
+) -> String {
+    use std::io::ErrorKind;
+
+    if io_err.kind() == ErrorKind::TimedOut && io_err.raw_os_error().is_none() {
+        return go_tcp_op_error(op, local, remote, "i/o timeout");
+    }
+    if io_err.kind() == ErrorKind::UnexpectedEof && io_err.raw_os_error().is_none() {
+        return "unexpected EOF".to_owned();
+    }
+    let is_os_net = io_err.raw_os_error().is_some()
+        || matches!(
+            io_err.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::AddrInUse
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::PermissionDenied
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::TimedOut
+        );
+    if is_os_net {
+        let detail = format!("{op}: {}", go_syscall_errno_text(io_err));
+        return go_tcp_op_error(op, local, remote, &detail);
+    }
+    io_err.to_string()
+}
+
+fn go_tls_handshake_io_error(
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    io_err: &std::io::Error,
+) -> String {
+    if io_err.kind() == std::io::ErrorKind::UnexpectedEof && io_err.raw_os_error().is_none() {
+        return "EOF".to_owned();
+    }
+    go_conn_io_error("read", local, remote, io_err)
+}
+
+fn go_hyper_error(
+    e: &hyper::Error,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    reading_body: bool,
+) -> String {
+    if let Some(io_err) = find_io_error(e) {
+        let op = if e.is_body_write_aborted() {
+            "write"
+        } else {
+            "read"
+        };
+        return go_conn_io_error(op, local, remote, io_err);
+    }
+    if e.is_incomplete_message() || e.is_closed() || e.is_canceled() {
+        return if reading_body {
+            "unexpected EOF".to_owned()
+        } else {
+            "EOF".to_owned()
+        };
+    }
+    e.to_string()
 }
 
 #[cfg(test)]
@@ -962,8 +1214,15 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("timed out"), "unexpected: {msg}");
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            format!(
+                "Get \"http://{addr}/pd/api/v1/status\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+            )
+        );
         assert!(
             !msg.contains("//pd/api/v1/status"),
             "timeout URL must not contain double slash: {msg}"
@@ -1160,5 +1419,203 @@ mod tests {
         assert_eq!(body, b"mtls");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn diag_http_dial_and_io_errors_match_go_net_http_wording() {
+        let client = DiagHttpClient::new();
+        let sec = SecurityManager::default();
+
+        // 1. Closed port (IP literal & hostname `localhost`) -> Go resolved-IP `Get "<url>": dial tcp <ip>:<port>: connect: connection refused`.
+        let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_sock = dead_ln.local_addr().unwrap();
+        let dead_addr = dead_sock.to_string();
+        let dead_port = dead_sock.port();
+        drop(dead_ln);
+        let err = client
+            .http_get_node(
+                &dead_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            format!(
+                "Get \"http://{dead_addr}/config\": dial tcp {dead_addr}: connect: connection refused"
+            )
+        );
+
+        let expected_localhost = tokio::net::lookup_host(("localhost", dead_port))
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let err = client
+            .http_get_node(
+                &format!("localhost:{dead_port}"),
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            format!(
+                "Get \"http://localhost:{dead_port}/config\": dial tcp {expected_localhost}: connect: connection refused"
+            )
+        );
+
+        // 2. Unresolvable DNS -> Go `Get "<url>": dial tcp: lookup <host>: no such host`.
+        let err = client
+            .http_get_node(
+                "nohost-1491.invalid:10080",
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            "Get \"http://nohost-1491.invalid:10080/config\": dial tcp: lookup nohost-1491.invalid: no such host"
+        );
+
+        // 3. Clean FIN (0 bytes) -> Go `Get "<url>": EOF`.
+        let fin_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fin_addr = fin_ln.local_addr().unwrap().to_string();
+        let fin_srv = tokio::spawn(async move {
+            let (mut sock, _) = fin_ln.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock.shutdown().await;
+        });
+        let err = client
+            .http_get_node(
+                &fin_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        fin_srv.abort();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(msg, format!("Get \"http://{fin_addr}/config\": EOF"));
+
+        // 4. Truncated body -> bare `unexpected EOF` (Go `io.ReadAll(resp.Body)` runs after `http.Client.Do`).
+        let trunc_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = trunc_ln.local_addr().unwrap().to_string();
+        let trunc_srv = tokio::spawn(async move {
+            let (mut sock, _) = trunc_ln.accept().await.unwrap();
+            let _ = read_one_http1_request(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+        let err = client
+            .http_get_node(
+                &trunc_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        trunc_srv.abort();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(msg, "unexpected EOF");
+
+        // 5. TCP RST -> Go `Get "<url>": read tcp <local>-><remote>: read: connection reset by peer`.
+        let rst_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst_addr = rst_ln.local_addr().unwrap().to_string();
+        let rst_srv = tokio::spawn(async move {
+            let (mut sock, _) = rst_ln.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock.set_zero_linger();
+            drop(sock);
+        });
+        let err = client
+            .http_get_node(
+                &rst_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        rst_srv.abort();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert!(
+            msg.starts_with(&format!(
+                "Get \"http://{rst_addr}/config\": read tcp 127.0.0.1:"
+            )) && msg.ends_with(&format!("->{rst_addr}: read: connection reset by peer")),
+            "{msg}"
+        );
+
+        // 6. Body-phase timeout (headers + partial body sent, then server stalls) -> bare Go text
+        //    without `Get "<url>": ` prefix (`Client.Timeout or context cancellation while reading body`).
+        let hang_body_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_body_addr = hang_body_ln.local_addr().unwrap().to_string();
+        let hang_body_srv = tokio::spawn(async move {
+            let (mut sock, _) = hang_body_ln.accept().await.unwrap();
+            let _ = read_one_http1_request(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = client
+            .http_get_node(
+                &hang_body_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+        hang_body_srv.abort();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            "context deadline exceeded (Client.Timeout or context cancellation while reading body)"
+        );
     }
 }
