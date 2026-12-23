@@ -142,12 +142,16 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             trace_attempt: self.trace_attempt,
             request_source: self.request_source.clone(),
             stale_read: self.stale_read.as_ref().map(StaleRead::for_region),
+            resource_control: self.resource_control.clone(),
+            replica_number: self.replica_number,
         }
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.kv_client = Some(store.client.clone());
         self.target_region_id = store.region_with_leader.region.id;
+        self.replica_number =
+            crate::request::plan::region_replica_number(&store.region_with_leader.region);
         if self.rpc_target_observer.is_some() || self.rpc_trace_observer.is_some() {
             self.target_addr = Some(store.store_address().to_owned());
         }

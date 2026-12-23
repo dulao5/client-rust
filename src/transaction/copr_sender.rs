@@ -784,6 +784,38 @@ impl<PdC: PdClient> CopSender<PdC> {
             if let Some((resolved, committed)) = self.lock_hints.get_all() {
                 rpc.set_lock_hints(resolved, committed);
             }
+            let mut rc_active: Option<Arc<crate::ResourceGroupController>> = None;
+            let mut ru_details: Option<Arc<crate::RuDetails>> = None;
+            if let Some(controller) = self.pd_client.resource_control() {
+                let (rg_name, req_source) = {
+                    let ctx = rpc.kvrpc_context();
+                    (
+                        ctx.and_then(|c| c.resource_control_context.as_ref())
+                            .map_or("", |rc| rc.resource_group_name.as_str())
+                            .to_owned(),
+                        ctx.map_or("", |c| c.request_source.as_str()).to_owned(),
+                    )
+                };
+                match controller
+                    .on_request(&rg_name, &req_source, false, 0, 1)
+                    .await
+                {
+                    Ok(Some((consumption, priority))) => {
+                        rpc.set_override_priority_if_unset(u64::from(priority));
+                        let details = crate::resource_control::current_ru_details();
+                        if let Some(d) = &details {
+                            d.update(&consumption, Duration::ZERO);
+                        }
+                        ru_details = details;
+                        rc_active = Some(controller);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        *req = rpc.inner;
+                        return Err(err);
+                    }
+                }
+            }
             if let Some(observer) = rpc_target_observer {
                 observer.observe(region_store.store_address());
             }
@@ -808,6 +840,13 @@ impl<PdC: PdClient> CopSender<PdC> {
                     .downcast()
                     .expect("Downcast failed: request and response type mismatch")
             });
+            if let (Some(controller), Ok(resp)) = (rc_active, &result) {
+                let (read_bytes, kv_cpu) = crate::resource_control::extract_response_info(resp);
+                let consumption = controller.on_response(false, read_bytes, kv_cpu);
+                if let Some(d) = &ru_details {
+                    d.update(&consumption, Duration::ZERO);
+                }
+            }
             selector.record_attempt_duration(attempt_start.elapsed());
             if let (Some(observer), Some((start, duration, batch_receive))) =
                 (rpc_trace_observer, trace_timing)

@@ -492,6 +492,37 @@ impl Client {
         super::DiagClient::new(self.pd.clone(), self.keyspace)
     }
 
+    /// Initialize and install a PD-backed [`ResourceGroupController`](crate::ResourceGroupController)
+    /// on this client, loading RU coefficients from PD MetaStorage (`resource_group/controller`,
+    /// falling back to Go defaults when absent), seeding the resource group metadata cache, and
+    /// starting the background watch loop for hot updates.
+    ///
+    /// The returned controller starts disabled (`set_enabled(false)`); call `set_enabled(true)`
+    /// when resource control is turned on.
+    pub async fn init_resource_group_controller(
+        &self,
+    ) -> Result<Arc<crate::ResourceGroupController>> {
+        let controller = crate::ResourceGroupController::load_from_pd(self.pd.clone()).await?;
+        controller.start_watch();
+        self.pd.set_resource_control(Some(Arc::clone(&controller)));
+        Ok(controller)
+    }
+
+    /// Install or remove a [`ResourceGroupController`](crate::ResourceGroupController) on this
+    /// client.
+    pub fn set_resource_group_controller(
+        &self,
+        controller: Option<Arc<crate::ResourceGroupController>>,
+    ) {
+        self.pd.set_resource_control(controller);
+    }
+
+    /// Return the currently installed [`ResourceGroupController`](crate::ResourceGroupController),
+    /// if any.
+    pub fn resource_group_controller(&self) -> Option<Arc<crate::ResourceGroupController>> {
+        self.pd.get_resource_control()
+    }
+
     /// Fetch MVCC debug metadata for `key` (`MvccGetByKey`).
     ///
     /// Encodes `key` for the client's configured keyspace (`KeyMode::Txn`), locates the single

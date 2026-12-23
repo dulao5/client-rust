@@ -186,6 +186,11 @@ Use the async TransactionClient instead, or create and use SyncTransactionClient
     /// Read timestamp is outside the valid signed 64-bit TSO range (`MaxInt64 <= readTS < MaxUint64`).
     #[error("MaxInt64 <= readTS < MaxUint64, readTS={read_ts}")]
     ReadTsOutOfRange { read_ts: u64 },
+    // go: pd/client errs.ErrClientGetResourceGroup.Error L2
+    /// PD failed to find or fetch the requested resource group (`pd/client`
+    /// `ErrClientGetResourceGroup` / `NewResourceGroupNotExistErr`).
+    #[error("{message}")]
+    ResourceGroupError { name: String, message: String },
 }
 
 impl Error {

@@ -154,6 +154,12 @@ pub trait PdClient: Send + Sync + 'static {
         0
     }
 
+    /// Return the attached client-side [`ResourceGroupController`](crate::ResourceGroupController),
+    /// if configured.
+    fn resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
+        None
+    }
+
     /// The network address of `store_id` (cached in `RegionCache`; reads through to PD on miss).
     /// Returns an empty string for test doubles that do not track store addresses.
     async fn store_address(&self, _store_id: StoreId) -> Result<String> {
@@ -766,6 +772,9 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     /// Independent diagnostic HTTP/1.1 client for [`crate::DiagClient`]; never shared with
     /// [`RetryClient`]'s `SafeTsCache` [`super::http::PdHttpClient`].
     diag_http: OnceLock<Arc<DiagHttpClient>>,
+    /// Optional client-side resource group controller (RU calculation, PD coefficient hot-reload,
+    /// and per-group `override_priority`).
+    resource_control: std::sync::RwLock<Option<Arc<crate::ResourceGroupController>>>,
 }
 
 #[async_trait]
@@ -1023,6 +1032,13 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         self.pd.cluster_id()
     }
 
+    fn resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
+        self.resource_control
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn store_liveness(&self) -> Option<&StoreLiveness> {
         Some(self.store_liveness.get_or_init(|| {
             // The probe resolves the store's current address through the store cache
@@ -1256,12 +1272,30 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             low_resolution_ts: OnceLock::new(),
             safe_ts_cache: OnceLock::new(),
             diag_http: OnceLock::new(),
+            resource_control: std::sync::RwLock::new(None),
         })
     }
 
     /// Return the PD cluster ID captured during handshake (0 extra RPCs).
     pub fn cluster_id(&self) -> u64 {
         self.pd.cluster_id()
+    }
+
+    /// Install or replace the client-side [`ResourceGroupController`](crate::ResourceGroupController).
+    pub fn set_resource_control(&self, controller: Option<Arc<crate::ResourceGroupController>>) {
+        *self
+            .resource_control
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = controller;
+    }
+
+    /// Return the currently installed [`ResourceGroupController`](crate::ResourceGroupController),
+    /// if any.
+    pub fn get_resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
+        self.resource_control
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn pd_retry_client(&self) -> &Arc<RetryClient<Cl>> {

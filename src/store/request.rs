@@ -101,6 +101,15 @@ pub trait Request: Any + Sync + Send + 'static {
     /// (mirroring TiDB `injectTraceClient`, `pkg/store/driver/tikv_driver.go:416-446`), preserving
     /// any pre-existing `start_ts` / `stmt_id`. Requests without a `kvrpcpb::Context` ignore it.
     fn set_source_stmt(&mut self, _connection_id: u64, _session_alias: &str) {}
+    /// Return this request's `kvrpcpb::Context`, if any.
+    fn kvrpc_context(&self) -> Option<&kvrpcpb::Context> {
+        None
+    }
+    /// Set `Context.resource_control_context.override_priority` when currently unset (`0`).
+    ///
+    /// Matches `client-go` `interceptedClient.SendRequest` (`client_interceptor.go:58-60`):
+    /// preserves any explicit non-zero override (such as runaway `COOLDOWN = 1`).
+    fn set_override_priority_if_unset(&mut self, _priority: u64) {}
     // go: client-go locate.patchRequestSource L2
     /// Rewrite `Context.request_source` for the replica this attempt is sent to, as client-go's
     /// `patchRequestSource` does (see [`patch_request_source`]). Only the transactional reads
@@ -517,6 +526,24 @@ macro_rules! impl_request {
                     .get_or_insert_with(kvrpcpb::SourceStmt::default);
                 src.connection_id = connection_id;
                 src.session_alias = session_alias.to_owned();
+            }
+
+            fn kvrpc_context(&self) -> Option<&kvrpcpb::Context> {
+                self.context.as_ref()
+            }
+
+            fn set_override_priority_if_unset(&mut self, priority: u64) {
+                if priority == 0 {
+                    return;
+                }
+                let rc = self
+                    .context
+                    .get_or_insert_with(kvrpcpb::Context::default)
+                    .resource_control_context
+                    .get_or_insert_with(kvrpcpb::ResourceControlContext::default);
+                if rc.override_priority == 0 {
+                    rc.override_priority = priority;
+                }
             }
 
             fn patch_request_source(&mut self, state: &mut RequestSourceState, is_leader: bool) {

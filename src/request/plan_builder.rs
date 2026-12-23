@@ -65,6 +65,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         if !request.is_read_req() {
             request.clear_replica_read();
         }
+        let resource_control = pd_client.resource_control();
         PlanBuilder {
             pd_client,
             plan: Dispatch {
@@ -83,6 +84,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 trace_attempt: 0,
                 request_source: Default::default(),
                 stale_read: None,
+                resource_control,
+                replica_number: 1,
             },
             phantom: PhantomData,
         }
