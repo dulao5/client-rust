@@ -1179,7 +1179,7 @@ impl PdRpcClient<TikvConnect, Cluster> {
             |security_mgr| {
                 TikvConnect::new(
                     security_mgr,
-                    config.timeout,
+                    config.resolved_tikv_dial_timeout(),
                     config.grpc_max_decoding_message_size,
                 )
                 .with_connection_count(config.grpc_connection_count)
@@ -3444,5 +3444,273 @@ pub mod test {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(ts.physical, 123);
         assert_eq!(ts.logical, 4);
+    }
+
+    #[tokio::test]
+    async fn test_tikv_dial_timeout_decoupled_from_pd_timeout() {
+        use std::convert::Infallible;
+        use std::io::Write;
+        use std::task::{Context, Poll};
+        use std::time::Duration;
+
+        use tonic::body::BoxBody;
+        use tonic::codegen::{http, Body, BoxFuture, Service, StdError};
+        use tonic::server::{NamedService, UnaryService};
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::{Identity, Server, ServerTlsConfig};
+
+        use crate::common::security::tests::{
+            TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM,
+        };
+
+        #[derive(Clone)]
+        struct DialTestPdServer {
+            addr: String,
+            get_store_delay: Duration,
+        }
+        impl NamedService for DialTestPdServer {
+            const NAME: &'static str = "pdpb.PD";
+        }
+        impl<B> Service<http::Request<B>> for DialTestPdServer
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let state = self.clone();
+                Box::pin(async move {
+                    struct FnSvc<F, Req, Resp>(F, std::marker::PhantomData<(Req, Resp)>);
+                    impl<F, Req, Resp> UnaryService<Req> for FnSvc<F, Req, Resp>
+                    where
+                        F: FnMut(
+                                tonic::Request<Req>,
+                            )
+                                -> std::result::Result<tonic::Response<Resp>, tonic::Status>
+                            + Send,
+                    {
+                        type Response = Resp;
+                        type Future = futures::future::Ready<
+                            std::result::Result<tonic::Response<Resp>, tonic::Status>,
+                        >;
+                        fn call(&mut self, req: tonic::Request<Req>) -> Self::Future {
+                            futures::future::ready((self.0)(req))
+                        }
+                    }
+
+                    let resp = match req.uri().path() {
+                        "/pdpb.PD/GetMembers" => {
+                            let addr = state.addr.clone();
+                            let svc = FnSvc(
+                                move |_req: tonic::Request<pdpb::GetMembersRequest>| {
+                                    let member = pdpb::Member {
+                                        member_id: 1,
+                                        client_urls: vec![addr.clone()],
+                                        ..Default::default()
+                                    };
+                                    Ok(tonic::Response::new(pdpb::GetMembersResponse {
+                                        header: Some(pdpb::ResponseHeader {
+                                            cluster_id: 1,
+                                            ..Default::default()
+                                        }),
+                                        members: vec![member.clone()],
+                                        leader: Some(member),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        "/pdpb.PD/GetStore" => {
+                            tokio::time::sleep(state.get_store_delay).await;
+                            let svc = FnSvc(
+                                move |_req: tonic::Request<pdpb::GetStoreRequest>| {
+                                    Ok(tonic::Response::new(pdpb::GetStoreResponse {
+                                        header: Some(pdpb::ResponseHeader {
+                                            cluster_id: 1,
+                                            ..Default::default()
+                                        }),
+                                        store: Some(metapb::Store {
+                                            id: 1,
+                                            address: "127.0.0.1:20160".to_owned(),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }))
+                                },
+                                std::marker::PhantomData,
+                            );
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                                .unary(svc, req)
+                                .await
+                        }
+                        _ => tonic::Status::unimplemented("unused in dial test").into_http(),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::File::create(&ca_path)
+            .unwrap()
+            .write_all(TEST_CA_CERT_PEM.as_bytes())
+            .unwrap();
+        let server_tls = || {
+            ServerTlsConfig::new().identity(Identity::from_pem(
+                TEST_SERVER_CERT_PEM,
+                TEST_SERVER_KEY_PEM,
+            ))
+        };
+
+        // 1. TLS mock PD: fast GetMembers, slow GetStore (700ms).
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_incoming = TcpIncoming::from_listener(pd_listener, true, None).unwrap();
+        let pd_srv = tokio::spawn(
+            Server::builder()
+                .tls_config(server_tls())
+                .unwrap()
+                .add_service(DialTestPdServer {
+                    addr: pd_addr.clone(),
+                    get_store_delay: Duration::from_millis(700),
+                })
+                .serve_with_incoming(pd_incoming),
+        );
+
+        // 2. TLS backend + TCP proxy delaying handshake by 400ms (simulates slow-to-accept TiKV).
+        let tikv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tikv_backend = tikv_listener.local_addr().unwrap();
+        let tikv_incoming = TcpIncoming::from_listener(tikv_listener, true, None).unwrap();
+        let tikv_srv = tokio::spawn(
+            Server::builder()
+                .tls_config(server_tls())
+                .unwrap()
+                .add_service(DialTestPdServer {
+                    addr: tikv_backend.to_string(),
+                    get_store_delay: Duration::ZERO,
+                })
+                .serve_with_incoming(tikv_incoming),
+        );
+        let delay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delayed_addr = delay_listener.local_addr().unwrap().to_string();
+        let delay_srv = tokio::spawn(async move {
+            while let Ok((mut client_stream, _)) = delay_listener.accept().await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    if let Ok(mut backend) = tokio::net::TcpStream::connect(tikv_backend).await {
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut client_stream, &mut backend).await;
+                    }
+                });
+            }
+        });
+
+        // 3. Stalled TCP listener that accepts and never completes the TLS handshake.
+        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap().to_string();
+        let stalled_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = stalled_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let pd_timeout = Duration::from_millis(200);
+
+        // A. Default (tikv_dial_timeout = None): falls back to Config::timeout (200ms) -> fails on 400ms peer.
+        let mut fallback_cfg = Config::default().with_timeout(pd_timeout).with_ca(&ca_path);
+        fallback_cfg.batch.max_batch_size = 0;
+        let fallback_client =
+            PdRpcClient::connect(std::slice::from_ref(&pd_addr), fallback_cfg, false)
+                .await
+                .unwrap();
+        let start = tokio::time::Instant::now();
+        let err = fallback_client
+            .kv_client(&delayed_addr)
+            .await
+            .err()
+            .expect("200ms fallback timeout must fail against 400ms delayed peer");
+        assert!(
+            start.elapsed() < Duration::from_millis(380),
+            "expected fallback dial to fail near 200ms, took {:?} (err={err:?})",
+            start.elapsed()
+        );
+
+        // B. Opt-in with_tikv_dial_timeout(1500ms) while pd_timeout remains 200ms -> connects cleanly!
+        let mut opt_in_cfg = Config::default()
+            .with_timeout(pd_timeout)
+            .with_tikv_dial_timeout(Duration::from_millis(1500))
+            .with_ca(&ca_path);
+        opt_in_cfg.batch.max_batch_size = 0;
+        let opt_in_client = PdRpcClient::connect(std::slice::from_ref(&pd_addr), opt_in_cfg, false)
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        opt_in_client
+            .kv_client(&delayed_addr)
+            .await
+            .expect("1500ms tikv_dial_timeout must connect to 400ms delayed peer");
+        assert!(
+            start.elapsed() >= Duration::from_millis(350),
+            "expected dial to wait for ~400ms handshake, took {:?}",
+            start.elapsed()
+        );
+
+        // C. Stalled peer uses tikv_dial_timeout (600ms), while PD RPC still uses Config::timeout (200ms).
+        let mut split_cfg = Config::default()
+            .with_timeout(pd_timeout)
+            .with_tikv_dial_timeout(Duration::from_millis(600))
+            .with_ca(&ca_path);
+        split_cfg.batch.max_batch_size = 0;
+        let split_client = PdRpcClient::connect(std::slice::from_ref(&pd_addr), split_cfg, false)
+            .await
+            .unwrap();
+
+        let dial_start = tokio::time::Instant::now();
+        let dial_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            split_client.kv_client(&stalled_addr),
+        )
+        .await
+        .expect("stalled dial must not hang past 3s")
+        .err()
+        .expect("stalled peer must time out");
+        let dial_elapsed = dial_start.elapsed();
+        assert!(
+            dial_elapsed >= Duration::from_millis(500) && dial_elapsed < Duration::from_secs(3),
+            "expected stalled TiKV dial near 600ms (not 200ms pd_timeout), took {dial_elapsed:?} (err={dial_err:?})"
+        );
+
+        let pd_start = tokio::time::Instant::now();
+        let pd_err = split_client
+            .pd
+            .get_store(1)
+            .await
+            .expect_err("slow PD GetStore (700ms) must hit 200ms Config::timeout");
+        let pd_elapsed = pd_start.elapsed();
+        assert!(
+            pd_elapsed < Duration::from_millis(500),
+            "expected PD RPC to time out near 200ms (not 600ms tikv_dial_timeout), took {pd_elapsed:?} (err={pd_err:?})"
+        );
+
+        stalled_srv.abort();
+        delay_srv.abort();
+        tikv_srv.abort();
+        pd_srv.abort();
     }
 }

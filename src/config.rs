@@ -55,10 +55,24 @@ pub struct Config {
     /// Ticker interval between startup PD connection retries (`pd/client`
     /// `pdServiceDiscovery.initRetry`, default `1s`).
     pub pd_init_retry_interval: Duration,
+    /// Optional override for the gRPC dial timeout when connecting to TiKV/TiFlash stores.
+    ///
+    /// When `None` (the default, preserving upstream `client-rust` behavior), store dials fall
+    /// back to [`Config::timeout`]. Callers aligning with `client-go` (where
+    /// `internal/client/client.go:86` uses a fixed `dialTimeout = 5s` independent of
+    /// `[pd-client] pd-server-timeout`) can opt in via [`Config::with_tikv_dial_timeout`] (for
+    /// example [`DEFAULT_TIKV_DIAL_TIMEOUT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tikv_dial_timeout: Option<Duration>,
 }
 
 // go: client-go config.DefaultPDClient L2
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+// go: client-go client.dialTimeout L1
+/// Default gRPC dial timeout for TiKV/TiFlash store connections, matching `client-go`'s
+/// `dialTimeout = 5 * time.Second` (`internal/client/client.go:86`, applied in `connArray.Init`
+/// at `:316` and `:341`).
+pub const DEFAULT_TIKV_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// No receive limit, as in client-go (`MaxRecvMsgSize = math.MaxInt64 - 1`,
 /// `internal/client/client.go:82`, applied per call at `:318`). tonic's own default is 4 MiB,
 /// which fails coprocessor responses over wide rows and large BatchGets
@@ -97,6 +111,7 @@ impl Default for Config {
             batch: BatchConfig::default(),
             pd_init_max_retries: DEFAULT_PD_INIT_MAX_RETRIES,
             pd_init_retry_interval: DEFAULT_PD_INIT_RETRY_INTERVAL,
+            tikv_dial_timeout: None,
         }
     }
 }
@@ -153,7 +168,8 @@ impl Config {
     }
 
     // go: pd/client opt.WithCustomTimeoutOption L2
-    /// Set the timeout for connecting to TiKV and PD, and for PD requests.
+    /// Set the timeout for connecting to PD and for PD requests, and the fallback dial timeout
+    /// for TiKV stores when [`Config::with_tikv_dial_timeout`] is not set.
     ///
     /// TiKV requests do not use it: like client-go, each has its own RPC timeout, 30 s
     /// (`ReadTimeoutShort`) or 60 s for BatchGet / Scan / DeleteRange (`ReadTimeoutMedium`)
@@ -172,6 +188,32 @@ impl Config {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    // go: client-go client.connArray.Init L2
+    /// Opt in to an explicit gRPC dial timeout for TiKV/TiFlash store connections, independent
+    /// of [`Config::timeout`] (which governs PD connect and PD RPC timeouts).
+    ///
+    /// When unset (`None`), store dials fall back to [`Config::timeout`], preserving upstream
+    /// `client-rust` behavior. Pass [`DEFAULT_TIKV_DIAL_TIMEOUT`] (`5s`) to match `client-go`'s
+    /// fixed `dialTimeout` (`internal/client/client.go:86,316,341`).
+    ///
+    /// # Examples
+    /// ```rust
+    /// # use tikv_client::{Config, DEFAULT_TIKV_DIAL_TIMEOUT};
+    /// let config = Config::default().with_tikv_dial_timeout(DEFAULT_TIKV_DIAL_TIMEOUT);
+    /// ```
+    #[must_use]
+    pub fn with_tikv_dial_timeout(mut self, timeout: Duration) -> Self {
+        self.tikv_dial_timeout = Some(timeout);
+        self
+    }
+
+    /// Returns the effective gRPC dial timeout for TiKV/TiFlash store connections:
+    /// [`Config::tikv_dial_timeout`] if explicitly configured, otherwise [`Config::timeout`].
+    #[must_use]
+    pub fn resolved_tikv_dial_timeout(&self) -> Duration {
+        self.tikv_dial_timeout.unwrap_or(self.timeout)
     }
 
     // go: pd/client opt.WithGRPCDialOptions L3
@@ -349,5 +391,39 @@ mod tests {
         let from_empty: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty.pd_init_max_retries, 100);
         assert_eq!(from_empty.pd_init_retry_interval, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn tikv_dial_timeout_is_opt_in_and_independent_of_pd_timeout() {
+        assert_eq!(DEFAULT_TIKV_DIAL_TIMEOUT, Duration::from_secs(5));
+
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.tikv_dial_timeout, None);
+        assert_eq!(
+            default_cfg.resolved_tikv_dial_timeout(),
+            default_cfg.timeout
+        );
+
+        // Default serialization omits `tikv-dial-timeout`.
+        let default_json = serde_json::to_string(&default_cfg).unwrap();
+        assert!(
+            !default_json.contains("tikv-dial-timeout"),
+            "{default_json}"
+        );
+        let from_empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.tikv_dial_timeout, None);
+
+        // Opt-in override is decoupled from Config::timeout.
+        let custom = Config::default()
+            .with_timeout(Duration::from_secs(3))
+            .with_tikv_dial_timeout(DEFAULT_TIKV_DIAL_TIMEOUT);
+        assert_eq!(custom.timeout, Duration::from_secs(3));
+        assert_eq!(custom.tikv_dial_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(custom.resolved_tikv_dial_timeout(), Duration::from_secs(5));
+
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert!(custom_json.contains("tikv-dial-timeout"), "{custom_json}");
+        let decoded: Config = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(decoded, custom);
     }
 }
