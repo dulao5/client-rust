@@ -27,6 +27,30 @@ use crate::Result;
 use crate::SecurityManager;
 use crate::Timestamp;
 
+/// Maps `tonic::Code` to Go `google.golang.org/grpc/codes.Code.String()` so gRPC error texts
+/// (`rpc error: code = <Code> desc = <msg>`) match Go `pd/client` byte-for-byte.
+fn grpc_code_name(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "Canceled",
+        tonic::Code::Unknown => "Unknown",
+        tonic::Code::InvalidArgument => "InvalidArgument",
+        tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+        tonic::Code::NotFound => "NotFound",
+        tonic::Code::AlreadyExists => "AlreadyExists",
+        tonic::Code::PermissionDenied => "PermissionDenied",
+        tonic::Code::ResourceExhausted => "ResourceExhausted",
+        tonic::Code::FailedPrecondition => "FailedPrecondition",
+        tonic::Code::Aborted => "Aborted",
+        tonic::Code::OutOfRange => "OutOfRange",
+        tonic::Code::Unimplemented => "Unimplemented",
+        tonic::Code::Internal => "Internal",
+        tonic::Code::Unavailable => "Unavailable",
+        tonic::Code::DataLoss => "DataLoss",
+        tonic::Code::Unauthenticated => "Unauthenticated",
+    }
+}
+
 /// Computes the etcd/MetaStorage exclusive prefix upper bound for `key`
 /// (`pd/client/meta_storage_client.go:41-52`).
 // go: pd/client getPrefix L1
@@ -267,11 +291,24 @@ impl Cluster {
         });
         req.set_timeout(timeout);
         let mut client = self.resource_manager_client.clone();
-        let resp = client.get_resource_group(req).await?.into_inner();
+        let resp = match client.get_resource_group(req).await {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                let cause = format!(
+                    "rpc error: code = {} desc = {}",
+                    grpc_code_name(status.code()),
+                    status.message()
+                );
+                return Err(Error::ResourceGroupError {
+                    name: name.to_owned(),
+                    message: format!("get resource group {name} failed, {cause}"),
+                });
+            }
+        };
         if let Some(err) = resp.error {
             return Err(Error::ResourceGroupError {
                 name: name.to_owned(),
-                message: err.message,
+                message: format!("get resource group {name} failed, {}", err.message),
             });
         }
         Ok(resp.group)

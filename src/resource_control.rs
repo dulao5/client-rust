@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::Weak;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -261,21 +262,30 @@ pub(crate) fn request_write_info(req: &dyn Request) -> (bool, u64) {
         let write_bytes: u64 = r.keys.iter().map(|k| k.len() as u64).sum();
         return (true, write_bytes);
     }
+    // Exact match with Go `client-go/tikvrpc/tikvrpc.go:1456-1483`
+    // (`IsTxnWriteRequest() || IsRawWriteRequest()`):
+    //   Txn: PessimisticLock, Prewrite, Commit, BatchRollback, PessimisticRollback,
+    //        CheckTxnStatus, CheckSecondaryLocks, Cleanup, TxnHeartBeat, ResolveLock,
+    //        FlashbackToVersion, PrepareFlashbackToVersion, Flush
+    //   Raw: RawPut, RawBatchPut, RawDelete only.
     let is_write = matches!(
         req.label(),
-        "kv_batch_rollback"
-            | "kv_pessimistic_lock"
+        "kv_pessimistic_lock"
+            | "kv_prewrite"
+            | "kv_commit"
+            | "kv_batch_rollback"
             | "kv_pessimistic_rollback"
+            | "kv_check_txn_status"
+            | "kv_check_secondary_locks_request"
             | "kv_cleanup"
             | "kv_txn_heart_beat"
             | "kv_resolve_lock"
-            | "kv_delete_range"
+            | "kv_flashback_to_version"
+            | "kv_prepare_flashback_to_version"
+            | "kv_flush"
             | "raw_put"
             | "raw_batch_put"
             | "raw_delete"
-            | "raw_batch_delete"
-            | "raw_delete_range"
-            | "raw_compare_and_swap"
     );
     (is_write, 0)
 }
@@ -478,6 +488,19 @@ pub fn current_ru_details() -> Option<Arc<RuDetails>> {
     RU_DETAILS.try_with(Arc::clone).ok()
 }
 
+/// Runs `fut` with `details` bound as the task-local [`RuDetails`] when `Some`, or leaves
+/// the task-local unbound when `None` (used to propagate `RU_DETAILS` into `JoinSet::spawn`
+/// shard/store workers, mirroring `util::exec_details::scope_optional`).
+pub(crate) async fn scope_optional<F: Future>(
+    details: Option<Arc<RuDetails>>,
+    fut: F,
+) -> F::Output {
+    match details {
+        Some(details) => with_ru_details(details, fut).await,
+        None => fut.await,
+    }
+}
+
 /// Stream of PD MetaStorage watch event batches.
 pub type MetaStorageWatchStream = BoxStream<'static, Result<Vec<meta_storagepb::Event>>>;
 
@@ -576,8 +599,8 @@ pub struct ResourceGroupController {
     initial_cfg_revision: AtomicU64,
     initial_meta_revision: AtomicU64,
     watch_retry_interval: Duration,
-    stop_flag: AtomicBool,
-    stop_notify: Notify,
+    stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
     watch_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -667,8 +690,8 @@ impl ResourceGroupController {
             initial_cfg_revision: AtomicU64::new(cfg_revision),
             initial_meta_revision: AtomicU64::new(meta_revision),
             watch_retry_interval,
-            stop_flag: AtomicBool::new(false),
-            stop_notify: Notify::new(),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
             watch_handle: Mutex::new(None),
         }))
     }
@@ -871,6 +894,10 @@ impl ResourceGroupController {
     /// Starts the background PD MetaStorage watch loop for `resource_group/controller` (RU
     /// coefficient hot updates) and `resource_group/settings` (group priority / tombstone updates).
     ///
+    /// The watch task holds only a [`Weak`] reference to `self`, so dropping the last external
+    /// `Arc<ResourceGroupController>` automatically runs [`Drop`] → [`Self::stop`] without leaking
+    /// the background task or its PD streams.
+    ///
     /// Safe to call once; subsequent calls are no-ops if a watch task is already running.
     // go: pd/client/resource_group/controller ResourceGroupsController.Start L2
     pub fn start_watch(self: &Arc<Self>) {
@@ -879,10 +906,22 @@ impl ResourceGroupController {
             return;
         }
         self.stop_flag.store(false, Ordering::Release);
-        let this = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            this.watch_loop().await;
-        });
+        let weak = Arc::downgrade(self);
+        let provider = Arc::clone(&self.provider);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let stop_notify = Arc::clone(&self.stop_notify);
+        let watch_retry_interval = self.watch_retry_interval;
+        let initial_cfg_rev = self.initial_cfg_revision.load(Ordering::Relaxed) as i64;
+        let initial_meta_rev = self.initial_meta_revision.load(Ordering::Relaxed) as i64;
+        let handle = tokio::spawn(Self::watch_loop(
+            weak,
+            provider,
+            stop_flag,
+            stop_notify,
+            watch_retry_interval,
+            initial_cfg_rev,
+            initial_meta_rev,
+        ));
         *handle_guard = Some(handle);
     }
 
@@ -901,27 +940,35 @@ impl ResourceGroupController {
         }
     }
 
-    async fn watch_loop(self: Arc<Self>) {
-        let mut cfg_rev = self.initial_cfg_revision.load(Ordering::Relaxed) as i64;
-        let mut meta_rev = self.initial_meta_revision.load(Ordering::Relaxed) as i64;
+    async fn watch_loop(
+        weak: Weak<Self>,
+        provider: Arc<dyn ResourceGroupProvider>,
+        stop_flag: Arc<AtomicBool>,
+        stop_notify: Arc<Notify>,
+        watch_retry_interval: Duration,
+        mut cfg_rev: i64,
+        mut meta_rev: i64,
+    ) {
+        let mut cfg_stream = Self::open_cfg_watch(&provider, cfg_rev).await;
+        let mut meta_stream = Self::open_meta_watch(&provider, meta_rev).await;
 
-        let mut cfg_stream = self.open_cfg_watch(cfg_rev).await;
-        let mut meta_stream = self.open_meta_watch(meta_rev).await;
-
-        let retry_sleep = tokio::time::sleep(self.watch_retry_interval);
+        let retry_sleep = tokio::time::sleep(watch_retry_interval);
         tokio::pin!(retry_sleep);
 
         loop {
-            if self.stop_flag.load(Ordering::Acquire) {
+            if stop_flag.load(Ordering::Acquire) || weak.strong_count() == 0 {
                 return;
             }
             tokio::select! {
-                _ = self.stop_notify.notified() => {
-                    if self.stop_flag.load(Ordering::Acquire) {
+                _ = stop_notify.notified() => {
+                    if stop_flag.load(Ordering::Acquire) || weak.strong_count() == 0 {
                         return;
                     }
                 }
                 item = next_watch_item(&mut cfg_stream), if cfg_stream.is_some() => {
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
                     match item {
                         Some(Ok(events)) => {
                             for ev in events {
@@ -929,7 +976,7 @@ impl ResourceGroupController {
                                     cfg_rev = kv.mod_revision;
                                     match parse_pd_controller_config(&kv.value) {
                                         Ok(cfg) => {
-                                            self.set_ru_config(cfg);
+                                            this.set_ru_config(cfg);
                                             info!("reloaded resource controller RU config: {:?}", cfg);
                                         }
                                         Err(err) => {
@@ -942,46 +989,54 @@ impl ResourceGroupController {
                         Some(Err(err)) => {
                             warn!(error:% = err; "[resource group controller] config watch error; scheduling retry");
                             cfg_stream = None;
-                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + self.watch_retry_interval);
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + watch_retry_interval);
                         }
                         None => {
                             cfg_stream = None;
-                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + self.watch_retry_interval);
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + watch_retry_interval);
                         }
                     }
                 }
                 item = next_watch_item(&mut meta_stream), if meta_stream.is_some() => {
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
                     match item {
                         Some(Ok(events)) => {
-                            self.apply_meta_events(events, &mut meta_rev);
+                            this.apply_meta_events(events, &mut meta_rev);
                         }
                         Some(Err(err)) => {
                             warn!(error:% = err; "[resource group controller] group meta watch error; scheduling retry");
                             meta_stream = None;
-                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + self.watch_retry_interval);
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + watch_retry_interval);
                         }
                         None => {
                             meta_stream = None;
-                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + self.watch_retry_interval);
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + watch_retry_interval);
                         }
                     }
                 }
                 _ = &mut retry_sleep => {
+                    if weak.strong_count() == 0 {
+                        return;
+                    }
                     if cfg_stream.is_none() {
-                        cfg_stream = self.open_cfg_watch(cfg_rev).await;
+                        cfg_stream = Self::open_cfg_watch(&provider, cfg_rev).await;
                     }
                     if meta_stream.is_none() {
-                        meta_stream = self.open_meta_watch(meta_rev).await;
+                        meta_stream = Self::open_meta_watch(&provider, meta_rev).await;
                     }
-                    retry_sleep.as_mut().reset(tokio::time::Instant::now() + self.watch_retry_interval);
+                    retry_sleep.as_mut().reset(tokio::time::Instant::now() + watch_retry_interval);
                 }
             }
         }
     }
 
-    async fn open_cfg_watch(&self, rev: i64) -> Option<MetaStorageWatchStream> {
-        match self
-            .provider
+    async fn open_cfg_watch(
+        provider: &Arc<dyn ResourceGroupProvider>,
+        rev: i64,
+    ) -> Option<MetaStorageWatchStream> {
+        match provider
             .meta_storage_watch(CONTROLLER_CONFIG_PATH.as_bytes().to_vec(), true, rev, false)
             .await
         {
@@ -993,9 +1048,11 @@ impl ResourceGroupController {
         }
     }
 
-    async fn open_meta_watch(&self, rev: i64) -> Option<MetaStorageWatchStream> {
-        match self
-            .provider
+    async fn open_meta_watch(
+        provider: &Arc<dyn ResourceGroupProvider>,
+        rev: i64,
+    ) -> Option<MetaStorageWatchStream> {
+        match provider
             .meta_storage_watch(
                 GROUP_SETTINGS_PATH_PREFIX.as_bytes().to_vec(),
                 true,
@@ -1734,5 +1791,359 @@ mod tests {
         assert_eq!(meta_storage_prefix_end(&[0x61, 0xff]), vec![0x62]);
         assert_eq!(meta_storage_prefix_end(&[0xff, 0xff]), vec![0]);
         assert_eq!(meta_storage_prefix_end(&[]), vec![0]);
+    }
+
+    #[test]
+    fn request_write_info_matches_go_is_txn_or_raw_write_request() {
+        struct LabelReq(&'static str);
+        #[async_trait]
+        impl crate::store::Request for LabelReq {
+            async fn dispatch(
+                &self,
+                _client: &crate::proto::tikvpb::tikv_client::TikvClient<tonic::transport::Channel>,
+                _timeout: Duration,
+            ) -> Result<Box<dyn Any>> {
+                unreachable!()
+            }
+            fn label(&self) -> &'static str {
+                self.0
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn set_leader(&mut self, _leader: &crate::region::RegionWithLeader) -> Result<()> {
+                Ok(())
+            }
+            fn set_target(
+                &mut self,
+                _region: &crate::region::RegionWithLeader,
+                _peer: &crate::proto::metapb::Peer,
+                _replica_read: bool,
+            ) {
+            }
+            fn set_api_version(&mut self, _api_version: kvrpcpb::ApiVersion) {}
+            fn set_is_retry_request(&mut self, _is_retry: bool) {}
+        }
+
+        // Exact Go `tikvrpc.Request.IsTxnWriteRequest() || IsRawWriteRequest()` table.
+        let cases: &[(&str, bool)] = &[
+            // Txn writes (13)
+            ("kv_pessimistic_lock", true),
+            ("kv_prewrite", true),
+            ("kv_commit", true),
+            ("kv_batch_rollback", true),
+            ("kv_pessimistic_rollback", true),
+            ("kv_check_txn_status", true),
+            ("kv_check_secondary_locks_request", true),
+            ("kv_cleanup", true),
+            ("kv_txn_heart_beat", true),
+            ("kv_resolve_lock", true),
+            ("kv_flashback_to_version", true),
+            ("kv_prepare_flashback_to_version", true),
+            ("kv_flush", true),
+            // Raw writes (3)
+            ("raw_put", true),
+            ("raw_batch_put", true),
+            ("raw_delete", true),
+            // Reads / non-writes in Go
+            ("kv_get", false),
+            ("kv_batch_get", false),
+            ("kv_scan", false),
+            ("kv_scan_lock", false),
+            ("kv_delete_range", false),
+            ("kv_gc", false),
+            ("coprocessor", false),
+            ("raw_get", false),
+            ("raw_batch_get", false),
+            ("raw_batch_delete", false),
+            ("raw_delete_range", false),
+            ("raw_compare_and_swap", false),
+            ("raw_scan", false),
+        ];
+
+        for &(label, expected_is_write) in cases {
+            let req = LabelReq(label);
+            let (is_write, bytes) = request_write_info(&req);
+            assert_eq!(
+                is_write, expected_is_write,
+                "label {label}: expected is_write={expected_is_write}, got {is_write}"
+            );
+            assert_eq!(bytes, 0);
+        }
+
+        // Typed Prewrite / Commit also compute write_bytes.
+        let prewrite = kvrpcpb::PrewriteRequest {
+            mutations: vec![kvrpcpb::Mutation {
+                key: b"k1".to_vec(),
+                value: b"v123".to_vec(),
+                ..Default::default()
+            }],
+            primary_lock: b"pk".to_vec(),
+            secondaries: vec![b"s1".to_vec()],
+            ..Default::default()
+        };
+        assert_eq!(request_write_info(&prewrite), (true, 2 + 4 + 2 + 2));
+
+        let commit = kvrpcpb::CommitRequest {
+            keys: vec![b"k1".to_vec(), b"k23".to_vec()],
+            ..Default::default()
+        };
+        assert_eq!(request_write_info(&commit), (true, 5));
+
+        // Concrete proto requests for CheckTxnStatus / CheckSecondaryLocks / DeleteRange / RawBatchDelete.
+        assert_eq!(
+            request_write_info(&kvrpcpb::CheckTxnStatusRequest::default()),
+            (true, 0)
+        );
+        assert_eq!(
+            request_write_info(&kvrpcpb::CheckSecondaryLocksRequest::default()),
+            (true, 0)
+        );
+        assert_eq!(
+            request_write_info(&kvrpcpb::DeleteRangeRequest::default()),
+            (false, 0)
+        );
+        assert_eq!(
+            request_write_info(&kvrpcpb::RawBatchDeleteRequest::default()),
+            (false, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn pd_grpc_resource_group_not_found_returns_typed_error_with_go_text() {
+        use std::convert::Infallible;
+        use std::task::{Context, Poll};
+        use tonic::body::BoxBody;
+        use tonic::codegen::http;
+        use tonic::codegen::{Body, BoxFuture, Service, StdError};
+        use tonic::server::{NamedService, UnaryService};
+        use tonic::transport::server::TcpIncoming;
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct MockPdSvc(String);
+        impl NamedService for MockPdSvc {
+            const NAME: &'static str = "pdpb.PD";
+        }
+        struct GetMembersSvc(String);
+        impl UnaryService<crate::proto::pdpb::GetMembersRequest> for GetMembersSvc {
+            type Response = crate::proto::pdpb::GetMembersResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+            fn call(
+                &mut self,
+                _req: tonic::Request<crate::proto::pdpb::GetMembersRequest>,
+            ) -> Self::Future {
+                let member = crate::proto::pdpb::Member {
+                    member_id: 1,
+                    client_urls: vec![self.0.clone()],
+                    ..Default::default()
+                };
+                futures::future::ready(Ok(tonic::Response::new(
+                    crate::proto::pdpb::GetMembersResponse {
+                        header: Some(crate::proto::pdpb::ResponseHeader {
+                            cluster_id: 1,
+                            ..Default::default()
+                        }),
+                        members: vec![member.clone()],
+                        leader: Some(member),
+                        ..Default::default()
+                    },
+                )))
+            }
+        }
+        impl<B> Service<http::Request<B>> for MockPdSvc
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let addr = self.0.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    Ok(grpc.unary(GetMembersSvc(addr), req).await)
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct MockRmSvc;
+        impl NamedService for MockRmSvc {
+            const NAME: &'static str = "resource_manager.ResourceManager";
+        }
+        struct GetRgSvc;
+        impl UnaryService<resource_manager::GetResourceGroupRequest> for GetRgSvc {
+            type Response = resource_manager::GetResourceGroupResponse;
+            type Future = futures::future::Ready<
+                std::result::Result<tonic::Response<Self::Response>, tonic::Status>,
+            >;
+            fn call(
+                &mut self,
+                req: tonic::Request<resource_manager::GetResourceGroupRequest>,
+            ) -> Self::Future {
+                if req.into_inner().resource_group_name == "existing_rg" {
+                    futures::future::ready(Ok(tonic::Response::new(
+                        resource_manager::GetResourceGroupResponse {
+                            error: None,
+                            group: Some(resource_manager::ResourceGroup {
+                                name: "existing_rg".to_owned(),
+                                priority: 12,
+                                ..Default::default()
+                            }),
+                        },
+                    )))
+                } else {
+                    futures::future::ready(Err(tonic::Status::unknown("resource group not found")))
+                }
+            }
+        }
+        impl<B> Service<http::Request<B>> for MockRmSvc
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    Ok(grpc.unary(GetRgSvc, req).await)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(MockPdSvc(endpoint))
+                .add_service(MockRmSvc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let conn = crate::pd::Connection::new(Arc::new(crate::SecurityManager::default()));
+        let cluster = conn
+            .connect_cluster_with_retry(
+                &[addr.to_string()],
+                Duration::from_secs(5),
+                1,
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+
+        // 1. Existing group succeeds.
+        let found = cluster
+            .get_resource_group("existing_rg", Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("existing_rg must exist");
+        assert_eq!(found.priority, 12);
+
+        // 2. Real PD v8.5.8 returns gRPC Status::unknown("resource group not found"):
+        // must map to Error::ResourceGroupError with Go's exact comma-separated error text.
+        let err = cluster
+            .get_resource_group("MISSING_RG", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::ResourceGroupError { ref name, .. } if name == "MISSING_RG"),
+            "expected ResourceGroupError, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "get resource group MISSING_RG failed, rpc error: code = Unknown desc = resource group not found"
+        );
+
+        // 3. Bare `Ok(None)` from provider yields Go `NewResourceGroupNotExistErr` bare text.
+        let provider = Arc::new(FakeProvider::new(None, vec![]));
+        let ctl = ResourceGroupController::load_with_provider(provider)
+            .await
+            .unwrap();
+        let err_none = ctl.get_resource_group("bare_missing").await.unwrap_err();
+        assert!(
+            matches!(err_none, Error::ResourceGroupError { ref name, .. } if name == "bare_missing")
+        );
+        assert_eq!(err_none.to_string(), "bare_missing does not exist");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_task_exits_and_drop_runs_without_explicit_stop() {
+        let provider = Arc::new(FakeProvider::new(None, vec![]));
+        let ctl = ResourceGroupController::load_with_provider_and_retry(
+            provider.clone(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        ctl.start_watch();
+
+        // Wait for the watch task to open both streams.
+        for _ in 0..50 {
+            if provider.cfg_watch_opens.load(Ordering::Relaxed) >= 1
+                && provider.meta_watch_opens.load(Ordering::Relaxed) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(provider.cfg_watch_opens.load(Ordering::Relaxed) >= 1);
+        assert!(provider.meta_watch_opens.load(Ordering::Relaxed) >= 1);
+
+        let weak = Arc::downgrade(&ctl);
+        // Drop the last external Arc WITHOUT calling stop().
+        drop(ctl);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "watch task must not hold a strong Arc<Self>"
+        );
+
+        // Drop -> stop() aborts the watch task and drops both stream receivers.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let cfg_closed = provider
+                .cfg_watch_tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|tx| tx.is_closed());
+            let meta_closed = provider
+                .meta_watch_tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|tx| tx.is_closed());
+            if cfg_closed && meta_closed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watch streams were not dropped after dropping controller"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

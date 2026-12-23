@@ -188,8 +188,8 @@ Use the async TransactionClient instead, or create and use SyncTransactionClient
     ReadTsOutOfRange { read_ts: u64 },
     // go: pd/client errs.ErrClientGetResourceGroup.Error L2
     /// PD failed to find or fetch the requested resource group (`pd/client`
-    /// `ErrClientGetResourceGroup`).
-    #[error("get resource group {name} failed: {message}")]
+    /// `ErrClientGetResourceGroup` / `NewResourceGroupNotExistErr`).
+    #[error("{message}")]
     ResourceGroupError { name: String, message: String },
 }
 

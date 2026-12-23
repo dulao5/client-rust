@@ -238,6 +238,29 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) stale_read: Option<StaleRead>,
     /// Optional client-side resource group controller (RU accounting and per-group priority override).
     pub(crate) resource_control: Option<Arc<crate::ResourceGroupController>>,
+    /// Number of Voter + Learner peers in the target region (client-go `req.ReplicaNumber`),
+    /// defaulting to `1` when peer metadata is absent.
+    pub(crate) replica_number: i64,
+}
+
+/// Counts Voter + Learner peers of `region` matching client-go
+/// `locate/region_request.go:1077-1085` (falling back to `1` when empty).
+pub(crate) fn region_replica_number(region: &metapb::Region) -> i64 {
+    let count = region
+        .peers
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.role(),
+                metapb::PeerRole::Voter | metapb::PeerRole::Learner
+            )
+        })
+        .count() as i64;
+    if count > 0 {
+        count
+    } else {
+        1
+    }
 }
 
 // go: client-go txnsnapshot.KVSnapshot.SetIsStalenessReadOnly L2
@@ -497,6 +520,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
         self.target_region_id = region.region.id;
+        self.replica_number = region_replica_number(&region.region);
         self.request.set_target(region, peer, replica_read);
         // go: client-go locate.RegionRequestSender.SendReqCtx L2
         // `region_request.go:990-992`: patched once the target replica is known, after
@@ -663,7 +687,13 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             let (is_write, write_bytes) =
                 crate::resource_control::request_write_info(&self.request);
             if let Some((consumption, priority)) = controller
-                .on_request(rg_name, req_source, is_write, write_bytes, 1)
+                .on_request(
+                    rg_name,
+                    req_source,
+                    is_write,
+                    write_bytes,
+                    self.replica_number.max(1),
+                )
                 .await?
             {
                 rc_override_priority = u64::from(priority);
@@ -1224,6 +1254,7 @@ where
             return Self::merge_shard_results(&context, vec![result]);
         }
         let exec_details = crate::util::exec_details::current_exec_details();
+        let ru_details = crate::resource_control::current_ru_details();
         let mut join_set = JoinSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = match shard {
@@ -1260,10 +1291,11 @@ where
             let replica_read = clone.replica_read();
             let stale_select = clone.stale_read_phase().select_mode();
             let shard_exec_details = exec_details.clone();
+            let shard_ru_details = ru_details.clone();
             // go: client-go transaction.batchExecutor.startWorker L3
             join_set.spawn(crate::util::exec_details::scope_optional(
                 shard_exec_details,
-                async move {
+                crate::resource_control::scope_optional(shard_ru_details, async move {
                     (
                         idx,
                         Self::single_shard_handler(
@@ -1279,7 +1311,7 @@ where
                         )
                         .await,
                     )
-                },
+                }),
             ));
         }
 
@@ -2616,6 +2648,7 @@ where
         let stores = self.pd_client.clone().all_stores().await?;
         let stores_len = stores.len();
         let exec_details = crate::util::exec_details::current_exec_details();
+        let ru_details = crate::resource_control::current_ru_details();
         let mut join_set = JoinSet::new();
         for (idx, store) in stores.into_iter().enumerate() {
             let mut clone = self.inner.clone();
@@ -2623,14 +2656,15 @@ where
             let backoff = self.backoff.clone();
             let concurrency_permits = concurrency_permits.clone();
             let store_exec_details = exec_details.clone();
+            let store_ru_details = ru_details.clone();
             join_set.spawn(crate::util::exec_details::scope_optional(
                 store_exec_details,
-                async move {
+                crate::resource_control::scope_optional(store_ru_details, async move {
                     (
                         idx,
                         Self::single_store_handler(clone, backoff, concurrency_permits).await,
                     )
-                },
+                }),
             ));
         }
 
@@ -4395,6 +4429,7 @@ mod test {
         retry: Arc<PlanCacheRetryPd>,
         cache: crate::region_cache::RegionCache<PlanCacheRetryPd>,
         kv: KvC,
+        rc: Option<Arc<crate::ResourceGroupController>>,
     }
 
     impl PlanCachePdClient<crate::mock::MockKvClient> {
@@ -4410,15 +4445,33 @@ mod test {
             let retry = Arc::new(PlanCacheRetryPd::new(regions));
             *retry.store_labels.lock().unwrap() = labels;
             let cache = crate::region_cache::RegionCache::new(retry.clone());
-            Arc::new(Self { retry, cache, kv })
+            Arc::new(Self {
+                retry,
+                cache,
+                kv,
+                rc: None,
+            })
         }
     }
 
     impl<KvC> PlanCachePdClient<KvC> {
         fn with_kv(regions: Vec<RegionWithLeader>, kv: KvC) -> Arc<Self> {
+            Self::with_kv_and_rc(regions, kv, None)
+        }
+
+        fn with_kv_and_rc(
+            regions: Vec<RegionWithLeader>,
+            kv: KvC,
+            rc: Option<Arc<crate::ResourceGroupController>>,
+        ) -> Arc<Self> {
             let retry = Arc::new(PlanCacheRetryPd::new(regions));
             let cache = crate::region_cache::RegionCache::new(retry.clone());
-            Arc::new(Self { retry, cache, kv })
+            Arc::new(Self {
+                retry,
+                cache,
+                kv,
+                rc,
+            })
         }
     }
 
@@ -4478,6 +4531,10 @@ mod test {
             _keyspace: &str,
         ) -> Result<crate::proto::keyspacepb::KeyspaceMeta> {
             unreachable!()
+        }
+
+        fn resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
+            self.rc.clone()
         }
 
         async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()> {
@@ -9260,6 +9317,235 @@ mod test {
             details.snapshot().wait_kv_resp_duration >= 8_000_000,
             "expected >= 8ms total wait across 2 x 5ms shards, got {:?}",
             details.snapshot()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prewrite_wru_scales_by_region_replica_number() {
+        use crate::proto::meta_storagepb;
+        use crate::proto::resource_manager;
+
+        struct StaticRgProvider;
+        #[async_trait]
+        impl crate::ResourceGroupProvider for StaticRgProvider {
+            async fn get_resource_group(
+                &self,
+                name: &str,
+            ) -> Result<Option<resource_manager::ResourceGroup>> {
+                Ok(
+                    (name == "default").then(|| resource_manager::ResourceGroup {
+                        name: "default".to_owned(),
+                        priority: 8,
+                        ..Default::default()
+                    }),
+                )
+            }
+            async fn meta_storage_get(
+                &self,
+                _key: Vec<u8>,
+                _prefix: bool,
+            ) -> Result<meta_storagepb::GetResponse> {
+                Ok(meta_storagepb::GetResponse::default())
+            }
+            async fn meta_storage_watch(
+                &self,
+                _key: Vec<u8>,
+                _prefix: bool,
+                _start_revision: i64,
+                _prev_kv: bool,
+            ) -> Result<crate::MetaStorageWatchStream> {
+                unreachable!()
+            }
+        }
+
+        #[derive(Clone)]
+        struct PrewriteOkKvClient;
+        #[async_trait]
+        impl KvClient for PrewriteOkKvClient {
+            async fn dispatch(
+                &self,
+                _req: &dyn crate::store::Request,
+            ) -> Result<Box<dyn std::any::Any>> {
+                Ok(Box::new(kvrpcpb::PrewriteResponse::default()) as Box<dyn std::any::Any>)
+            }
+        }
+
+        let ctl = crate::ResourceGroupController::load_with_provider(Arc::new(StaticRgProvider))
+            .await
+            .unwrap();
+        ctl.set_enabled(true);
+
+        // 3 Voter peers on region 1 (store IDs 41, 42, 43).
+        let region_3_peers = multi_peer_region(1, vec![], vec![], 1, &[41, 42, 43]);
+        let pd = PlanCachePdClient::with_kv_and_rc(
+            vec![region_3_peers],
+            PrewriteOkKvClient,
+            Some(Arc::clone(&ctl)),
+        );
+
+        let req = kvrpcpb::PrewriteRequest {
+            context: Some(kvrpcpb::Context {
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: "default".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mutations: vec![kvrpcpb::Mutation {
+                op: kvrpcpb::Op::Put.into(),
+                key: b"key1".to_vec(),
+                value: vec![b'x'; 2048],
+                ..Default::default()
+            }],
+            primary_lock: b"key1".to_vec(),
+            start_version: 10,
+            ..Default::default()
+        };
+        let write_bytes = (4 + 2048 + 4) as u64;
+
+        let ru = Arc::new(crate::RuDetails::new());
+        crate::with_ru_details(Arc::clone(&ru), async {
+            crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+                .retry_multi_region(Backoff::no_backoff())
+                .merge(CollectError)
+                .plan()
+                .execute()
+                .await
+                .unwrap()
+        })
+        .await;
+
+        let calc = crate::KvCalculator::new(crate::RequestUnitConfig::default());
+        let expected_1 = calc.before_kv_request(true, write_bytes, 1).wru;
+        let expected_3 = calc.before_kv_request(true, write_bytes, 3).wru;
+        let snap = ru.snapshot();
+        assert!(
+            (snap.wru - expected_3).abs() < 1e-9,
+            "3-peer region WRU must be 3x single-replica: got {}, expected {} (1x={})",
+            snap.wru,
+            expected_3,
+            expected_1
+        );
+        assert!((snap.wru - 3.0 * expected_1).abs() < 1e-9);
+        assert_eq!(snap.kv_write_rpc_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_multi_region_batch_get_accumulates_ru_details_across_shards() {
+        use crate::proto::meta_storagepb;
+        use crate::proto::resource_manager;
+
+        struct StaticRgProvider;
+        #[async_trait]
+        impl crate::ResourceGroupProvider for StaticRgProvider {
+            async fn get_resource_group(
+                &self,
+                name: &str,
+            ) -> Result<Option<resource_manager::ResourceGroup>> {
+                Ok(
+                    (name == "default").then(|| resource_manager::ResourceGroup {
+                        name: "default".to_owned(),
+                        priority: 8,
+                        ..Default::default()
+                    }),
+                )
+            }
+            async fn meta_storage_get(
+                &self,
+                _key: Vec<u8>,
+                _prefix: bool,
+            ) -> Result<meta_storagepb::GetResponse> {
+                Ok(meta_storagepb::GetResponse::default())
+            }
+            async fn meta_storage_watch(
+                &self,
+                _key: Vec<u8>,
+                _prefix: bool,
+                _start_revision: i64,
+                _prev_kv: bool,
+            ) -> Result<crate::MetaStorageWatchStream> {
+                unreachable!()
+            }
+        }
+
+        #[derive(Clone)]
+        struct RuBatchGetKvClient;
+        #[async_trait]
+        impl KvClient for RuBatchGetKvClient {
+            async fn dispatch(
+                &self,
+                _req: &dyn crate::store::Request,
+            ) -> Result<Box<dyn std::any::Any>> {
+                Ok(Box::new(kvrpcpb::BatchGetResponse {
+                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                            process_wall_time_ns: 3_000_000, // 3ms -> 1.0 RU
+                            ..Default::default()
+                        }),
+                        scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                            processed_versions_size: 65_536, // 64KiB -> 1.0 RU
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>)
+            }
+        }
+
+        let ctl = crate::ResourceGroupController::load_with_provider(Arc::new(StaticRgProvider))
+            .await
+            .unwrap();
+        ctl.set_enabled(true);
+
+        let pd = PlanCachePdClient::with_kv_and_rc(
+            vec![
+                multi_peer_region(1, vec![], b"m".to_vec(), 1, &[41]),
+                multi_peer_region(2, b"m".to_vec(), vec![], 1, &[42]),
+            ],
+            RuBatchGetKvClient,
+            Some(Arc::clone(&ctl)),
+        );
+        let req = kvrpcpb::BatchGetRequest {
+            context: Some(kvrpcpb::Context {
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: "default".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            keys: vec![b"a".to_vec(), b"z".to_vec()],
+            version: 100,
+            ..Default::default()
+        };
+
+        let ru = Arc::new(crate::RuDetails::new());
+        crate::with_ru_details(Arc::clone(&ru), async {
+            crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+                .retry_multi_region(Backoff::no_backoff())
+                .merge(CollectError)
+                .plan()
+                .execute()
+                .await
+                .unwrap()
+        })
+        .await;
+
+        let calc = crate::KvCalculator::new(crate::RequestUnitConfig::default());
+        let per_shard_before = calc.before_kv_request(false, 0, 1).rru;
+        let per_shard_after = calc
+            .after_kv_request(false, 65_536, Duration::from_millis(3))
+            .rru;
+        let expected_rru = 2.0 * (per_shard_before + per_shard_after);
+        let snap = ru.snapshot();
+        assert_eq!(snap.kv_read_rpc_count, 2);
+        assert_eq!(snap.read_bytes, 2 * 65_536);
+        assert_eq!(snap.kv_cpu, Duration::from_millis(6));
+        assert!(
+            (snap.rru - expected_rru).abs() < 1e-9,
+            "2-region BatchGet RRU mismatch: got {}, expected {}",
+            snap.rru,
+            expected_rru
         );
     }
 

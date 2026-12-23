@@ -85,6 +85,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 request_source: Default::default(),
                 stale_read: None,
                 resource_control,
+                replica_number: 1,
             },
             phantom: PhantomData,
         }
