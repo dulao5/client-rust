@@ -252,13 +252,21 @@ pub use crate::util::exec_details::ExecDetails;
 #[doc(inline)]
 pub use crate::util::exec_details::ExecDetailsSnapshot;
 #[doc(inline)]
+pub use crate::util::exec_details::RegionRequestRuntimeStatsSnapshot;
+#[doc(inline)]
+pub use crate::util::exec_details::RpcRuntimeStatSnapshot;
+#[doc(inline)]
 pub use crate::util::exec_details::RpcTargetObserver;
 #[doc(inline)]
 pub use crate::util::exec_details::RpcTraceEvent;
 #[doc(inline)]
 pub use crate::util::exec_details::RpcTraceObserver;
 #[doc(inline)]
+pub use crate::util::exec_details::ScanDetailSnapshot;
+#[doc(inline)]
 pub use crate::util::exec_details::SnapshotRuntimeStats;
+#[doc(inline)]
+pub use crate::util::exec_details::SnapshotRuntimeStatsSnapshot;
 #[doc(inline)]
 pub use crate::util::exec_details::SourceStmtInfo;
 #[doc(inline)]

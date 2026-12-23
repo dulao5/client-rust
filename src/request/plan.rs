@@ -101,6 +101,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         None
     }
 
+    /// Optional per-snapshot runtime stats sink attached to the underlying `Dispatch` plan.
+    #[doc(hidden)]
+    fn snapshot_runtime_stats(&self) -> Option<Arc<crate::SnapshotRuntimeStats>> {
+        None
+    }
+
     /// Optional `Context.source_stmt` metadata attached to the underlying `Dispatch` plan.
     #[doc(hidden)]
     fn source_stmt(&self) -> Option<crate::SourceStmtInfo> {
@@ -485,6 +491,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         self.rpc_trace_observer.clone()
     }
 
+    fn snapshot_runtime_stats(&self) -> Option<Arc<crate::SnapshotRuntimeStats>> {
+        self.snapshot_runtime_stats.clone()
+    }
+
     fn source_stmt(&self) -> Option<crate::SourceStmtInfo> {
         self.source_stmt.clone()
     }
@@ -751,14 +761,23 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             .kv_client
             .as_ref()
             .expect("Unreachable: kv_client has not been initialised in Dispatch");
-        let (result, trace_timing) = if self.rpc_trace_observer.is_some() {
+        let (result, rpc_duration, trace_timing) = if self.rpc_trace_observer.is_some() {
             let wall_start = std::time::SystemTime::now();
             let mono_start = std::time::Instant::now();
             let (res, batch_receive) =
                 crate::util::exec_details::capture_batch_receive(kv_client.dispatch(request)).await;
-            (res, Some((wall_start, mono_start.elapsed(), batch_receive)))
+            let elapsed = mono_start.elapsed();
+            (
+                res,
+                Some(elapsed),
+                Some((wall_start, elapsed, batch_receive)),
+            )
+        } else if self.snapshot_runtime_stats.is_some() {
+            let mono_start = std::time::Instant::now();
+            let res = kv_client.dispatch(request).await;
+            (res, Some(mono_start.elapsed()), None)
         } else {
-            (kv_client.dispatch(request).await, None)
+            (kv_client.dispatch(request).await, None, None)
         };
         let result = stats.done(result);
         if let (Some((controller, is_write)), Ok(resp)) = (rc_active, &result) {
@@ -767,6 +786,26 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             let consumption = controller.on_response(is_write, read_bytes, kv_cpu);
             if let Some(d) = &ru_details {
                 d.update(&consumption, Duration::ZERO);
+            }
+        }
+        if let Some(runtime_stats) = &self.snapshot_runtime_stats {
+            if let Some(duration) = rpc_duration {
+                let cmd = crate::util::exec_details::cmd_type_from_label(self.request.label());
+                runtime_stats.record_rpc(cmd, duration);
+            }
+            match &result {
+                Err(err) => {
+                    runtime_stats.record_rpc_error(&err.to_string());
+                }
+                Ok(resp) => {
+                    if let Some(region_err) =
+                        crate::util::exec_details::extract_region_error(resp.as_ref())
+                    {
+                        runtime_stats
+                            .record_rpc_error(crate::metrics::region_error_label(region_err));
+                    }
+                    runtime_stats.record_response(resp.as_ref());
+                }
             }
         }
         if let (Some(observer), Some((start, duration, batch_receive))) =
@@ -796,9 +835,6 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         }
         result.map(|r| {
             crate::metrics::snapshot_read_sli(r.as_ref());
-            if let Some(runtime_stats) = &self.snapshot_runtime_stats {
-                runtime_stats.record_response(r.as_ref());
-            }
             *r.downcast()
                 .expect("Downcast failed: request and response type mismatch")
         })
@@ -2798,6 +2834,10 @@ macro_rules! forward_target_plan_methods {
             self.inner.rpc_trace_observer()
         }
 
+        fn snapshot_runtime_stats(&self) -> Option<Arc<crate::SnapshotRuntimeStats>> {
+            self.inner.snapshot_runtime_stats()
+        }
+
         fn source_stmt(&self) -> Option<crate::SourceStmtInfo> {
             self.inner.source_stmt()
         }
@@ -3057,44 +3097,49 @@ where
             let pd_client = self.pd_client.clone();
             let rpc_target_observer = self.inner.rpc_target_observer();
             let rpc_trace_observer = self.inner.rpc_trace_observer();
+            let snapshot_runtime_stats = self.inner.snapshot_runtime_stats();
             let source_stmt = self.inner.source_stmt();
             // go: client-go txnsnapshot.KVSnapshot.handleBatchGetLocks L2
-            let found = match &self.read_hints {
-                // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
-                // ForRead, then `resolvedLocks.Put(IgnoreLocks)` / `committedLocks.Put(AccessLocks)`.
-                Some(hints) => {
-                    resolving_guard
-                        .get_or_insert_with(|| {
-                            crate::transaction::ResolvingLocksGuard::new(pd_client.clone())
-                        })
-                        .record_or_update(self.timestamp.version(), &locks, self.keyspace);
-                    let read = resolve_locks_for_read(
-                        locks,
-                        self.timestamp.clone(),
-                        pd_client.clone(),
-                        self.keyspace,
-                        self.lite,
-                        self.region_backoff.clone(),
-                        rpc_target_observer,
-                        rpc_trace_observer,
-                        source_stmt,
-                    )
-                    .await?;
-                    hints.record(self.timestamp.version(), &read);
-                    read
-                }
-                None => {
-                    resolve_locks_with_expiry(
-                        locks,
-                        self.timestamp.clone(),
-                        pd_client.clone(),
-                        self.keyspace,
-                        self.region_backoff.clone(),
-                        rpc_target_observer,
-                        rpc_trace_observer,
-                        source_stmt,
-                    )
-                    .await?
+            let found = {
+                let _rl_guard =
+                    crate::util::exec_details::ResolveLockStatsGuard::start(snapshot_runtime_stats);
+                match &self.read_hints {
+                    // client-go `ClientHelper.ResolveLocksWithOpts` (txnsnapshot/client_helper.go):
+                    // ForRead, then `resolvedLocks.Put(IgnoreLocks)` / `committedLocks.Put(AccessLocks)`.
+                    Some(hints) => {
+                        resolving_guard
+                            .get_or_insert_with(|| {
+                                crate::transaction::ResolvingLocksGuard::new(pd_client.clone())
+                            })
+                            .record_or_update(self.timestamp.version(), &locks, self.keyspace);
+                        let read = resolve_locks_for_read(
+                            locks,
+                            self.timestamp.clone(),
+                            pd_client.clone(),
+                            self.keyspace,
+                            self.lite,
+                            self.region_backoff.clone(),
+                            rpc_target_observer,
+                            rpc_trace_observer,
+                            source_stmt,
+                        )
+                        .await?;
+                        hints.record(self.timestamp.version(), &read);
+                        read
+                    }
+                    None => {
+                        resolve_locks_with_expiry(
+                            locks,
+                            self.timestamp.clone(),
+                            pd_client.clone(),
+                            self.keyspace,
+                            self.region_backoff.clone(),
+                            rpc_target_observer,
+                            rpc_trace_observer,
+                            source_stmt,
+                        )
+                        .await?
+                    }
                 }
             };
             if !found.live.is_empty() {
@@ -9579,6 +9624,10 @@ mod test {
                                     process_wall_time_ns: 999_999,
                                     ..Default::default()
                                 }),
+                                scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                                    processed_versions: 99,
+                                    ..Default::default()
+                                }),
                                 ..Default::default()
                             }),
                             ..Default::default()
@@ -9593,6 +9642,14 @@ mod test {
                                 process_suspend_wall_time_ns: 3_000,
                                 kv_read_wall_time_ns: 4_000,
                                 total_rpc_wall_time_ns: 5_000,
+                                ..Default::default()
+                            }),
+                            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                                processed_versions: 1,
+                                processed_versions_size: 41,
+                                total_versions: 1,
+                                rocksdb_block_cache_hit_count: 2,
+                                get_snapshot_nanos: 15_700,
                                 ..Default::default()
                             }),
                             ..Default::default()
@@ -9612,6 +9669,14 @@ mod test {
                                 total_rpc_wall_time_ns: 400,
                                 ..Default::default()
                             }),
+                            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                                processed_versions: 1,
+                                processed_versions_size: 40,
+                                total_versions: 1,
+                                rocksdb_block_cache_hit_count: 2,
+                                get_snapshot_nanos: 10_000,
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         })
                     } else {
@@ -9622,6 +9687,14 @@ mod test {
                                 process_wall_time_ms: 2,
                                 kv_read_wall_time_ms: 3,
                                 total_rpc_wall_time_ns: 4_000_000,
+                            }),
+                            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                                processed_versions: 2,
+                                processed_versions_size: 82,
+                                total_versions: 2,
+                                rocksdb_block_cache_hit_count: 3,
+                                get_snapshot_nanos: 5_000,
+                                ..Default::default()
                             }),
                             ..Default::default()
                         })
@@ -9701,6 +9774,22 @@ mod test {
                 total_rpc_wall_time: 5_000,
             }
         );
+        assert_eq!(
+            get_stats.scan_detail(),
+            crate::ScanDetailSnapshot {
+                total_keys: 1,
+                processed_keys: 1,
+                processed_keys_size: 41,
+                rocksdb_block_cache_hit_count: 2,
+                get_snapshot_duration: 15_700,
+                ..Default::default()
+            }
+        );
+        let get_rpc = get_stats.rpc_stats();
+        assert_eq!(get_rpc.rpc_stats.len(), 1);
+        assert_eq!(get_rpc.rpc_stats[0].cmd, "Get");
+        assert_eq!(get_rpc.rpc_stats[0].count, 2);
+        assert_eq!(get_rpc.err_stats.get("not_leader"), Some(&1));
 
         // 2. Multi-region BatchGet across 2 concurrent shards (v2 + v1 fallback) -> summed into
         //    its own SnapshotRuntimeStats without touching `get_stats`.
@@ -9732,8 +9821,25 @@ mod test {
                 total_rpc_wall_time: 4_000_400,
             }
         );
+        assert_eq!(
+            bg_stats.scan_detail(),
+            crate::ScanDetailSnapshot {
+                total_keys: 3,
+                processed_keys: 3,
+                processed_keys_size: 122,
+                rocksdb_block_cache_hit_count: 5,
+                get_snapshot_duration: 15_000,
+                ..Default::default()
+            }
+        );
+        let bg_rpc = bg_stats.rpc_stats();
+        assert_eq!(bg_rpc.rpc_stats.len(), 1);
+        assert_eq!(bg_rpc.rpc_stats[0].cmd, "BatchGet");
+        assert_eq!(bg_rpc.rpc_stats[0].count, 2);
+        assert!(bg_rpc.err_stats.is_empty());
         // Earlier snapshot's stats remained isolated.
         assert_eq!(get_stats.time_detail().process_time, 2_000);
+        assert_eq!(get_stats.scan_detail().processed_keys, 1);
 
         // 3. Opt-in: without snapshot_runtime_stats, Get does not touch any existing stats.
         let val2 = {

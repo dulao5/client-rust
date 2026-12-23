@@ -389,11 +389,19 @@ impl<PdC: PdClient> Transaction<PdC> {
             .into_iter()
             .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
         // client-go `batchGetMaxBackoff` (snapshot.go:183); regions are forked from it.
-        let retry_options = self.options.retry_options.for_read();
+        let mut retry_options = self.options.retry_options.for_read();
         let hints = self.lock_hints.clone();
         let read_timeout = self.options.read_timeout;
         let read_ctx = OwnedReadContext::from_options(&self.options);
         let runtime_stats = self.runtime_stats.clone();
+        if runtime_stats.is_some() {
+            retry_options.region_backoff = retry_options
+                .region_backoff
+                .with_snapshot_runtime_stats(runtime_stats.clone());
+            retry_options.lock_backoff = retry_options
+                .lock_backoff
+                .with_snapshot_runtime_stats(runtime_stats.clone());
+        }
         let rpc_target_observer = self.rpc_target_observer.clone();
         let rpc_trace_observer = self.rpc_trace_observer.clone();
         let source_stmt = self.source_stmt.clone();
@@ -1676,6 +1684,12 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         )
         .await;
     }
+    let region_backoff = retry_options
+        .region_backoff
+        .with_snapshot_runtime_stats(runtime_stats.clone());
+    let lock_backoff = retry_options
+        .lock_backoff
+        .with_snapshot_runtime_stats(runtime_stats.clone());
     let mut request = new_get_request(key, timestamp.clone());
     apply_read_context(&read_ctx, &mut request.context);
     let plan = PlanBuilder::new(rpc, keyspace, request)
@@ -1689,13 +1703,13 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         .rpc_trace_observer(rpc_trace_observer)
         .source_stmt(source_stmt)
         // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
-        .resolve_lock_for_read(timestamp, retry_options.lock_backoff, keyspace, hints, true)
+        .resolve_lock_for_read(timestamp, lock_backoff, keyspace, hints, true)
         // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
         // snapshot.go:698, used at :750), for the read and its lock
         // resolution alike, not a fixed budget (tidb-rs
         // `client-go-parity.md` P0-1).
-        .lock_region_backoff(retry_options.region_backoff.clone())
-        .retry_multi_region(retry_options.region_backoff)
+        .lock_region_backoff(region_backoff.clone())
+        .retry_multi_region(region_backoff)
         .merge(CollectSingle)
         .post_process_default()
         .plan();
@@ -1716,7 +1730,14 @@ async fn get_at_max_ts<PdC: PdClient>(
     rpc_trace_observer: Option<crate::RpcTraceObserver>,
     source_stmt: Option<crate::SourceStmtInfo>,
 ) -> Result<Option<Value>> {
-    let mut lock_backoff = crate::transaction::LockBackoff::new(retry_options.lock_backoff);
+    let region_backoff = retry_options
+        .region_backoff
+        .with_snapshot_runtime_stats(runtime_stats.clone());
+    let mut lock_backoff = crate::transaction::LockBackoff::new(
+        retry_options
+            .lock_backoff
+            .with_snapshot_runtime_stats(runtime_stats.clone()),
+    );
     let mut first_lock: Option<u64> = None;
     let mut resolving_guard: Option<crate::transaction::ResolvingLocksGuard<PdC>> = None;
     // client-go uses `tikv_client_read_timeout` for the first attempt of the whole get only
@@ -1745,7 +1766,7 @@ async fn get_at_max_ts<PdC: PdClient>(
                 keyspace,
             )
             // The caller's budget, as for `get` (P0-1).
-            .retry_multi_region(retry_options.region_backoff.clone())
+            .retry_multi_region(region_backoff.clone())
             .merge(CollectSingle)
             .post_process_default()
             .plan();
@@ -1764,19 +1785,23 @@ async fn get_at_max_ts<PdC: PdClient>(
         resolving_guard
             .get_or_insert_with(|| crate::transaction::ResolvingLocksGuard::new(rpc.clone()))
             .record_or_update(u64::MAX, std::slice::from_ref(&lock), keyspace);
-        let outcome = crate::transaction::lock::resolve_locks_for_read(
-            vec![lock],
-            Timestamp::from_version(u64::MAX),
-            rpc.clone(),
-            keyspace,
-            // `KVSnapshot.get`'s helper resolves lite (snapshot.go:786).
-            true,
-            retry_options.region_backoff.clone(),
-            rpc_target_observer.clone(),
-            rpc_trace_observer.clone(),
-            source_stmt.clone(),
-        )
-        .await?;
+        let outcome = {
+            let _rl_guard =
+                crate::util::exec_details::ResolveLockStatsGuard::start(runtime_stats.clone());
+            crate::transaction::lock::resolve_locks_for_read(
+                vec![lock],
+                Timestamp::from_version(u64::MAX),
+                rpc.clone(),
+                keyspace,
+                // `KVSnapshot.get`'s helper resolves lite (snapshot.go:786).
+                true,
+                region_backoff.clone(),
+                rpc_target_observer.clone(),
+                rpc_trace_observer.clone(),
+                source_stmt.clone(),
+            )
+            .await?
+        };
         hints.record(u64::MAX, &outcome);
         if !outcome.live.is_empty() {
             // `bo.BackoffWithMaxSleepTxnLockFast(msBeforeExpired)` (snapshot.go:927).
@@ -7334,6 +7359,121 @@ mod tests {
 
         assert_eq!(stats_a.time_detail().process_time, 300 + 1_100);
         assert_eq!(stats_b.time_detail().process_time, 700);
+        let snap_a = stats_a.snapshot();
+        assert_eq!(snap_a.rpc_stats.rpc_stats.len(), 2);
+        assert_eq!(snap_a.rpc_stats.rpc_stats[0].cmd, "Get");
+        assert_eq!(snap_a.rpc_stats.rpc_stats[0].count, 1);
+        assert_eq!(snap_a.rpc_stats.rpc_stats[1].cmd, "BatchGet");
+        assert_eq!(snap_a.rpc_stats.rpc_stats[1].count, 1);
+        let snap_b = stats_b.snapshot();
+        assert_eq!(snap_b.rpc_stats.rpc_stats.len(), 1);
+        assert_eq!(snap_b.rpc_stats.rpc_stats[0].cmd, "Get");
+        assert_eq!(snap_b.rpc_stats.rpc_stats[0].count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_runtime_stats_records_backoff_and_resolve_lock() {
+        use crate::proto::errorpb;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_hook = Arc::clone(&attempts);
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                if req.is::<kvrpcpb::GetRequest>() {
+                    let n = attempts_hook.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Ok(Box::new(kvrpcpb::GetResponse {
+                            region_error: Some(errorpb::Error {
+                                region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    if n == 1 {
+                        return Ok(Box::new(kvrpcpb::GetResponse {
+                            error: Some(kvrpcpb::KeyError {
+                                locked: Some(kvrpcpb::LockInfo {
+                                    primary_lock: b"k1".to_vec(),
+                                    lock_version: 5,
+                                    key: b"k1".to_vec(),
+                                    lock_ttl: 1,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }) as Box<dyn Any>);
+                    }
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"ok".to_vec(),
+                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                                total_versions: 1,
+                                processed_versions: 1,
+                                processed_versions_size: 42,
+                                rocksdb_block_cache_hit_count: 2,
+                                get_snapshot_nanos: 12_300,
+                                ..Default::default()
+                            }),
+                            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                                process_wall_time_ns: 9_000,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 8,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::new(kvrpcpb::ResolveLockResponse::default()) as Box<dyn Any>);
+                }
+                panic!("unexpected RPC in test_snapshot_runtime_stats_records_backoff_and_resolve_lock");
+            },
+        )));
+
+        let ro_opts = TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(crate::RetryOptions::new(
+                crate::Backoff::time_budget(2_000),
+                crate::Backoff::time_budget(2_000),
+            ))
+            .drop_check(super::CheckLevel::None);
+        let stats = Arc::new(crate::SnapshotRuntimeStats::new());
+        let mut txn = Transaction::new(Timestamp::from_version(10), pd, ro_opts, Keyspace::Disable);
+        txn.set_runtime_stats(Some(Arc::clone(&stats)));
+
+        assert_eq!(txn.get(b"k1".to_vec()).await.unwrap(), Some(b"ok".to_vec()));
+        let snap = stats.snapshot();
+        assert_eq!(snap.time_detail.process_time, 9_000);
+        assert_eq!(snap.scan_detail.processed_keys, 1);
+        assert_eq!(snap.scan_detail.processed_keys_size, 42);
+        assert_eq!(snap.scan_detail.total_keys, 1);
+        assert_eq!(snap.scan_detail.rocksdb_block_cache_hit_count, 2);
+        assert_eq!(snap.scan_detail.get_snapshot_duration, 12_300);
+        assert_eq!(snap.rpc_stats.err_stats.get("region_not_found"), Some(&1));
+        assert!(snap.backoff_times.get("regionMiss").copied().unwrap_or(0) >= 1);
+        assert!(snap.resolve_lock_time > 0);
+        let get_stat = snap
+            .rpc_stats
+            .rpc_stats
+            .iter()
+            .find(|s| s.cmd == "Get")
+            .expect("Get RPC stat");
+        assert_eq!(get_stat.count, 3);
+        let rl_stat = snap
+            .rpc_stats
+            .rpc_stats
+            .iter()
+            .find(|s| s.cmd == "ResolveLock")
+            .expect("ResolveLock RPC stat");
+        assert_eq!(rl_stat.count, 1);
     }
 
     #[tokio::test]
