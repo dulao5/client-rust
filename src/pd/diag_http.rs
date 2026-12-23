@@ -197,8 +197,8 @@ impl DiagHttpClient {
         // 1. Fast path: reuse an open keep-alive HTTP/1.1 connection for this exact address.
         if let Some(cached) = self.take_cached_conn(&target_key).await {
             let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match execute_on_conn_with_timeout(cached, req, &uri, path_and_query, remaining).await {
+            let url = format_request_url(&uri, path_and_query);
+            match execute_on_conn_until_deadline(cached, req, &url, deadline).await {
                 Ok((status, resp_body, reusable)) => {
                     if let Some(conn) = reusable {
                         self.put_cached_conn(target_key, conn).await;
@@ -221,9 +221,8 @@ impl DiagHttpClient {
         // 2. Cold / retry path: dial a fresh TCP (and optional rustls TLS) connection.
         let tls_config = self.get_tls_config(security_mgr).await?;
         let req = build_diag_get_request(path_and_query, authority.as_str(), headers, body)?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (status, resp_body, reusable) = self
-            .dial_and_execute_http1(&uri, req, tls_config, remaining)
+            .dial_and_execute_http1(&uri, req, tls_config, deadline)
             .await?;
         if let Some(conn) = reusable {
             self.put_cached_conn(target_key, conn).await;
@@ -279,7 +278,7 @@ impl DiagHttpClient {
         uri: &Uri,
         req: Request<Full<Bytes>>,
         tls_config: Option<Arc<rustls::ClientConfig>>,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
         let raw_host = uri.host().ok_or_else(|| {
             Error::PdClientError(format!("diagnostic HTTP URL '{uri}' missing host"))
@@ -294,7 +293,7 @@ impl DiagHttpClient {
         let path_and_query = req.uri().to_string();
         let url = format_request_url(uri, &path_and_query);
 
-        tokio::time::timeout(timeout, async {
+        let conn = tokio::time::timeout_at(deadline, async {
             let stream = connect_tcp_go(&connect_host, port)
                 .await
                 .map_err(|e| Error::PdClientError(format!("Get \"{url}\": {e}")))?;
@@ -302,7 +301,7 @@ impl DiagHttpClient {
             let local_addr = stream.local_addr().ok();
             let remote_addr = stream.peer_addr().ok();
 
-            let conn = match tls_config {
+            match tls_config {
                 Some(cfg) => {
                     let server_name =
                         ServerName::try_from(connect_host.clone()).map_err(|e| {
@@ -326,18 +325,19 @@ impl DiagHttpClient {
                             )));
                         }
                     };
-                    handshake_http1(TokioIo::new(tls_stream), &url, local_addr, remote_addr).await?
+                    handshake_http1(TokioIo::new(tls_stream), &url, local_addr, remote_addr).await
                 }
-                None => handshake_http1(TokioIo::new(stream), &url, local_addr, remote_addr).await?,
-            };
-            execute_on_conn(conn, req, &url).await
+                None => handshake_http1(TokioIo::new(stream), &url, local_addr, remote_addr).await,
+            }
         })
         .await
         .map_err(|_| {
             Error::PdClientError(format!(
                 "Get \"{url}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
             ))
-        })?
+        })??;
+
+        execute_on_conn_until_deadline(conn, req, &url, deadline).await
     }
 }
 
@@ -507,33 +507,51 @@ fn response_requests_close(headers: &http::HeaderMap) -> bool {
     })
 }
 
-async fn execute_on_conn(
+async fn execute_on_conn_until_deadline(
     mut conn: CachedDiagConn,
     req: Request<Full<Bytes>>,
     url: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
     let local = conn.local_addr;
     let remote = conn.remote_addr;
-    conn.sender.ready().await.map_err(|e| {
+
+    // Phase 1 (headers): matches Go `http.Client.Do` — errors carry `Get "<url>": ` and timeout
+    // reports `(Client.Timeout exceeded while awaiting headers)`.
+    let resp = tokio::time::timeout_at(deadline, async {
+        conn.sender.ready().await.map_err(|e| {
+            Error::PdClientError(format!(
+                "Get \"{url}\": {}",
+                go_hyper_error(&e, local, remote, false)
+            ))
+        })?;
+        conn.sender.send_request(req).await.map_err(|e| {
+            Error::PdClientError(format!(
+                "Get \"{url}\": {}",
+                go_hyper_error(&e, local, remote, false)
+            ))
+        })
+    })
+    .await
+    .map_err(|_| {
         Error::PdClientError(format!(
-            "Get \"{url}\": {}",
-            go_hyper_error(&e, local, remote, false)
+            "Get \"{url}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
         ))
-    })?;
-    let resp = conn.sender.send_request(req).await.map_err(|e| {
-        Error::PdClientError(format!(
-            "Get \"{url}\": {}",
-            go_hyper_error(&e, local, remote, false)
-        ))
-    })?;
+    })??;
+
     let status = resp.status();
     let peer_close = response_requests_close(resp.headers());
-    // Go `io.ReadAll(resp.Body)` runs after `http.Client.Do` returns, so body-read failures are
-    // bare (`unexpected EOF`, `read tcp ...: read: connection reset by peer`) without `Get "<url>": `.
+
+    // Phase 2 (body): Go `io.ReadAll(resp.Body)` runs after `http.Client.Do` returns, so both
+    // I/O errors and body-read timeouts are bare without the `Get "<url>": ` prefix.
     let body = Vec::from(
-        resp.into_body()
-            .collect()
+        tokio::time::timeout_at(deadline, resp.into_body().collect())
             .await
+            .map_err(|_| {
+                Error::PdClientError(
+                    "context deadline exceeded (Client.Timeout or context cancellation while reading body)".to_owned(),
+                )
+            })?
             .map_err(|e| Error::PdClientError(go_hyper_error(&e, local, remote, true)))?
             .to_bytes(),
     );
@@ -541,23 +559,6 @@ async fn execute_on_conn(
     let reusable =
         (!peer_close && !status.is_server_error() && !conn.sender.is_closed()).then_some(conn);
     Ok((status, body, reusable))
-}
-
-async fn execute_on_conn_with_timeout(
-    conn: CachedDiagConn,
-    req: Request<Full<Bytes>>,
-    uri: &Uri,
-    path_and_query: &str,
-    timeout: Duration,
-) -> Result<(StatusCode, Vec<u8>, Option<CachedDiagConn>)> {
-    let url = format_request_url(uri, path_and_query);
-    tokio::time::timeout(timeout, execute_on_conn(conn, req, &url))
-        .await
-        .map_err(|_| {
-            Error::PdClientError(format!(
-                "Get \"{url}\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
-            ))
-        })?
 }
 
 async fn handshake_http1<IO>(
@@ -1582,6 +1583,39 @@ mod tests {
                 "Get \"http://{rst_addr}/config\": read tcp 127.0.0.1:"
             )) && msg.ends_with(&format!("->{rst_addr}: read: connection reset by peer")),
             "{msg}"
+        );
+
+        // 6. Body-phase timeout (headers + partial body sent, then server stalls) -> bare Go text
+        //    without `Get "<url>": ` prefix (`Client.Timeout or context cancellation while reading body`).
+        let hang_body_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_body_addr = hang_body_ln.local_addr().unwrap().to_string();
+        let hang_body_srv = tokio::spawn(async move {
+            let (mut sock, _) = hang_body_ln.accept().await.unwrap();
+            let _ = read_one_http1_request(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = client
+            .http_get_node(
+                &hang_body_addr,
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+        hang_body_srv.abort();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            "context deadline exceeded (Client.Timeout or context cancellation while reading body)"
         );
     }
 }
