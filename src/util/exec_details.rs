@@ -9,16 +9,19 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
 use crate::proto::coprocessor;
+use crate::proto::errorpb;
 use crate::proto::kvrpcpb;
 use crate::store::BatchRespCmd;
 
@@ -208,6 +211,55 @@ pub(crate) fn cmd_type_from_label(label: &'static str) -> &'static str {
         "get_ti_flash_system_table" => "GetTiFlashSystemTable",
         _ => "Unknown",
     }
+}
+
+/// Extracts `region_error` from any TiKV KV or coprocessor response, matching `client-go`
+/// `tikvrpc.Response.GetRegionError` (`tikvrpc/tikvrpc.go`).
+// go: client-go tikvrpc.Response.GetRegionError L2
+pub(crate) fn extract_region_error(resp: &dyn Any) -> Option<&errorpb::Error> {
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<coprocessor::Response>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::PrewriteResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::CommitResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::ResolveLockResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckTxnStatusResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckSecondaryLocksResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticLockResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticRollbackResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchRollbackResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanLockResponse>() {
+        return r.region_error.as_ref();
+    }
+    if let Some(r) = resp.downcast_ref::<kvrpcpb::TxnHeartBeatResponse>() {
+        return r.region_error.as_ref();
+    }
+    None
 }
 
 /// Extracts `ExecDetailsV2` from any TiKV KV or coprocessor response, regardless of
@@ -416,13 +468,75 @@ pub struct TimeDetailSnapshot {
     pub total_rpc_wall_time: i64,
 }
 
+/// Plain snapshot of TiKV server-side `ScanDetail` counters accumulated from snapshot
+/// `GetResponse` and `BatchGetResponse` `ExecDetailsV2` payloads
+/// (`client-go` `util.ScanDetail`, `util/execdetails.go:404-533`).
+///
+/// Durations are in nanoseconds (`i64`, matching Go `time.Duration`).
+// go: client-go util.ScanDetail L1
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanDetailSnapshot {
+    pub total_keys: i64,
+    pub processed_keys: i64,
+    pub processed_keys_size: i64,
+    pub rocksdb_delete_skipped_count: u64,
+    pub rocksdb_key_skipped_count: u64,
+    pub rocksdb_block_cache_hit_count: u64,
+    pub rocksdb_block_read_count: u64,
+    pub rocksdb_block_read_byte: u64,
+    pub rocksdb_block_read_duration: i64,
+    pub get_snapshot_duration: i64,
+}
+
+/// Per-command RPC count and total wall duration (`client-go` `locate.RPCRuntimeStats`,
+/// `internal/locate/region_request.go:151-156`).
+// go: client-go locate.RPCRuntimeStats L1
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcRuntimeStatSnapshot {
+    pub cmd: &'static str,
+    pub count: u32,
+    pub consume_nanos: i64,
+}
+
+/// Point-in-time snapshot of per-command RPC stats and RPC/region error counts
+/// (`client-go` `locate.RegionRequestRuntimeStats`, `internal/locate/region_request.go:129-141`).
+// go: client-go locate.RegionRequestRuntimeStats L1
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionRequestRuntimeStatsSnapshot {
+    pub rpc_stats: Vec<RpcRuntimeStatSnapshot>,
+    pub err_stats: BTreeMap<String, usize>,
+    pub other_err_cnt: usize,
+}
+
+/// Complete point-in-time snapshot of [`SnapshotRuntimeStats`] matching all fields of
+/// `client-go` `txnsnapshot.SnapshotRuntimeStats` (`txnkv/txnsnapshot/snapshot.go:1274-1281`).
+// go: client-go txnsnapshot.SnapshotRuntimeStats L1
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotRuntimeStatsSnapshot {
+    pub rpc_stats: RegionRequestRuntimeStatsSnapshot,
+    pub backoff_sleep_ms: BTreeMap<&'static str, u64>,
+    pub backoff_times: BTreeMap<&'static str, u32>,
+    pub scan_detail: ScanDetailSnapshot,
+    pub time_detail: TimeDetailSnapshot,
+    pub resolve_lock_time: i64,
+}
+
+#[derive(Debug, Default)]
+struct SnapshotMutableStats {
+    rpc_stats: Vec<RpcRuntimeStatSnapshot>,
+    err_stats: BTreeMap<String, usize>,
+    other_err_cnt: usize,
+    backoff_times: BTreeMap<&'static str, u32>,
+    backoff_sleep_ms: BTreeMap<&'static str, u64>,
+}
+
 /// Per-snapshot opt-in runtime stats accumulator (`client-go` `txnsnapshot.SnapshotRuntimeStats`,
 /// `txnkv/txnsnapshot/snapshot.go:1274-1382`).
 ///
 /// Attached to a [`Snapshot`](crate::Snapshot) or [`Transaction`](crate::Transaction) via
 /// `set_runtime_stats(Some(Arc::clone(&stats)))` (mirroring `KVSnapshot.SetRuntimeStats`).
 /// When unset (`None`), snapshot reads record nothing.
-// go: client-go txnsnapshot.SnapshotRuntimeStats L2
+// go: client-go txnsnapshot.SnapshotRuntimeStats L1
 #[derive(Debug, Default)]
 pub struct SnapshotRuntimeStats {
     process_time: AtomicI64,
@@ -430,6 +544,18 @@ pub struct SnapshotRuntimeStats {
     wait_time: AtomicI64,
     kv_read_wall_time: AtomicI64,
     total_rpc_wall_time: AtomicI64,
+    total_keys: AtomicI64,
+    processed_keys: AtomicI64,
+    processed_keys_size: AtomicI64,
+    rocksdb_delete_skipped_count: AtomicU64,
+    rocksdb_key_skipped_count: AtomicU64,
+    rocksdb_block_cache_hit_count: AtomicU64,
+    rocksdb_block_read_count: AtomicU64,
+    rocksdb_block_read_byte: AtomicU64,
+    rocksdb_block_read_duration: AtomicI64,
+    get_snapshot_duration: AtomicI64,
+    resolve_lock_time: AtomicI64,
+    mu: Mutex<SnapshotMutableStats>,
 }
 
 impl SnapshotRuntimeStats {
@@ -448,6 +574,66 @@ impl SnapshotRuntimeStats {
             wait_time: self.wait_time.load(Ordering::Relaxed),
             kv_read_wall_time: self.kv_read_wall_time.load(Ordering::Relaxed),
             total_rpc_wall_time: self.total_rpc_wall_time.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns a point-in-time snapshot of the accumulated TiKV `ScanDetail` counters.
+    // go: client-go util.ScanDetail L1
+    pub fn scan_detail(&self) -> ScanDetailSnapshot {
+        ScanDetailSnapshot {
+            total_keys: self.total_keys.load(Ordering::Relaxed),
+            processed_keys: self.processed_keys.load(Ordering::Relaxed),
+            processed_keys_size: self.processed_keys_size.load(Ordering::Relaxed),
+            rocksdb_delete_skipped_count: self.rocksdb_delete_skipped_count.load(Ordering::Relaxed),
+            rocksdb_key_skipped_count: self.rocksdb_key_skipped_count.load(Ordering::Relaxed),
+            rocksdb_block_cache_hit_count: self
+                .rocksdb_block_cache_hit_count
+                .load(Ordering::Relaxed),
+            rocksdb_block_read_count: self.rocksdb_block_read_count.load(Ordering::Relaxed),
+            rocksdb_block_read_byte: self.rocksdb_block_read_byte.load(Ordering::Relaxed),
+            rocksdb_block_read_duration: self.rocksdb_block_read_duration.load(Ordering::Relaxed),
+            get_snapshot_duration: self.get_snapshot_duration.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns a point-in-time snapshot of accumulated RPC counts/durations and error counts.
+    // go: client-go locate.RegionRequestRuntimeStats L1
+    pub fn rpc_stats(&self) -> RegionRequestRuntimeStatsSnapshot {
+        let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        RegionRequestRuntimeStatsSnapshot {
+            rpc_stats: g.rpc_stats.clone(),
+            err_stats: g.err_stats.clone(),
+            other_err_cnt: g.other_err_cnt,
+        }
+    }
+
+    /// Returns total accumulated lock-resolution wall time in nanoseconds.
+    // go: client-go txnsnapshot.KVSnapshot.GetResolveLockDetail L2
+    pub fn resolve_lock_time(&self) -> i64 {
+        self.resolve_lock_time.load(Ordering::Relaxed)
+    }
+
+    /// Returns a full point-in-time snapshot of all counters in this accumulator.
+    pub fn snapshot(&self) -> SnapshotRuntimeStatsSnapshot {
+        let (rpc_stats, backoff_times, backoff_sleep_ms) = {
+            let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                RegionRequestRuntimeStatsSnapshot {
+                    rpc_stats: g.rpc_stats.clone(),
+                    err_stats: g.err_stats.clone(),
+                    other_err_cnt: g.other_err_cnt,
+                },
+                g.backoff_times.clone(),
+                g.backoff_sleep_ms.clone(),
+            )
+        };
+        SnapshotRuntimeStatsSnapshot {
+            rpc_stats,
+            backoff_sleep_ms,
+            backoff_times,
+            scan_detail: self.scan_detail(),
+            time_detail: self.time_detail(),
+            resolve_lock_time: self.resolve_lock_time(),
         }
     }
 
@@ -491,8 +677,109 @@ impl SnapshotRuntimeStats {
         }
     }
 
-    /// Records TiKV `ExecDetailsV2` `TimeDetail` into `self` for snapshot `GetResponse` and
-    /// `BatchGetResponse` payloads, matching `client-go` `KVSnapshot.get`
+    /// Merges TiKV's `ScanDetailV2` into the atomic `ScanDetail` counters
+    /// (`client-go` `util.ScanDetail.MergeFromScanDetailV2`, `util/execdetails.go:520-533`).
+    // go: client-go util.ScanDetail.MergeFromScanDetailV2 L1
+    pub(crate) fn add_scan_detail_from_pb(&self, scan_detail: Option<&kvrpcpb::ScanDetailV2>) {
+        let Some(sd) = scan_detail else {
+            return;
+        };
+        if sd.total_versions != 0 {
+            self.total_keys
+                .fetch_add(u64_to_i64(sd.total_versions), Ordering::Relaxed);
+        }
+        if sd.processed_versions != 0 {
+            self.processed_keys
+                .fetch_add(u64_to_i64(sd.processed_versions), Ordering::Relaxed);
+        }
+        if sd.processed_versions_size != 0 {
+            self.processed_keys_size
+                .fetch_add(u64_to_i64(sd.processed_versions_size), Ordering::Relaxed);
+        }
+        if sd.rocksdb_delete_skipped_count != 0 {
+            self.rocksdb_delete_skipped_count
+                .fetch_add(sd.rocksdb_delete_skipped_count, Ordering::Relaxed);
+        }
+        if sd.rocksdb_key_skipped_count != 0 {
+            self.rocksdb_key_skipped_count
+                .fetch_add(sd.rocksdb_key_skipped_count, Ordering::Relaxed);
+        }
+        if sd.rocksdb_block_cache_hit_count != 0 {
+            self.rocksdb_block_cache_hit_count
+                .fetch_add(sd.rocksdb_block_cache_hit_count, Ordering::Relaxed);
+        }
+        if sd.rocksdb_block_read_count != 0 {
+            self.rocksdb_block_read_count
+                .fetch_add(sd.rocksdb_block_read_count, Ordering::Relaxed);
+        }
+        if sd.rocksdb_block_read_byte != 0 {
+            self.rocksdb_block_read_byte
+                .fetch_add(sd.rocksdb_block_read_byte, Ordering::Relaxed);
+        }
+        if sd.rocksdb_block_read_nanos != 0 {
+            self.rocksdb_block_read_duration
+                .fetch_add(u64_to_i64(sd.rocksdb_block_read_nanos), Ordering::Relaxed);
+        }
+        if sd.get_snapshot_nanos != 0 {
+            self.get_snapshot_duration
+                .fetch_add(u64_to_i64(sd.get_snapshot_nanos), Ordering::Relaxed);
+        }
+    }
+
+    /// Records one RPC attempt's command type and wall duration
+    /// (`client-go` `RegionRequestRuntimeStats.RecordRPCRuntimeStats`,
+    /// `internal/locate/region_request.go:159-172`).
+    // go: client-go locate.RegionRequestRuntimeStats.RecordRPCRuntimeStats L1
+    pub(crate) fn record_rpc(&self, cmd: &'static str, duration: Duration) {
+        let nanos = duration_to_nanos_i64(duration);
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        for stat in &mut g.rpc_stats {
+            if stat.cmd == cmd {
+                stat.count = stat.count.saturating_add(1);
+                stat.consume_nanos = stat.consume_nanos.saturating_add(nanos);
+                return;
+            }
+        }
+        g.rpc_stats.push(RpcRuntimeStatSnapshot {
+            cmd,
+            count: 1,
+            consume_nanos: nanos,
+        });
+    }
+
+    /// Records an RPC or region error label, matching `client-go`
+    /// `RequestErrorStats.RecordRPCErrorStats` (`internal/locate/region_request.go:190-201`):
+    /// checks `err_stats.len() < 16` first, so once 16 distinct keys are recorded every
+    /// subsequent error (including already-recorded keys) increments `other_err_cnt`.
+    // go: client-go locate.RequestErrorStats.RecordRPCErrorStats L1
+    pub(crate) fn record_rpc_error(&self, err_label: &str) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.err_stats.len() < 16 {
+            *g.err_stats.entry(err_label.to_owned()).or_insert(0) += 1;
+        } else {
+            g.other_err_cnt += 1;
+        }
+    }
+
+    /// Records one backoff step of kind `kind` and sleep duration `sleep_ms`
+    /// (`client-go` `KVSnapshot.recordBackoffInfo`, `txnkv/txnsnapshot/snapshot.go:1204-1227`).
+    // go: client-go txnsnapshot.KVSnapshot.recordBackoffInfo L2
+    pub(crate) fn record_backoff(&self, kind: &'static str, sleep_ms: u64) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g.backoff_times.entry(kind).or_insert(0) += 1;
+        *g.backoff_sleep_ms.entry(kind).or_insert(0) += sleep_ms;
+    }
+
+    /// Adds lock-resolution wall time (`client-go` `LockResolver.resolveLocks`,
+    /// `txnkv/txnlock/lock_resolver.go:515`).
+    // go: client-go txnlock.LockResolver.resolveLocks L2
+    pub(crate) fn add_resolve_lock_time(&self, elapsed: Duration) {
+        self.resolve_lock_time
+            .fetch_add(duration_to_nanos_i64(elapsed), Ordering::Relaxed);
+    }
+
+    /// Records TiKV `ExecDetailsV2` `TimeDetail` and `ScanDetail` into `self` for snapshot
+    /// `GetResponse` and `BatchGetResponse` payloads, matching `client-go` `KVSnapshot.get`
     /// (`txnkv/txnsnapshot/snapshot.go:858-885`), `collectBatchGetResponseData`
     /// (`txnkv/txnsnapshot/snapshot.go:404-450, 656-667`), and `KVSnapshot.mergeExecDetail`
     /// (`txnkv/txnsnapshot/snapshot.go:938-946`).
@@ -502,13 +789,40 @@ impl SnapshotRuntimeStats {
     /// - `BatchGetResponse`: recorded whenever `region_error` is absent and no non-lock `KeyError`
     ///   is present on the response or any returned pair.
     /// - Other KV responses are ignored.
-    // go: client-go txnsnapshot.KVSnapshot.mergeExecDetail L2
+    // go: client-go txnsnapshot.KVSnapshot.mergeExecDetail L1
     pub(crate) fn record_response(&self, resp: &dyn Any) {
         if let Some((details, _)) = snapshot_read_details(resp) {
+            self.add_scan_detail_from_pb(details.scan_detail_v2.as_ref());
             self.add_time_detail_from_pb(
                 details.time_detail_v2.as_ref(),
                 details.time_detail.as_ref(),
             );
+        }
+    }
+}
+
+/// RAII guard mirroring `client-go` `ClientHelper.ResolveLocksWithOpts` (`client_helper.go:80-84`)
+/// and `LockResolver.resolveLocks` (`lock_resolver.go:515`), recording both `ResolveLock` RPC
+/// stats and `ResolveLockDetail.ResolveLockTime` on completion or error.
+// go: client-go txnsnapshot.ClientHelper.ResolveLocksWithOpts L2
+pub(crate) struct ResolveLockStatsGuard {
+    inner: Option<(Arc<SnapshotRuntimeStats>, Instant)>,
+}
+
+impl ResolveLockStatsGuard {
+    pub(crate) fn start(stats: Option<Arc<SnapshotRuntimeStats>>) -> Self {
+        Self {
+            inner: stats.map(|s| (s, Instant::now())),
+        }
+    }
+}
+
+impl Drop for ResolveLockStatsGuard {
+    fn drop(&mut self) {
+        if let Some((stats, start)) = self.inner.take() {
+            let elapsed = start.elapsed();
+            stats.record_rpc("ResolveLock", elapsed);
+            stats.add_resolve_lock_time(elapsed);
         }
     }
 }
@@ -1002,5 +1316,132 @@ mod tests {
             captured,
             Some(("*tikvpb.BatchCommandsResponse_Response_Coprocessor", 4))
         );
+    }
+
+    #[test]
+    fn test_snapshot_runtime_stats_scan_rpc_errors_backoff_and_resolve_lock() {
+        let stats = Arc::new(SnapshotRuntimeStats::new());
+
+        // ScanDetailV2 accumulation from GetResponse and BatchGetResponse.
+        let get_resp = kvrpcpb::GetResponse {
+            value: b"hello".to_vec(),
+            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                    processed_versions: 1,
+                    processed_versions_size: 41,
+                    total_versions: 2,
+                    rocksdb_delete_skipped_count: 3,
+                    rocksdb_key_skipped_count: 4,
+                    rocksdb_block_cache_hit_count: 5,
+                    rocksdb_block_read_count: 6,
+                    rocksdb_block_read_byte: 4096,
+                    rocksdb_block_read_nanos: 700,
+                    get_snapshot_nanos: 15_700,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stats.record_response(&get_resp);
+
+        let bg_resp = kvrpcpb::BatchGetResponse {
+            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                    processed_versions: 2,
+                    processed_versions_size: 82,
+                    total_versions: 3,
+                    rocksdb_block_cache_hit_count: 4,
+                    get_snapshot_nanos: 5_200,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stats.record_response(&bg_resp);
+
+        // Region error response must NOT touch scan_detail.
+        let get_region_err = kvrpcpb::GetResponse {
+            region_error: Some(errorpb::Error {
+                not_leader: Some(errorpb::NotLeader::default()),
+                ..Default::default()
+            }),
+            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                    processed_versions: 99,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stats.record_response(&get_region_err);
+        assert!(extract_region_error(&get_region_err).is_some());
+
+        assert_eq!(
+            stats.scan_detail(),
+            ScanDetailSnapshot {
+                total_keys: 5,
+                processed_keys: 3,
+                processed_keys_size: 123,
+                rocksdb_delete_skipped_count: 3,
+                rocksdb_key_skipped_count: 4,
+                rocksdb_block_cache_hit_count: 9,
+                rocksdb_block_read_count: 6,
+                rocksdb_block_read_byte: 4096,
+                rocksdb_block_read_duration: 700,
+                get_snapshot_duration: 20_900,
+            }
+        );
+
+        // RPC stats aggregation by cmd order.
+        stats.record_rpc("Get", Duration::from_micros(100));
+        stats.record_rpc("BatchGet", Duration::from_micros(250));
+        stats.record_rpc("Get", Duration::from_micros(50));
+        stats.record_backoff("regionMiss", 2);
+        stats.record_backoff("regionMiss", 4);
+        stats.record_backoff("txnLockFast", 1);
+
+        // Error stats check len < 16 first (client-go region_request.go:195-200):
+        // before reaching 16 distinct keys, duplicate labels increment their own counter;
+        // once 16 distinct keys are present, EVERY subsequent error (including existing keys)
+        // increments other_err_cnt.
+        stats.record_rpc_error("err_00");
+        for i in 0..16 {
+            stats.record_rpc_error(&format!("err_{i:02}"));
+        }
+        // Now len == 16: both an existing label ("err_00") and new labels go to other_err_cnt.
+        stats.record_rpc_error("err_00");
+        stats.record_rpc_error("err_overflow_1");
+        stats.record_rpc_error("err_overflow_2");
+
+        // ResolveLock guard records both ResolveLock RPC and resolve_lock_time.
+        {
+            let _guard = ResolveLockStatsGuard::start(Some(Arc::clone(&stats)));
+            std::thread::sleep(Duration::from_micros(50));
+        }
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.rpc_stats.rpc_stats.len(), 3);
+        assert_eq!(snap.rpc_stats.rpc_stats[0].cmd, "Get");
+        assert_eq!(snap.rpc_stats.rpc_stats[0].count, 2);
+        assert_eq!(snap.rpc_stats.rpc_stats[0].consume_nanos, 150_000);
+        assert_eq!(snap.rpc_stats.rpc_stats[1].cmd, "BatchGet");
+        assert_eq!(snap.rpc_stats.rpc_stats[1].count, 1);
+        assert_eq!(snap.rpc_stats.rpc_stats[1].consume_nanos, 250_000);
+        assert_eq!(snap.rpc_stats.rpc_stats[2].cmd, "ResolveLock");
+        assert_eq!(snap.rpc_stats.rpc_stats[2].count, 1);
+        assert!(snap.rpc_stats.rpc_stats[2].consume_nanos > 0);
+        assert!(snap.resolve_lock_time > 0);
+
+        assert_eq!(snap.rpc_stats.err_stats.len(), 16);
+        assert_eq!(snap.rpc_stats.err_stats.get("err_00"), Some(&2));
+        assert_eq!(snap.rpc_stats.other_err_cnt, 3);
+
+        assert_eq!(snap.backoff_times.get("regionMiss"), Some(&2));
+        assert_eq!(snap.backoff_sleep_ms.get("regionMiss"), Some(&6));
+        assert_eq!(snap.backoff_times.get("txnLockFast"), Some(&1));
+        assert_eq!(snap.backoff_sleep_ms.get("txnLockFast"), Some(&1));
     }
 }

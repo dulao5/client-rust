@@ -18,6 +18,17 @@ pub const DEFAULT_STORE_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 1000, 1
 pub const OPTIMISTIC_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
 pub const PESSIMISTIC_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 10);
 
+#[derive(Clone, Debug)]
+struct SnapshotStatsSink(Arc<crate::SnapshotRuntimeStats>);
+
+impl PartialEq for SnapshotStatsSink {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SnapshotStatsSink {}
+
 // go: pd/client retry.InitialBackoffer L3
 /// When a request is retried, we can backoff for some time to avoid saturating the network.
 ///
@@ -31,6 +42,7 @@ pub struct Backoff {
     current_delay_ms: u64,
     max_delay_ms: u64,
     txn_start_ts: Option<u64>,
+    stats_sink: Option<SnapshotStatsSink>,
 }
 
 /// Computed delay and `client-go` `"backoff"` debug log metadata for one backoff step.
@@ -194,6 +206,25 @@ impl Backoff {
         }
     }
 
+    /// Attach an optional [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats) sink so every
+    /// completed backoff step records its count and sleep duration (`client-go`
+    /// `KVSnapshot.recordBackoffInfo`). Preserved across [`clone`](Clone::clone),
+    /// [`start`](Backoff::start), and [`fork`](Backoff::fork).
+    pub(crate) fn with_snapshot_runtime_stats(
+        mut self,
+        stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    ) -> Self {
+        self.stats_sink = stats.map(SnapshotStatsSink);
+        self
+    }
+
+    pub(crate) fn record_backoff_stat(&self, t: BackoffType, delay: Duration) {
+        if let Some(sink) = &self.stats_sink {
+            sink.0
+                .record_backoff(t.go_config(), delay.as_millis() as u64);
+        }
+    }
+
     /// Complete a reserved step: log `"backoff"`, record the error, observe metrics, sleep,
     /// record `ExecDetails` backoff accounting, and log `"retry later"`.
     pub(crate) async fn finish_step(&self, t: BackoffType, step: BackoffStep, err: &crate::Error) {
@@ -203,6 +234,7 @@ impl Backoff {
         let bo_guard = crate::util::exec_details::BackoffGuard::new(step.delay);
         tokio::time::sleep(step.delay).await;
         bo_guard.complete();
+        self.record_backoff_stat(t, step.delay);
         self.log_retry_later(t, err);
     }
 
@@ -497,6 +529,7 @@ impl Backoff {
             current_delay_ms: 0,
             max_delay_ms: 0,
             txn_start_ts: None,
+            stats_sink: None,
         }
     }
 
@@ -521,6 +554,7 @@ impl Backoff {
             current_delay_ms: 0,
             max_delay_ms: 0,
             txn_start_ts: None,
+            stats_sink: None,
         }
     }
 
@@ -542,6 +576,7 @@ impl Backoff {
             current_delay_ms: base_delay_ms,
             max_delay_ms,
             txn_start_ts: None,
+            stats_sink: None,
         }
     }
 
@@ -568,6 +603,7 @@ impl Backoff {
             current_delay_ms: base_delay_ms,
             max_delay_ms,
             txn_start_ts: None,
+            stats_sink: None,
         }
     }
 
@@ -594,6 +630,7 @@ impl Backoff {
             current_delay_ms: base_delay_ms,
             max_delay_ms,
             txn_start_ts: None,
+            stats_sink: None,
         }
     }
 
@@ -617,6 +654,7 @@ impl Backoff {
             current_delay_ms: base_delay_ms,
             max_delay_ms,
             txn_start_ts: None,
+            stats_sink: None,
         }
     }
 }

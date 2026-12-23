@@ -422,6 +422,8 @@ impl LockBackoff {
             sleep(wait.sleep).await;
             bo_guard.complete();
             self.backoff
+                .record_backoff_stat(BackoffType::TikvLockFast, wait.sleep);
+            self.backoff
                 .log_retry_later(BackoffType::TikvLockFast, &err);
         }
         if wait.refresh_ts {
