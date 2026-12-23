@@ -1688,10 +1688,13 @@ mod tests {
 
         // Initial dial to stalled peer must fail cleanly at the configured connect timeout (not hang).
         let start = tokio::time::Instant::now();
-        let err = diag
-            .connect_grpc_with_timeout(&stalled_addr, Duration::from_millis(200))
-            .await
-            .expect_err("stalled handshake must time out");
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            diag.connect_grpc_with_timeout(&stalled_addr, Duration::from_millis(200)),
+        )
+        .await
+        .expect("initial stalled dial must not hang past 3s")
+        .expect_err("stalled handshake must time out");
         let elapsed = start.elapsed();
         assert!(
             elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
