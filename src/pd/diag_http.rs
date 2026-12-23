@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -291,23 +291,13 @@ impl DiagHttpClient {
             .to_owned();
         let default_port = if tls_config.is_some() { 443 } else { 80 };
         let port = uri.port_u16().unwrap_or(default_port);
-        let authority = if connect_host.contains(':') {
-            format!("[{connect_host}]:{port}")
-        } else {
-            format!("{connect_host}:{port}")
-        };
         let path_and_query = req.uri().to_string();
         let url = format_request_url(uri, &path_and_query);
 
         tokio::time::timeout(timeout, async {
-            let stream = TcpStream::connect((connect_host.as_str(), port))
+            let stream = connect_tcp_go(&connect_host, port)
                 .await
-                .map_err(|e| {
-                    Error::PdClientError(format!(
-                        "Get \"{url}\": {}",
-                        go_dial_tcp_error(&authority, &e)
-                    ))
-                })?;
+                .map_err(|e| Error::PdClientError(format!("Get \"{url}\": {e}")))?;
             let _ = stream.set_nodelay(true);
             let local_addr = stream.local_addr().ok();
             let remote_addr = stream.peer_addr().ok();
@@ -538,18 +528,13 @@ async fn execute_on_conn(
     })?;
     let status = resp.status();
     let peer_close = response_requests_close(resp.headers());
-    // Diagnostic responses (e.g. `/pd/api/v1/regions` on large clusters) can exceed 16 MiB, so do
-    // not impose `PdHttpClient`'s 16 MiB cap; callers bound duration with `timeout`.
+    // Go `io.ReadAll(resp.Body)` runs after `http.Client.Do` returns, so body-read failures are
+    // bare (`unexpected EOF`, `read tcp ...: read: connection reset by peer`) without `Get "<url>": `.
     let body = Vec::from(
         resp.into_body()
             .collect()
             .await
-            .map_err(|e| {
-                Error::PdClientError(format!(
-                    "Get \"{url}\": {}",
-                    go_hyper_error(&e, local, remote, true)
-                ))
-            })?
+            .map_err(|e| Error::PdClientError(go_hyper_error(&e, local, remote, true)))?
             .to_bytes(),
     );
     conn.last_used = tokio::time::Instant::now();
@@ -655,17 +640,25 @@ fn go_dns_lookup_error(host_port: &str, io_err: &std::io::Error) -> Option<Strin
 fn go_syscall_errno_text(io_err: &std::io::Error) -> String {
     use std::io::ErrorKind;
 
-    let (ehostunreach, enetunreach, ehostdown, etimedout) = if cfg!(target_os = "linux") {
-        (113, 101, 112, 110)
+    if cfg!(target_os = "linux") {
+        match io_err.raw_os_error() {
+            Some(99) => return "cannot assign requested address".to_owned(),
+            Some(101) => return "network is unreachable".to_owned(),
+            Some(110) => return "connection timed out".to_owned(),
+            Some(112) => return "host is down".to_owned(),
+            Some(113) => return "no route to host".to_owned(),
+            _ => {}
+        }
     } else {
-        (65, 51, 64, 60)
-    };
-    match io_err.raw_os_error() {
-        Some(c) if c == ehostunreach => return "no route to host".to_owned(),
-        Some(c) if c == enetunreach => return "network is unreachable".to_owned(),
-        Some(c) if c == ehostdown => return "host is down".to_owned(),
-        Some(c) if c == etimedout => return "connection timed out".to_owned(),
-        _ => {}
+        // Darwin / BSD ($GOROOT/src/syscall/zerrors_darwin_arm64.go).
+        match io_err.raw_os_error() {
+            Some(49) => return "can't assign requested address".to_owned(),
+            Some(51) => return "network is unreachable".to_owned(),
+            Some(60) => return "operation timed out".to_owned(),
+            Some(64) => return "host is down".to_owned(),
+            Some(65) => return "no route to host".to_owned(),
+            _ => {}
+        }
     }
     match io_err.kind() {
         ErrorKind::ConnectionRefused => "connection refused".to_owned(),
@@ -673,11 +666,16 @@ fn go_syscall_errno_text(io_err: &std::io::Error) -> String {
         ErrorKind::ConnectionAborted => "software caused connection abort".to_owned(),
         ErrorKind::BrokenPipe => "broken pipe".to_owned(),
         ErrorKind::AddrInUse => "address already in use".to_owned(),
-        ErrorKind::AddrNotAvailable => "cannot assign requested address".to_owned(),
+        ErrorKind::AddrNotAvailable => {
+            if cfg!(target_os = "linux") {
+                "cannot assign requested address".to_owned()
+            } else {
+                "can't assign requested address".to_owned()
+            }
+        }
         ErrorKind::PermissionDenied => "permission denied".to_owned(),
         ErrorKind::HostUnreachable => "no route to host".to_owned(),
         ErrorKind::NetworkUnreachable => "network is unreachable".to_owned(),
-        ErrorKind::TimedOut => "i/o timeout".to_owned(),
         _ => {
             let msg = io_err.to_string();
             msg.split_once(" (os error ")
@@ -693,13 +691,48 @@ fn go_dial_tcp_error(authority: &str, io_err: &std::io::Error) -> String {
     if let Some(dns) = go_dns_lookup_error(authority, io_err) {
         return dns;
     }
-    if io_err.kind() == std::io::ErrorKind::TimedOut {
+    if io_err.kind() == std::io::ErrorKind::TimedOut && io_err.raw_os_error().is_none() {
         return format!("dial tcp {authority}: i/o timeout");
     }
     format!(
         "dial tcp {authority}: connect: {}",
         go_syscall_errno_text(io_err)
     )
+}
+
+async fn connect_tcp_go(host: &str, port: u16) -> std::result::Result<TcpStream, String> {
+    let bare_host = host.trim_matches(['[', ']']);
+    let authority = if bare_host.contains(':') {
+        format!("[{bare_host}]:{port}")
+    } else {
+        format!("{bare_host}:{port}")
+    };
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        let sock_addr = SocketAddr::new(ip, port);
+        return TcpStream::connect(sock_addr)
+            .await
+            .map_err(|e| go_dial_tcp_error(&sock_addr.to_string(), &e));
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|e| go_dial_tcp_error(&authority, &e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("dial tcp: lookup {bare_host}: no such host"));
+    }
+    let mut first_err: Option<(SocketAddr, std::io::Error)> = None;
+    for sock_addr in addrs {
+        match TcpStream::connect(sock_addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some((sock_addr, e));
+                }
+            }
+        }
+    }
+    let (failed_addr, err) = first_err.expect("addrs is non-empty");
+    Err(go_dial_tcp_error(&failed_addr.to_string(), &err))
 }
 
 fn go_tcp_op_error(
@@ -1392,9 +1425,11 @@ mod tests {
         let client = DiagHttpClient::new();
         let sec = SecurityManager::default();
 
-        // 1. Closed port -> Go `Get "<url>": dial tcp <addr>: connect: connection refused`.
+        // 1. Closed port (IP literal & hostname `localhost`) -> Go resolved-IP `Get "<url>": dial tcp <ip>:<port>: connect: connection refused`.
         let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = dead_ln.local_addr().unwrap().to_string();
+        let dead_sock = dead_ln.local_addr().unwrap();
+        let dead_addr = dead_sock.to_string();
+        let dead_port = dead_sock.port();
         drop(dead_ln);
         let err = client
             .http_get_node(
@@ -1412,7 +1447,35 @@ mod tests {
         };
         assert_eq!(
             msg,
-            format!("Get \"http://{dead_addr}/config\": dial tcp {dead_addr}: connect: connection refused")
+            format!(
+                "Get \"http://{dead_addr}/config\": dial tcp {dead_addr}: connect: connection refused"
+            )
+        );
+
+        let expected_localhost = tokio::net::lookup_host(("localhost", dead_port))
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let err = client
+            .http_get_node(
+                &format!("localhost:{dead_port}"),
+                "/config",
+                &[],
+                None,
+                &sec,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        let Error::PdClientError(msg) = err else {
+            panic!("expected PdClientError, got {err:?}");
+        };
+        assert_eq!(
+            msg,
+            format!(
+                "Get \"http://localhost:{dead_port}/config\": dial tcp {expected_localhost}: connect: connection refused"
+            )
         );
 
         // 2. Unresolvable DNS -> Go `Get "<url>": dial tcp: lookup <host>: no such host`.
@@ -1461,7 +1524,7 @@ mod tests {
         };
         assert_eq!(msg, format!("Get \"http://{fin_addr}/config\": EOF"));
 
-        // 4. Truncated body -> Go `Get "<url>": unexpected EOF`.
+        // 4. Truncated body -> bare `unexpected EOF` (Go `io.ReadAll(resp.Body)` runs after `http.Client.Do`).
         let trunc_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let trunc_addr = trunc_ln.local_addr().unwrap().to_string();
         let trunc_srv = tokio::spawn(async move {
@@ -1487,10 +1550,7 @@ mod tests {
         let Error::PdClientError(msg) = err else {
             panic!("expected PdClientError, got {err:?}");
         };
-        assert_eq!(
-            msg,
-            format!("Get \"http://{trunc_addr}/config\": unexpected EOF")
-        );
+        assert_eq!(msg, "unexpected EOF");
 
         // 5. TCP RST -> Go `Get "<url>": read tcp <local>-><remote>: read: connection reset by peer`.
         let rst_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
