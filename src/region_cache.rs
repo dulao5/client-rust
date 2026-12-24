@@ -336,11 +336,17 @@ impl CachedRegion {
 
 /// Immutable wait-free read snapshot of [`RegionCacheMap`].
 ///
-/// Built lazily after [`REGION_SNAP_BUILD_THRESHOLD`] slow-path reads without a write and cleared
-/// atomically while holding the authoritative `region_cache` write lock. All entries share the
-/// exact same `Arc<CachedRegion>` instances stored in `RegionCacheMap` so TTL slides,
+/// Kept alive across writes so unchanged regions continue serving wait-free hits while removed or
+/// superseded entries (marked `CachedRegion::invalidated`) and gap misses under a dirty generation
+/// (`snap.gen != region_write_gen`) fall back to the authoritative `region_cache`. Published
+/// asynchronously off the read path by a coalesced background task that drains `pending_deltas` in
+/// O(1) under `region_cache.write()` and applies them off-lock on `spawn_blocking` (discarding the
+/// snapshot to force a full rebuild if a background build ever fails). All entries share the exact
+/// same `Arc<CachedRegion>` instances stored in `RegionCacheMap` so TTL slides,
 /// `need_expire_after_ttl`, and `invalidated` flags are observed consistently.
 struct RegionReadSnap {
+    /// `region_write_gen` captured when this snapshot's entries/deltas were extracted.
+    gen: u64,
     /// Disjoint regions sorted ascending by `start_key_bytes()`.
     sorted_regions: Box<[Arc<CachedRegion>]>,
     /// `RegionVerId -> Arc<CachedRegion>`.
@@ -359,7 +365,7 @@ enum SnapDelta {
 }
 
 impl RegionReadSnap {
-    fn from_sorted_regions(sorted_regions: Vec<Arc<CachedRegion>>) -> Self {
+    fn from_sorted_regions(sorted_regions: Vec<Arc<CachedRegion>>, gen: u64) -> Self {
         let len = sorted_regions.len();
         let mut ver_id_to_region = HashMap::with_capacity(len);
         let mut id_to_region = HashMap::with_capacity(len);
@@ -375,6 +381,7 @@ impl RegionReadSnap {
             }
         }
         Self {
+            gen,
             sorted_regions: deduped.into_boxed_slice(),
             ver_id_to_region,
             id_to_region,
@@ -382,9 +389,10 @@ impl RegionReadSnap {
     }
 
     /// Applies an ordered delta log onto `base` completely outside any lock.
-    fn apply_deltas(base: &Self, deltas: Vec<SnapDelta>) -> Self {
+    fn apply_deltas(base: &Self, deltas: Vec<SnapDelta>, gen: u64) -> Self {
         if deltas.is_empty() {
             return Self {
+                gen,
                 sorted_regions: base.sorted_regions.clone(),
                 ver_id_to_region: base.ver_id_to_region.clone(),
                 id_to_region: base.id_to_region.clone(),
@@ -457,6 +465,7 @@ impl RegionReadSnap {
         }
 
         Self {
+            gen,
             sorted_regions: merged.into_boxed_slice(),
             ver_id_to_region,
             id_to_region,
@@ -826,13 +835,14 @@ struct RegionCacheCore {
     region_cache: RwLock<RegionCacheMap>,
     /// Wait-free immutable read snapshot of `region_cache`. Kept alive across writes so unchanged
     /// regions remain wait-free while removed/superseded entries (marked `CachedRegion::invalidated`)
-    /// and new gap entries (detected via `region_snap_gen != region_write_gen`) fall back to
+    /// and new gap entries (detected via `snap.gen != region_write_gen`) fall back to
     /// `region_cache.read()`. Refreshed asynchronously off the read path via an O(1) delta-log
     /// drain so neither readers nor writers ever wait on an O(N) lock hold.
     region_read_snap: ArcSwapOption<RegionReadSnap>,
     region_write_gen: AtomicU64,
-    region_snap_gen: AtomicU64,
     region_snap_rebuilding: AtomicBool,
+    #[cfg(test)]
+    fail_next_snap_build: AtomicBool,
     /// Singleflight map for concurrent `get_region_by_id` cache misses (kept outside the read
     /// snapshot so miss deduplication never invalidates hot-path readers).
     on_my_way_id: Mutex<HashMap<RegionId, Arc<Notify>>>,
@@ -865,9 +875,17 @@ impl RegionCacheCore {
     }
 
     #[inline]
+    fn is_snap_dirty(&self, snap: &RegionReadSnap) -> bool {
+        snap.gen != self.region_write_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
     fn is_region_snap_dirty(&self) -> bool {
-        self.region_snap_gen.load(Ordering::Acquire)
-            != self.region_write_gen.load(Ordering::Acquire)
+        let write_gen = self.region_write_gen.load(Ordering::Acquire);
+        match self.region_read_snap.load().as_deref() {
+            Some(snap) => snap.gen != write_gen,
+            None => write_gen != 0,
+        }
     }
 
     /// Schedules a coalesced background snapshot publisher off the read hot path.
@@ -910,6 +928,7 @@ impl RegionCacheCore {
         let weak = Arc::downgrade(core);
         let mut control_rx = core.bg_control_tx.subscribe();
         handle.spawn(async move {
+            let mut last_build_failed = false;
             loop {
                 // Determine sleep duration without retaining a strong `Arc<RegionCacheCore>` across
                 // `.await`, so `drop(RegionCache)` releases `RegionCacheCore` immediately.
@@ -921,12 +940,13 @@ impl RegionCacheCore {
                         core.region_snap_rebuilding.store(false, Ordering::Release);
                         return;
                     }
-                    if core.region_read_snap.load().is_some() {
+                    if last_build_failed || core.region_read_snap.load().is_some() {
                         REGION_SNAP_COALESCE_INTERVAL
                     } else {
                         REGION_SNAP_INITIAL_COALESCE
                     }
                 };
+                last_build_failed = false;
                 tokio::select! {
                     biased;
                     changed = control_rx.changed() => {
@@ -1025,46 +1045,82 @@ impl RegionCacheCore {
                     }
                 };
 
-                let published = match work {
+                #[cfg(test)]
+                let inject_panic = weak
+                    .upgrade()
+                    .is_some_and(|core| core.fail_next_snap_build.swap(false, Ordering::AcqRel));
+
+                let build_res = match work {
                     BuildWork::Nothing => break,
                     BuildWork::Delta {
                         base_snap,
                         deltas,
                         captured_gen,
                     } => {
-                        let built = tokio::task::spawn_blocking(move || {
-                            Arc::new(RegionReadSnap::apply_deltas(&base_snap, deltas))
+                        tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            if inject_panic {
+                                panic!("injected region snapshot build failure");
+                            }
+                            Arc::new(RegionReadSnap::apply_deltas(
+                                &base_snap,
+                                deltas,
+                                captured_gen,
+                            ))
                         })
-                        .await;
-                        built.ok().map(|snap| (snap, captured_gen))
+                        .await
                     }
                     BuildWork::Initial {
                         collected,
                         tail_deltas,
                         captured_gen,
                     } => {
-                        let built = tokio::task::spawn_blocking(move || {
-                            let base = RegionReadSnap::from_sorted_regions(collected);
+                        tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            if inject_panic {
+                                panic!("injected region snapshot build failure");
+                            }
+                            let base = RegionReadSnap::from_sorted_regions(collected, captured_gen);
                             if tail_deltas.is_empty() {
                                 Arc::new(base)
                             } else {
-                                Arc::new(RegionReadSnap::apply_deltas(&base, tail_deltas))
+                                Arc::new(RegionReadSnap::apply_deltas(
+                                    &base,
+                                    tail_deltas,
+                                    captured_gen,
+                                ))
                             }
                         })
-                        .await;
-                        built.ok().map(|snap| (snap, captured_gen))
+                        .await
                     }
                 };
 
                 let Some(core) = weak.upgrade() else {
                     return;
                 };
-                if let Some((snap, captured_gen)) = published {
-                    core.region_read_snap.store(Some(snap));
-                    core.region_snap_gen.store(captured_gen, Ordering::Release);
-                }
-                if !core.is_region_snap_dirty() {
-                    break;
+                match build_res {
+                    Ok(snap) => {
+                        core.region_read_snap.store(Some(snap));
+                        if !core.is_region_snap_dirty() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        // Drop the snapshot so future delta passes can never apply onto a base
+                        // missing the already-drained delta log; the next pass performs a full
+                        // `BuildWork::Initial` rebuild from `region_cache`.
+                        core.region_read_snap.store(None);
+                        {
+                            let mut guard = core.region_cache.write().await;
+                            guard.track_deltas = false;
+                            guard.pending_deltas.clear();
+                        }
+                        if err.is_cancelled() || control_rx.borrow().stopped {
+                            core.region_snap_rebuilding.store(false, Ordering::Release);
+                            return;
+                        }
+                        last_build_failed = true;
+                    }
                 }
             }
             if let Some(core) = weak.upgrade() {
@@ -1569,8 +1625,9 @@ impl<C: RetryClientTrait + 'static> RegionCache<C> {
                 region_cache: RwLock::new(RegionCacheMap::new()),
                 region_read_snap: ArcSwapOption::from(None),
                 region_write_gen: AtomicU64::new(0),
-                region_snap_gen: AtomicU64::new(0),
                 region_snap_rebuilding: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_next_snap_build: AtomicBool::new(false),
                 on_my_way_id: Mutex::new(HashMap::new()),
                 store_cache: RwLock::new(HashMap::new()),
                 store_read_snap: ArcSwap::from_pointee(HashMap::new()),
@@ -1846,7 +1903,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                         // Entry was invalidated/replaced concurrently; re-check authoritative map.
                     }
                     None => {
-                        need_slow_path = self.core.is_region_snap_dirty();
+                        need_slow_path = self.core.is_snap_dirty(snap);
                     }
                 }
             }
@@ -1896,7 +1953,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                     }
                     Some(_) => {}
                     None => {
-                        need_slow_path = self.core.is_region_snap_dirty();
+                        need_slow_path = self.core.is_snap_dirty(snap);
                     }
                 }
             }
@@ -1951,7 +2008,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                             .then(|| entry.region.clone());
                     }
                     Some(_) => {}
-                    None if !self.core.is_region_snap_dirty() => return None,
+                    None if !self.core.is_snap_dirty(snap) => return None,
                     None => {}
                 }
             }
@@ -1983,7 +2040,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                         }
                         Some(_) => {}
                         None => {
-                            need_slow_path = self.core.is_region_snap_dirty();
+                            need_slow_path = self.core.is_snap_dirty(snap);
                         }
                     }
                 }
@@ -2462,7 +2519,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                             slow = false;
                         }
                         Some(_) => {}
-                        None if !self.core.is_region_snap_dirty() => return,
+                        None if !self.core.is_snap_dirty(snap) => return,
                         None => {}
                     }
                 }
@@ -2563,7 +2620,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                         .then(|| entry.region.clone());
                     }
                     Some(_) => {}
-                    None if !self.core.is_region_snap_dirty() => return None,
+                    None if !self.core.is_snap_dirty(snap) => return None,
                     None => {}
                 }
             }
@@ -2623,7 +2680,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                         break;
                     }
                     if !entry.region.contains_bytes(last_start_key) {
-                        if self.core.is_region_snap_dirty() {
+                        if self.core.is_snap_dirty(snap) {
                             saw_stale = true;
                         }
                         break;
@@ -2635,7 +2692,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                     }
                 }
                 if !saw_stale
-                    && (!self.core.is_region_snap_dirty()
+                    && (!self.core.is_snap_dirty(snap)
                         || regions.len() >= limit
                         || last_start_key.is_empty()
                         || (!end_key.is_empty() && last_start_key >= end_key))
@@ -7906,6 +7963,129 @@ mod test {
                 .ver_id(),
             r_new.ver_id()
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_build_failure_discards_snapshot_and_recovers_with_full_rebuild() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = Arc::new(RegionCache::new(pd));
+
+        let make_region = |id: u64, ver: u64, start: Vec<u8>, end: Vec<u8>, leader_store: u64| {
+            let region = metapb::Region {
+                id,
+                start_key: start,
+                end_key: end,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: ver,
+                }),
+                peers: vec![
+                    metapb::Peer {
+                        id: 1,
+                        store_id: 1,
+                        ..Default::default()
+                    },
+                    metapb::Peer {
+                        id: 2,
+                        store_id: 2,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let leader = metapb::Peer {
+                id: leader_store,
+                store_id: leader_store,
+                ..Default::default()
+            };
+            RegionWithLeader::new(region, Some(leader))
+        };
+
+        let wait_converged = |cache: Arc<RegionCache<MockRetryClient>>| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if cache.core.region_read_snap.load().is_some()
+                    && !cache.core.is_region_snap_dirty()
+                    && !cache.core.fail_next_snap_build.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("region_read_snap did not converge after injected build failure");
+        };
+
+        // 1. Seed initial regions and wait for the initial clean snapshot.
+        let r1 = make_region(1, 1, b"a".to_vec(), b"m".to_vec(), 1);
+        let r2 = make_region(2, 1, b"m".to_vec(), b"t".to_vec(), 1);
+        cache.add_region(r1.clone()).await;
+        cache.add_region(r2.clone()).await;
+        wait_converged(Arc::clone(&cache)).await;
+
+        // 2. Inject a panic into the next background delta-apply build AFTER deltas are drained.
+        cache
+            .core
+            .fail_next_snap_build
+            .store(true, Ordering::Release);
+        let r3 = make_region(3, 1, b"t".to_vec(), b"x".to_vec(), 2);
+        cache.add_region(r3.clone()).await;
+        let new_leader = metapb::Peer {
+            id: 2,
+            store_id: 2,
+            ..Default::default()
+        };
+        cache
+            .update_leader(r1.ver_id(), new_leader.clone())
+            .await
+            .unwrap();
+
+        // 3. Wait for the failed delta pass to discard the snapshot and recover via a full rebuild.
+        wait_converged(Arc::clone(&cache)).await;
+        {
+            let snap_guard = cache.core.region_read_snap.load();
+            let snap = snap_guard.as_ref().expect("recovered snapshot must exist");
+            assert_eq!(
+                snap.gen,
+                cache.core.region_write_gen.load(Ordering::Acquire)
+            );
+
+            let snap_r1 = snap
+                .find_by_key(b"b")
+                .expect("r1 must be in recovered snap");
+            assert!(!snap_r1.is_invalidated());
+            assert_eq!(
+                snap_r1.region.leader.as_ref().unwrap().store_id,
+                2,
+                "leader update drained by failed delta pass must be restored by full rebuild"
+            );
+
+            let snap_r2 = snap
+                .find_by_key(b"n")
+                .expect("r2 must be in recovered snap");
+            assert!(!snap_r2.is_invalidated());
+
+            let snap_r3 = snap
+                .find_by_key(b"u")
+                .expect("r3 must be in recovered snap");
+            assert!(!snap_r3.is_invalidated());
+            assert_eq!(snap_r3.region.ver_id(), r3.ver_id());
+        }
+
+        // 4. Subsequent steady-state delta builds continue working cleanly on top of the recovered snapshot.
+        let r4 = make_region(4, 1, b"x".to_vec(), b"z".to_vec(), 1);
+        cache.add_region(r4.clone()).await;
+        wait_converged(Arc::clone(&cache)).await;
+        {
+            let snap_guard = cache.core.region_read_snap.load();
+            let snap = snap_guard.as_ref().unwrap();
+            assert!(!cache.core.is_snap_dirty(snap));
+            assert_eq!(snap.sorted_regions.len(), 4);
+            assert!(snap.find_by_key(b"u").is_some_and(|e| !e.is_invalidated()));
+            assert!(snap.find_by_key(b"y").is_some_and(|e| !e.is_invalidated()));
+        }
     }
 
     #[test]
