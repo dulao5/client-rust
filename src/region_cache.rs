@@ -6,12 +6,15 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use log::debug;
@@ -217,6 +220,9 @@ struct CachedRegion {
     ttl_ms: AtomicI64,
     /// Synchronization flags matching `client-go` `Region.syncFlags` (`needExpireAfterTTL`).
     sync_flags: AtomicU32,
+    /// Set to `true` when this entry is removed or superseded in `RegionCacheMap`, so any
+    /// in-flight lock-free read snapshot observer immediately falls back to the authoritative map.
+    invalidated: AtomicBool,
     /// Snapshots of `(store_id, track, store_epoch)` captured when inserted into cache.
     store_tracks: Vec<(StoreId, Arc<StoreTrack>, u32)>,
 }
@@ -259,8 +265,35 @@ impl CachedRegion {
             region,
             ttl_ms: AtomicI64::new(ttl_ms),
             sync_flags: AtomicU32::new(initial_flags),
+            invalidated: AtomicBool::new(false),
             store_tracks,
         }
+    }
+
+    fn mark_invalidated(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+
+    fn clone_with_updated_region(
+        &self,
+        region: RegionWithLeader,
+        extra_store: Option<(StoreId, &StoreTracksMap)>,
+    ) -> Self {
+        let mut updated = Self {
+            region,
+            ttl_ms: AtomicI64::new(self.ttl_ms.load(Ordering::Acquire)),
+            sync_flags: AtomicU32::new(self.sync_flags.load(Ordering::Acquire)),
+            invalidated: AtomicBool::new(false),
+            store_tracks: self.store_tracks.clone(),
+        };
+        if let Some((store_id, store_tracks_map)) = extra_store {
+            updated.track_store(store_id, store_tracks_map);
+        }
+        updated
     }
 
     // go: client-go locate.Region.isCacheTTLExpired L1
@@ -301,10 +334,182 @@ impl CachedRegion {
     }
 }
 
+/// Immutable wait-free read snapshot of [`RegionCacheMap`].
+///
+/// Kept alive across writes so unchanged regions continue serving wait-free hits while removed or
+/// superseded entries (marked `CachedRegion::invalidated`) and gap misses under a dirty generation
+/// (`snap.gen != region_write_gen`) fall back to the authoritative `region_cache`. Published
+/// asynchronously off the read path by a coalesced background task that drains `pending_deltas` in
+/// O(1) under `region_cache.write()` and applies them off-lock on `spawn_blocking` (discarding the
+/// snapshot to force a full rebuild if a background build ever fails). All entries share the exact
+/// same `Arc<CachedRegion>` instances stored in `RegionCacheMap` so TTL slides,
+/// `need_expire_after_ttl`, and `invalidated` flags are observed consistently.
+struct RegionReadSnap {
+    /// `region_write_gen` captured when this snapshot's entries/deltas were extracted.
+    gen: u64,
+    /// Disjoint regions sorted ascending by `start_key_bytes()`.
+    sorted_regions: Box<[Arc<CachedRegion>]>,
+    /// `RegionVerId -> Arc<CachedRegion>`.
+    ver_id_to_region: HashMap<RegionVerId, Arc<CachedRegion>>,
+    /// `RegionId -> Arc<CachedRegion>` (single hash lookup for `get_region_by_id`).
+    id_to_region: HashMap<RegionId, Arc<CachedRegion>>,
+}
+
+const REGION_SNAP_COALESCE_INTERVAL: Duration = Duration::from_millis(100);
+const REGION_SNAP_INITIAL_COALESCE: Duration = Duration::from_millis(5);
+const REGION_SNAP_INIT_CHUNK_SIZE: usize = 512;
+
+enum SnapDelta {
+    Remove(RegionVerId),
+    Upsert(Arc<CachedRegion>),
+}
+
+impl RegionReadSnap {
+    fn from_sorted_regions(sorted_regions: Vec<Arc<CachedRegion>>, gen: u64) -> Self {
+        let len = sorted_regions.len();
+        let mut ver_id_to_region = HashMap::with_capacity(len);
+        let mut id_to_region = HashMap::with_capacity(len);
+        let mut deduped = Vec::with_capacity(len);
+        for entry in sorted_regions {
+            let ver_id = entry.region.ver_id();
+            if ver_id_to_region
+                .insert(ver_id, Arc::clone(&entry))
+                .is_none()
+            {
+                id_to_region.insert(entry.region.id(), Arc::clone(&entry));
+                deduped.push(entry);
+            }
+        }
+        Self {
+            gen,
+            sorted_regions: deduped.into_boxed_slice(),
+            ver_id_to_region,
+            id_to_region,
+        }
+    }
+
+    /// Applies an ordered delta log onto `base` completely outside any lock.
+    fn apply_deltas(base: &Self, deltas: Vec<SnapDelta>, gen: u64) -> Self {
+        if deltas.is_empty() {
+            return Self {
+                gen,
+                sorted_regions: base.sorted_regions.clone(),
+                ver_id_to_region: base.ver_id_to_region.clone(),
+                id_to_region: base.id_to_region.clone(),
+            };
+        }
+        let mut ver_id_to_region = base.ver_id_to_region.clone();
+        let mut id_to_region = base.id_to_region.clone();
+        let mut touched_ver_ids: HashSet<RegionVerId> = HashSet::with_capacity(deltas.len());
+        let mut upserted_ver_ids: HashSet<RegionVerId> = HashSet::with_capacity(deltas.len());
+
+        for delta in deltas {
+            match delta {
+                SnapDelta::Remove(ver_id) => {
+                    touched_ver_ids.insert(ver_id.clone());
+                    upserted_ver_ids.remove(&ver_id);
+                    if let Some(old) = ver_id_to_region.remove(&ver_id) {
+                        let rid = old.region.id();
+                        if id_to_region
+                            .get(&rid)
+                            .is_some_and(|e| e.region.ver_id() == ver_id)
+                        {
+                            id_to_region.remove(&rid);
+                        }
+                    }
+                }
+                SnapDelta::Upsert(entry) => {
+                    let ver_id = entry.region.ver_id();
+                    touched_ver_ids.insert(ver_id.clone());
+                    upserted_ver_ids.insert(ver_id.clone());
+                    id_to_region.insert(entry.region.id(), Arc::clone(&entry));
+                    ver_id_to_region.insert(ver_id, entry);
+                }
+            }
+        }
+
+        let mut new_entries: Vec<Arc<CachedRegion>> = upserted_ver_ids
+            .iter()
+            .filter_map(|v| ver_id_to_region.get(v).cloned())
+            .collect();
+        new_entries
+            .sort_unstable_by(|a, b| a.region.start_key_bytes().cmp(b.region.start_key_bytes()));
+
+        // Two-pointer merge of surviving base entries with newly upserted entries.
+        let mut merged = Vec::with_capacity(ver_id_to_region.len());
+        let mut base_iter = base
+            .sorted_regions
+            .iter()
+            .filter(|e| !touched_ver_ids.contains(&e.region.ver_id()))
+            .peekable();
+        let mut new_iter = new_entries.into_iter().peekable();
+        loop {
+            match (base_iter.peek(), new_iter.peek()) {
+                (Some(b), Some(n)) => {
+                    if b.region.start_key_bytes() <= n.region.start_key_bytes() {
+                        merged.push(Arc::clone(base_iter.next().unwrap()));
+                    } else {
+                        merged.push(new_iter.next().unwrap());
+                    }
+                }
+                (Some(_), None) => {
+                    merged.extend(base_iter.map(Arc::clone));
+                    break;
+                }
+                (None, Some(_)) => {
+                    merged.extend(new_iter);
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+
+        Self {
+            gen,
+            sorted_regions: merged.into_boxed_slice(),
+            ver_id_to_region,
+            id_to_region,
+        }
+    }
+
+    fn find_by_key(&self, key: &[u8]) -> Option<&Arc<CachedRegion>> {
+        let idx = self
+            .sorted_regions
+            .partition_point(|entry| entry.region.start_key_bytes() <= key);
+        if idx == 0 {
+            return None;
+        }
+        let entry = &self.sorted_regions[idx - 1];
+        entry.region.contains_bytes(key).then_some(entry)
+    }
+
+    fn find_by_end_key(&self, key: &[u8]) -> Option<&Arc<CachedRegion>> {
+        let entry = if key.is_empty() {
+            self.sorted_regions.last()?
+        } else {
+            let idx = self
+                .sorted_regions
+                .partition_point(|entry| entry.region.start_key_bytes() < key);
+            if idx == 0 {
+                return None;
+            }
+            &self.sorted_regions[idx - 1]
+        };
+        entry.region.contains_by_end_bytes(key).then_some(entry)
+    }
+
+    fn slice_from(&self, start_key: &[u8]) -> &[Arc<CachedRegion>] {
+        let idx = self
+            .sorted_regions
+            .partition_point(|entry| entry.region.start_key_bytes() < start_key);
+        &self.sorted_regions[idx..]
+    }
+}
+
 struct RegionCacheMap {
-    /// RegionVerID -> CachedRegion. It stores the concrete region caches.
+    /// RegionVerID -> Arc<CachedRegion>. It stores the concrete region caches.
     /// RegionVerID is the unique identifer of a region *across time*.
-    ver_id_to_region: HashMap<RegionVerId, CachedRegion>,
+    ver_id_to_region: HashMap<RegionVerId, Arc<CachedRegion>>,
     /// Start_key -> RegionVerID
     ///
     /// Invariant: there are no intersecting regions in the map at any time.
@@ -312,9 +517,11 @@ struct RegionCacheMap {
     /// RegionID -> RegionVerID. Note: regions with identical ID doesn't necessarily
     /// mean they are the same, they can be different regions across time.
     id_to_ver_id: HashMap<RegionId, RegionVerId>,
-    /// We don't want to spawn multiple queries querying a same region id. If a
-    /// request is on its way, others will wait for its completion.
-    on_my_way_id: HashMap<RegionId, Arc<Notify>>,
+    /// Delta log drained in O(1) (`std::mem::take`) by the coalesced background snapshot publisher
+    /// so `region_cache` lock hold time is O(1) independent of cache size `N`.
+    pending_deltas: Vec<SnapDelta>,
+    /// Enabled once the first snapshot build starts so cold bulk loading records zero delta overhead.
+    track_deltas: bool,
 }
 
 impl RegionCacheMap {
@@ -325,13 +532,48 @@ impl RegionCacheMap {
             ver_id_to_region: HashMap::new(),
             key_to_ver_id: BTreeMap::new(),
             id_to_ver_id: HashMap::new(),
-            on_my_way_id: HashMap::new(),
+            pending_deltas: Vec::new(),
+            track_deltas: false,
         }
     }
 
+    fn record_delta(&mut self, delta: SnapDelta) {
+        if self.track_deltas {
+            self.pending_deltas.push(delta);
+        }
+    }
+
+    /// Copies up to `limit` entries with `start_key > cursor` (or from the beginning when `cursor`
+    /// is `None`), returning `(entries, next_cursor)`. Used for chunked initial cold snapshot build
+    /// so no single `read()` lock hold scales with `N`.
+    fn copy_sorted_chunk(
+        &self,
+        cursor: Option<&Key>,
+        limit: usize,
+    ) -> (Vec<Arc<CachedRegion>>, Option<Key>) {
+        let mut out = Vec::with_capacity(limit);
+        let range = match cursor {
+            Some(c) => self
+                .key_to_ver_id
+                .range::<Key, _>((std::ops::Bound::Excluded(c), std::ops::Bound::Unbounded)),
+            None => self.key_to_ver_id.range::<Key, _>(..),
+        };
+        let mut last_key = None;
+        for (k, ver_id) in range.take(limit) {
+            if let Some(entry) = self.ver_id_to_region.get(ver_id) {
+                out.push(Arc::clone(entry));
+            }
+            last_key = Some(k.clone());
+        }
+        let next = if out.len() == limit { last_key } else { None };
+        (out, next)
+    }
+
     // go: client-go locate.regionIndexMu.removeVersionFromCache L2
-    fn remove_region_entry(&mut self, ver_id: &RegionVerId) -> Option<CachedRegion> {
+    fn remove_region_entry(&mut self, ver_id: &RegionVerId) -> Option<Arc<CachedRegion>> {
         let entry = self.ver_id_to_region.remove(ver_id)?;
+        entry.mark_invalidated();
+        self.record_delta(SnapDelta::Remove(ver_id.clone()));
         let region_id = entry.region.id();
         let start_key = entry.region.start_key_bytes();
         if self.id_to_ver_id.get(&region_id) == Some(ver_id) {
@@ -487,11 +729,12 @@ impl RegionCacheMap {
             self.remove_region_entry(&ver_id);
         }
         // go: client-go locate.SortedRegions.ReplaceOrInsert L2
+        let entry = Arc::new(CachedRegion::new(region, ttl_ms, store_tracks));
         self.key_to_ver_id
-            .insert(region.start_key(), new_ver.clone());
-        self.id_to_ver_id.insert(region.id(), new_ver.clone());
-        self.ver_id_to_region
-            .insert(new_ver, CachedRegion::new(region, ttl_ms, store_tracks));
+            .insert(entry.region.start_key(), new_ver.clone());
+        self.id_to_ver_id.insert(entry.region.id(), new_ver.clone());
+        self.ver_id_to_region.insert(new_ver, Arc::clone(&entry));
+        self.record_delta(SnapDelta::Upsert(entry));
         Some(buckets)
     }
 }
@@ -590,8 +833,23 @@ struct StoreApplyOutcome {
 
 struct RegionCacheCore {
     region_cache: RwLock<RegionCacheMap>,
+    /// Wait-free immutable read snapshot of `region_cache`. Kept alive across writes so unchanged
+    /// regions remain wait-free while removed/superseded entries (marked `CachedRegion::invalidated`)
+    /// and new gap entries (detected via `snap.gen != region_write_gen`) fall back to
+    /// `region_cache.read()`. Refreshed asynchronously off the read path via an O(1) delta-log
+    /// drain so neither readers nor writers ever wait on an O(N) lock hold.
+    region_read_snap: ArcSwapOption<RegionReadSnap>,
+    region_write_gen: AtomicU64,
+    region_snap_rebuilding: AtomicBool,
+    #[cfg(test)]
+    fail_next_snap_build: AtomicBool,
+    /// Singleflight map for concurrent `get_region_by_id` cache misses (kept outside the read
+    /// snapshot so miss deduplication never invalidates hot-path readers).
+    on_my_way_id: Mutex<HashMap<RegionId, Arc<Notify>>>,
     // go: client-go locate.newStoreCache L2
     store_cache: RwLock<HashMap<StoreId, Arc<Store>>>,
+    /// Wait-free read snapshot of `store_cache`, published eagerly under `store_cache.write()`.
+    store_read_snap: ArcSwap<HashMap<StoreId, Arc<Store>>>,
     store_tracks: StoreTracksMap,
     store_liveness: Mutex<Option<LivenessChecker>>,
     stale_addr_invalidator: Mutex<Option<StaleAddrInvalidator>>,
@@ -607,6 +865,278 @@ struct RegionCacheCore {
 }
 
 impl RegionCacheCore {
+    /// Marks `region_read_snap` dirty while the caller holds `self.region_cache.write()`.
+    ///
+    /// Keeps the existing `region_read_snap` alive so unchanged regions continue serving wait-free
+    /// hits. Removed/superseded entries are marked `CachedRegion::invalidated`, and new gap entries
+    /// are detected via `is_region_snap_dirty()`, falling back to the authoritative `region_cache`.
+    fn invalidate_region_read_snap_locked(&self) {
+        self.region_write_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_snap_dirty(&self, snap: &RegionReadSnap) -> bool {
+        snap.gen != self.region_write_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_region_snap_dirty(&self) -> bool {
+        let write_gen = self.region_write_gen.load(Ordering::Acquire);
+        match self.region_read_snap.load().as_deref() {
+            Some(snap) => snap.gen != write_gen,
+            None => write_gen != 0,
+        }
+    }
+
+    /// Schedules a coalesced background snapshot publisher off the read hot path.
+    ///
+    /// - When called outside a Tokio runtime, this is a no-op: readers continue serving directly
+    ///   from `region_cache.read().await` with no panic or leaked OS thread.
+    /// - On steady-state refreshes (snapshot already exists), the publisher holds
+    ///   `region_cache.write()` for **O(1)** (`std::mem::take(&mut cache.pending_deltas)`), then
+    ///   applies the delta log onto the previous snapshot on `spawn_blocking` completely outside
+    ///   any lock.
+    /// - On the initial cold build (`region_read_snap` is `None`), it copies `region_cache` in
+    ///   bounded chunks (`REGION_SNAP_INIT_CHUNK_SIZE`) yielding between chunks, drains any
+    ///   concurrent tail deltas in O(1), and builds the snapshot on `spawn_blocking`.
+    /// - Listens to `bg_control_tx` and holds only `Weak<RegionCacheCore>` so `shutdown()` and
+    ///   `Drop` stop the task promptly with zero leaks.
+    fn schedule_region_snap_rebuild(core: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        Self::schedule_region_snap_rebuild_on(core, &handle);
+    }
+
+    fn schedule_region_snap_rebuild_on(core: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        if core.bg_control_tx.borrow().stopped {
+            return;
+        }
+        if core.region_write_gen.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if !core.is_region_snap_dirty() && core.region_read_snap.load().is_some() {
+            return;
+        }
+        if core
+            .region_snap_rebuilding
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(core);
+        let mut control_rx = core.bg_control_tx.subscribe();
+        handle.spawn(async move {
+            let mut last_build_failed = false;
+            loop {
+                // Determine sleep duration without retaining a strong `Arc<RegionCacheCore>` across
+                // `.await`, so `drop(RegionCache)` releases `RegionCacheCore` immediately.
+                let delay = {
+                    let Some(core) = weak.upgrade() else {
+                        return;
+                    };
+                    if control_rx.borrow_and_update().stopped {
+                        core.region_snap_rebuilding.store(false, Ordering::Release);
+                        return;
+                    }
+                    if last_build_failed || core.region_read_snap.load().is_some() {
+                        REGION_SNAP_COALESCE_INTERVAL
+                    } else {
+                        REGION_SNAP_INITIAL_COALESCE
+                    }
+                };
+                last_build_failed = false;
+                tokio::select! {
+                    biased;
+                    changed = control_rx.changed() => {
+                        if changed.is_err() || control_rx.borrow_and_update().stopped {
+                            if let Some(core) = weak.upgrade() {
+                                core.region_snap_rebuilding.store(false, Ordering::Release);
+                            }
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if control_rx.borrow().stopped {
+                    if let Some(core) = weak.upgrade() {
+                        core.region_snap_rebuilding.store(false, Ordering::Release);
+                    }
+                    return;
+                }
+
+                // Extract either O(1) steady-state deltas or chunked initial entries, then drop
+                // `core` BEFORE awaiting `spawn_blocking` so `drop(RegionCache)` never blocks on it.
+                enum BuildWork {
+                    Nothing,
+                    Delta {
+                        base_snap: Arc<RegionReadSnap>,
+                        deltas: Vec<SnapDelta>,
+                        captured_gen: u64,
+                    },
+                    Initial {
+                        collected: Vec<Arc<CachedRegion>>,
+                        tail_deltas: Vec<SnapDelta>,
+                        captured_gen: u64,
+                    },
+                }
+
+                let work = {
+                    let Some(core) = weak.upgrade() else {
+                        return;
+                    };
+                    if !core.is_region_snap_dirty() && core.region_read_snap.load().is_some() {
+                        BuildWork::Nothing
+                    } else if let Some(base_snap) = core.region_read_snap.load_full() {
+                        // Steady-state O(1) lock hold: swap out pending_deltas and immediately release.
+                        let (captured_gen, deltas) = {
+                            let mut guard = core.region_cache.write().await;
+                            let gen = core.region_write_gen.load(Ordering::Acquire);
+                            let deltas = std::mem::take(&mut guard.pending_deltas);
+                            (gen, deltas)
+                        };
+                        BuildWork::Delta {
+                            base_snap,
+                            deltas,
+                            captured_gen,
+                        }
+                    } else {
+                        // Initial cold build: enable delta tracking in O(1), copy entries in bounded
+                        // chunks (yielding between chunks so writer latency stays bounded), then drain
+                        // any concurrent tail deltas in O(1).
+                        {
+                            let mut guard = core.region_cache.write().await;
+                            guard.pending_deltas.clear();
+                            guard.track_deltas = true;
+                        }
+                        let mut collected = Vec::new();
+                        let mut cursor: Option<Key> = None;
+                        loop {
+                            if control_rx.borrow().stopped {
+                                core.region_snap_rebuilding.store(false, Ordering::Release);
+                                return;
+                            }
+                            let (chunk, next_cursor) = {
+                                let guard = core.region_cache.read().await;
+                                guard
+                                    .copy_sorted_chunk(cursor.as_ref(), REGION_SNAP_INIT_CHUNK_SIZE)
+                            };
+                            collected.extend(chunk);
+                            match next_cursor {
+                                Some(next) => {
+                                    cursor = Some(next);
+                                    tokio::task::yield_now().await;
+                                }
+                                None => break,
+                            }
+                        }
+                        let (captured_gen, tail_deltas) = {
+                            let mut guard = core.region_cache.write().await;
+                            let gen = core.region_write_gen.load(Ordering::Acquire);
+                            let deltas = std::mem::take(&mut guard.pending_deltas);
+                            (gen, deltas)
+                        };
+                        BuildWork::Initial {
+                            collected,
+                            tail_deltas,
+                            captured_gen,
+                        }
+                    }
+                };
+
+                #[cfg(test)]
+                let inject_panic = weak
+                    .upgrade()
+                    .is_some_and(|core| core.fail_next_snap_build.swap(false, Ordering::AcqRel));
+
+                let build_res = match work {
+                    BuildWork::Nothing => break,
+                    BuildWork::Delta {
+                        base_snap,
+                        deltas,
+                        captured_gen,
+                    } => {
+                        tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            if inject_panic {
+                                panic!("injected region snapshot build failure");
+                            }
+                            Arc::new(RegionReadSnap::apply_deltas(
+                                &base_snap,
+                                deltas,
+                                captured_gen,
+                            ))
+                        })
+                        .await
+                    }
+                    BuildWork::Initial {
+                        collected,
+                        tail_deltas,
+                        captured_gen,
+                    } => {
+                        tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            if inject_panic {
+                                panic!("injected region snapshot build failure");
+                            }
+                            let base = RegionReadSnap::from_sorted_regions(collected, captured_gen);
+                            if tail_deltas.is_empty() {
+                                Arc::new(base)
+                            } else {
+                                Arc::new(RegionReadSnap::apply_deltas(
+                                    &base,
+                                    tail_deltas,
+                                    captured_gen,
+                                ))
+                            }
+                        })
+                        .await
+                    }
+                };
+
+                let Some(core) = weak.upgrade() else {
+                    return;
+                };
+                match build_res {
+                    Ok(snap) => {
+                        core.region_read_snap.store(Some(snap));
+                        if !core.is_region_snap_dirty() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        // Drop the snapshot so future delta passes can never apply onto a base
+                        // missing the already-drained delta log; the next pass performs a full
+                        // `BuildWork::Initial` rebuild from `region_cache`.
+                        core.region_read_snap.store(None);
+                        {
+                            let mut guard = core.region_cache.write().await;
+                            guard.track_deltas = false;
+                            guard.pending_deltas.clear();
+                        }
+                        if err.is_cancelled() || control_rx.borrow().stopped {
+                            core.region_snap_rebuilding.store(false, Ordering::Release);
+                            return;
+                        }
+                        last_build_failed = true;
+                    }
+                }
+            }
+            if let Some(core) = weak.upgrade() {
+                core.region_snap_rebuilding.store(false, Ordering::Release);
+                if core.is_region_snap_dirty() && !core.bg_control_tx.borrow().stopped {
+                    Self::schedule_region_snap_rebuild(&core);
+                }
+            }
+        });
+    }
+
+    /// Publishes an updated immutable snapshot of `store_cache` while the caller holds
+    /// `self.store_cache.write()`.
+    fn publish_store_read_snap_locked(&self, cache: &HashMap<StoreId, Arc<Store>>) {
+        self.store_read_snap.store(Arc::new(cache.clone()));
+    }
     fn now_ms(&self) -> i64 {
         let ms = Instant::now()
             .saturating_duration_since(self.start)
@@ -723,6 +1253,9 @@ impl RegionCacheCore {
             if still_expired && guard.evict_expired_region(&ver_id) {
                 evicted += 1;
             }
+        }
+        if evicted > 0 {
+            self.invalidate_region_read_snap_locked();
         }
         evicted
     }
@@ -905,6 +1438,7 @@ impl RegionCacheCore {
                     &mut stale_addrs,
                 );
             }
+            self.publish_store_read_snap_locked(&cache);
             (changed, stale_addrs)
         };
         if !changed.is_empty() {
@@ -973,6 +1507,7 @@ impl RegionCacheCore {
                 .filter(|(id, store)| !store_is_tombstone(store) && !seen_ids.contains(id))
                 .map(|(id, _)| *id)
                 .collect();
+            self.publish_store_read_snap_locked(&cache);
             (changed, stale_addrs, missing)
         };
 
@@ -995,6 +1530,7 @@ impl RegionCacheCore {
                         &mut all_changed,
                         &mut all_stale_addrs,
                     );
+                    self.publish_store_read_snap_locked(&cache);
                 }
                 Ok(None) => {
                     let mut cache = self.store_cache.write().await;
@@ -1014,6 +1550,7 @@ impl RegionCacheCore {
                                 addr = prev.address.as_str();
                                 "store reported removed in PD during refresh; marked tombstone"
                             );
+                            self.publish_store_read_snap_locked(&cache);
                         }
                     }
                 }
@@ -1033,6 +1570,7 @@ impl RegionCacheCore {
                                 addr = prev.address.as_str();
                                 "store not found in PD during refresh; marked tombstone"
                             );
+                            self.publish_store_read_snap_locked(&cache);
                         }
                     }
                 }
@@ -1085,7 +1623,14 @@ impl<C: RetryClientTrait + 'static> RegionCache<C> {
         let cache = RegionCache {
             core: Arc::new(RegionCacheCore {
                 region_cache: RwLock::new(RegionCacheMap::new()),
+                region_read_snap: ArcSwapOption::from(None),
+                region_write_gen: AtomicU64::new(0),
+                region_snap_rebuilding: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_next_snap_build: AtomicBool::new(false),
+                on_my_way_id: Mutex::new(HashMap::new()),
                 store_cache: RwLock::new(HashMap::new()),
+                store_read_snap: ArcSwap::from_pointee(HashMap::new()),
                 store_tracks: Mutex::new(HashMap::new()),
                 store_liveness: Mutex::new(None),
                 stale_addr_invalidator: Mutex::new(None),
@@ -1193,6 +1738,7 @@ impl<Client> RegionCache<Client> {
                 weak, control_rx, generation, interval,
             ));
         }
+        RegionCacheCore::schedule_region_snap_rebuild_on(&self.core, handle);
     }
 
     /// Return all non-tombstone TiKV stores currently cached in `RegionCache`'s in-memory
@@ -1222,8 +1768,8 @@ impl<Client> RegionCache<Client> {
     /// this returns an empty `Vec` without issuing any PD RPC.
     // go: client-go locate.RegionCache.GetStoresByType L2
     pub(crate) async fn get_cached_tikv_stores(&self) -> Vec<metapb::Store> {
-        let guard = self.core.store_cache.read().await;
-        let mut stores: Vec<metapb::Store> = guard
+        let snap = self.core.store_read_snap.load();
+        let mut stores: Vec<metapb::Store> = snap
             .values()
             .filter(|store| is_valid_tikv_store(store) && !store.address.is_empty())
             .map(|store| (**store).clone())
@@ -1234,7 +1780,11 @@ impl<Client> RegionCache<Client> {
 
     #[cfg(test)]
     async fn run_gc_round_for_test(&self, cursor: &mut Key, limit: usize) -> usize {
-        self.core.gc_round(cursor, limit).await
+        let evicted = self.core.gc_round(cursor, limit).await;
+        if evicted > 0 {
+            RegionCacheCore::schedule_region_snap_rebuild(&self.core);
+        }
+        evicted
     }
 
     #[cfg(test)]
@@ -1300,7 +1850,9 @@ async fn run_gc_loop(
         let Some(core) = weak.upgrade() else {
             return;
         };
-        core.gc_round(&mut cursor, limit).await;
+        if core.gc_round(&mut cursor, limit).await > 0 {
+            RegionCacheCore::schedule_region_snap_rebuild(&core);
+        }
     }
 }
 
@@ -1335,23 +1887,47 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.SortedRegions.SearchByKey L2
     // go: client-go locate.RegionCache.searchCachedRegionByKey L2
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let hit = {
-            let region_cache_guard = self.core.region_cache.read().await;
-            region_cache_guard
-                .key_to_ver_id
-                .range::<Key, _>(..=key)
-                .next_back()
-                .and_then(|(_, candidate_ver_id)| {
-                    let entry = region_cache_guard.ver_id_to_region.get(candidate_ver_id)?;
-                    if entry.region.contains(key) && self.core.check_entry_ttl(entry) {
-                        Some(entry.region.clone())
-                    } else {
-                        None
+        let key_bytes: &[u8] = key.into();
+        let mut need_slow_path = true;
+        {
+            let snap_guard = self.core.region_read_snap.load();
+            if let Some(snap) = snap_guard.as_ref() {
+                match snap.find_by_key(key_bytes) {
+                    Some(entry) if !entry.is_invalidated() => {
+                        if self.core.check_entry_ttl(entry) {
+                            return Ok(entry.region.clone());
+                        }
+                        need_slow_path = false;
                     }
-                })
-        };
-        if let Some(region) = hit {
-            return Ok(region);
+                    Some(_) => {
+                        // Entry was invalidated/replaced concurrently; re-check authoritative map.
+                    }
+                    None => {
+                        need_slow_path = self.core.is_snap_dirty(snap);
+                    }
+                }
+            }
+        }
+        if need_slow_path {
+            let hit = {
+                let region_cache_guard = self.core.region_cache.read().await;
+                region_cache_guard
+                    .key_to_ver_id
+                    .range::<Key, _>(..=key)
+                    .next_back()
+                    .and_then(|(_, candidate_ver_id)| {
+                        let entry = region_cache_guard.ver_id_to_region.get(candidate_ver_id)?;
+                        if entry.region.contains(key) && self.core.check_entry_ttl(entry) {
+                            Some(entry.region.clone())
+                        } else {
+                            None
+                        }
+                    })
+            };
+            RegionCacheCore::schedule_region_snap_rebuild(&self.core);
+            if let Some(region) = hit {
+                return Ok(region);
+            }
         }
         self.read_through_region_by_key(key.clone()).await
     }
@@ -1363,28 +1939,50 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// (`reg.start_key == key && !key.is_empty()`), matching client-go `RegionCache.LocateEndKey`.
     // go: client-go locate.RegionCache.LocateEndKey L2
     pub async fn get_region_by_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let hit = {
-            let region_cache_guard = self.core.region_cache.read().await;
-            let candidate = if key.is_empty() {
-                region_cache_guard.key_to_ver_id.iter().next_back()
-            } else {
-                region_cache_guard
-                    .key_to_ver_id
-                    .range::<Key, _>(..key)
-                    .next_back()
-            };
-
-            candidate.and_then(|(_, candidate_ver_id)| {
-                let entry = region_cache_guard.ver_id_to_region.get(candidate_ver_id)?;
-                if entry.region.contains_by_end(key) && self.core.check_entry_ttl(entry) {
-                    Some(entry.region.clone())
-                } else {
-                    None
+        let key_bytes: &[u8] = key.into();
+        let mut need_slow_path = true;
+        {
+            let snap_guard = self.core.region_read_snap.load();
+            if let Some(snap) = snap_guard.as_ref() {
+                match snap.find_by_end_key(key_bytes) {
+                    Some(entry) if !entry.is_invalidated() => {
+                        if self.core.check_entry_ttl(entry) {
+                            return Ok(entry.region.clone());
+                        }
+                        need_slow_path = false;
+                    }
+                    Some(_) => {}
+                    None => {
+                        need_slow_path = self.core.is_snap_dirty(snap);
+                    }
                 }
-            })
-        };
-        if let Some(region) = hit {
-            return Ok(region);
+            }
+        }
+        if need_slow_path {
+            let hit = {
+                let region_cache_guard = self.core.region_cache.read().await;
+                let candidate = if key.is_empty() {
+                    region_cache_guard.key_to_ver_id.iter().next_back()
+                } else {
+                    region_cache_guard
+                        .key_to_ver_id
+                        .range::<Key, _>(..key)
+                        .next_back()
+                };
+
+                candidate.and_then(|(_, candidate_ver_id)| {
+                    let entry = region_cache_guard.ver_id_to_region.get(candidate_ver_id)?;
+                    if entry.region.contains_by_end(key) && self.core.check_entry_ttl(entry) {
+                        Some(entry.region.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            RegionCacheCore::schedule_region_snap_rebuild(&self.core);
+            if let Some(region) = hit {
+                return Ok(region);
+            }
         }
         self.read_through_region_by_end_key(key.clone()).await
     }
@@ -1399,13 +1997,28 @@ impl<C: RetryClientTrait> RegionCache<C> {
         &self,
         ver_id: &RegionVerId,
     ) -> Option<RegionWithLeader> {
-        let guard = self.core.region_cache.read().await;
-        let entry = guard.ver_id_to_region.get(ver_id)?;
-        if self.core.check_entry_ttl(entry) {
-            Some(entry.region.clone())
-        } else {
-            None
+        {
+            let snap_guard = self.core.region_read_snap.load();
+            if let Some(snap) = snap_guard.as_ref() {
+                match snap.ver_id_to_region.get(ver_id) {
+                    Some(entry) if !entry.is_invalidated() => {
+                        return self
+                            .core
+                            .check_entry_ttl(entry)
+                            .then(|| entry.region.clone());
+                    }
+                    Some(_) => {}
+                    None if !self.core.is_snap_dirty(snap) => return None,
+                    None => {}
+                }
+            }
         }
+        let guard = self.core.region_cache.read().await;
+        guard
+            .ver_id_to_region
+            .get(ver_id)
+            .filter(|entry| self.core.check_entry_ttl(entry))
+            .map(|entry| entry.region.clone())
     }
 
     // Retrieve cache entry by RegionId. If there's no entry or its idle TTL expired, query PD and
@@ -1414,24 +2027,66 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.LocateRegionByID L2
     pub async fn get_region_by_id(&self, id: RegionId) -> Result<RegionWithLeader> {
         for _ in 0..=MAX_RETRY_WAITING_CONCURRENT_REQUEST {
-            let region_cache_guard = self.core.region_cache.read().await;
-
-            // check cache
-            if let Some(ver_id) = region_cache_guard.id_to_ver_id.get(&id) {
-                if let Some(entry) = region_cache_guard.ver_id_to_region.get(ver_id) {
-                    if self.core.check_entry_ttl(entry) {
-                        return Ok(entry.region.clone());
+            let mut need_slow_path = true;
+            {
+                let snap_guard = self.core.region_read_snap.load();
+                if let Some(snap) = snap_guard.as_ref() {
+                    match snap.id_to_region.get(&id) {
+                        Some(entry) if !entry.is_invalidated() => {
+                            if self.core.check_entry_ttl(entry) {
+                                return Ok(entry.region.clone());
+                            }
+                            need_slow_path = false;
+                        }
+                        Some(_) => {}
+                        None => {
+                            need_slow_path = self.core.is_snap_dirty(snap);
+                        }
                     }
                 }
             }
 
-            // check concurrent requests
-            let notify = region_cache_guard.on_my_way_id.get(&id).cloned();
-            let notified = notify.as_ref().map(|notify| notify.notified());
-            drop(region_cache_guard);
+            if need_slow_path {
+                let hit = {
+                    let guard = self.core.region_cache.read().await;
+                    guard
+                        .id_to_ver_id
+                        .get(&id)
+                        .and_then(|ver_id| guard.ver_id_to_region.get(ver_id))
+                        .filter(|entry| self.core.check_entry_ttl(entry))
+                        .map(|entry| entry.region.clone())
+                };
+                RegionCacheCore::schedule_region_snap_rebuild(&self.core);
+                if let Some(region) = hit {
+                    return Ok(region);
+                }
+            }
 
-            if let Some(n) = notified {
-                n.await;
+            // Check concurrent singleflight requests on miss.
+            let notify = {
+                let map = self
+                    .core
+                    .on_my_way_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.get(&id).cloned()
+            };
+            if let Some(notify) = notify {
+                let mut notified = Box::pin(notify.notified());
+                notified.as_mut().enable();
+                // Re-check whether the in-flight request already completed and removed itself
+                // before `enable()` registered us; if so, loop and observe the updated cache.
+                let still_in_flight = {
+                    let map = self
+                        .core
+                        .on_my_way_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.get(&id).is_some_and(|n| Arc::ptr_eq(n, &notify))
+                };
+                if still_in_flight {
+                    notified.await;
+                }
                 continue;
             } else {
                 return self.read_through_region_by_id(id).await;
@@ -1445,7 +2100,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.getStoreAddr L2
     // go: client-go locate.storeCacheImpl.get L2
     pub async fn get_store_by_id(&self, id: StoreId) -> Result<Arc<Store>> {
-        let store = self.core.store_cache.read().await.get(&id).cloned();
+        let store = self.core.store_read_snap.load().get(&id).cloned();
         match store {
             Some(store) => Ok(store),
             None => self.read_through_store_by_id(id).await,
@@ -1457,9 +2112,8 @@ impl<C: RetryClientTrait> RegionCache<C> {
     pub async fn get_store_labels(&self, id: StoreId) -> Result<Vec<metapb::StoreLabel>> {
         if let Some(labels) = self
             .core
-            .store_cache
-            .read()
-            .await
+            .store_read_snap
+            .load()
             .get(&id)
             .map(|store| store.labels.clone())
         {
@@ -1595,8 +2249,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
         // put a notify to let others know the region id is being queried
         let notify = Arc::new(Notify::new());
         {
-            let mut region_cache_guard = self.core.region_cache.write().await;
-            region_cache_guard.on_my_way_id.insert(id, notify.clone());
+            let mut map = self
+                .core
+                .on_my_way_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(id, notify.clone());
         }
 
         let result = self
@@ -1620,9 +2278,13 @@ impl<C: RetryClientTrait> RegionCache<C> {
         // `get_region_by_id(id)` wait for a notification that never comes (tidb-rs
         // `client-go-parity.md` §2). Waiters then retry and query PD themselves.
         {
-            let mut region_cache_guard = self.core.region_cache.write().await;
+            let mut map = self
+                .core
+                .on_my_way_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             notify.notify_waiters();
-            region_cache_guard.on_my_way_id.remove(&id);
+            map.remove(&id);
         }
 
         result
@@ -1655,8 +2317,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.insertRegionToCache L2
     pub async fn add_region(&self, region: RegionWithLeader) {
         let ttl_ms = self.core.next_ttl_ms(self.core.now_ms());
-        let mut cache = self.core.region_cache.write().await;
-        cache.insert_region(region, false, ttl_ms, &self.core.store_tracks);
+        {
+            let mut cache = self.core.region_cache.write().await;
+            cache.insert_region(region, false, ttl_ms, &self.core.store_tracks);
+            self.core.invalidate_region_read_snap_locked();
+        }
+        RegionCacheCore::schedule_region_snap_rebuild(&self.core);
     }
 
     // go: client-go locate.RegionCache.UpdateLeader L2
@@ -1665,13 +2331,30 @@ impl<C: RetryClientTrait> RegionCache<C> {
         ver_id: crate::region::RegionVerId,
         leader: metapb::Peer,
     ) -> Result<()> {
-        let mut cache = self.core.region_cache.write().await;
-        let region_entry = cache.ver_id_to_region.get_mut(&ver_id);
-        if let Some(entry) = region_entry {
-            let store_id = leader.store_id;
-            entry.region.switch_peer(Some(leader));
-            entry.track_store(store_id, &self.core.store_tracks);
-            debug!(region:? = ver_id; "updated cached region leader");
+        let updated = {
+            let mut cache = self.core.region_cache.write().await;
+            if let Some(old_entry) = cache.ver_id_to_region.get(&ver_id).cloned() {
+                let store_id = leader.store_id;
+                let mut updated_region = old_entry.region.clone();
+                updated_region.switch_peer(Some(leader));
+                let new_entry = Arc::new(old_entry.clone_with_updated_region(
+                    updated_region,
+                    Some((store_id, &self.core.store_tracks)),
+                ));
+                old_entry.mark_invalidated();
+                cache
+                    .ver_id_to_region
+                    .insert(ver_id.clone(), Arc::clone(&new_entry));
+                cache.record_delta(SnapDelta::Upsert(new_entry));
+                self.core.invalidate_region_read_snap_locked();
+                debug!(region:? = ver_id; "updated cached region leader");
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            RegionCacheCore::schedule_region_snap_rebuild(&self.core);
         }
 
         Ok(())
@@ -1680,8 +2363,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.RegionCache.InvalidateCachedRegionWithReason L3
     // go: client-go locate.RegionCache.InvalidateCachedRegion L2
     pub async fn invalidate_region_cache(&self, ver_id: crate::region::RegionVerId) {
-        let mut cache = self.core.region_cache.write().await;
-        cache.invalidate_region(&ver_id);
+        {
+            let mut cache = self.core.region_cache.write().await;
+            cache.invalidate_region(&ver_id);
+            self.core.invalidate_region_read_snap_locked();
+        }
+        RegionCacheCore::schedule_region_snap_rebuild(&self.core);
     }
 
     /// Update the cache directly from TiKV's `EpochNotMatch.current_regions` payload without a PD
@@ -1743,19 +2430,23 @@ impl<C: RetryClientTrait> RegionCache<C> {
         }
 
         let now_ms = self.core.now_ms();
-        let mut cache = self.core.region_cache.write().await;
-        // TODO(youjiali1995): new regions inherit old region's buckets now. Maybe we should make
-        // EpochNotMatch error carry buckets information. Can it bring much overhead?
-        let buckets = cache
-            .ver_id_to_region
-            .get(&ver_id)
-            .and_then(|entry| entry.region.buckets.clone());
-        cache.invalidate_region(&ver_id);
-        for mut region in new_regions {
-            region.buckets = buckets.clone();
-            let ttl_ms = self.core.next_ttl_ms(now_ms);
-            cache.insert_region(region, true, ttl_ms, &self.core.store_tracks);
+        {
+            let mut cache = self.core.region_cache.write().await;
+            // TODO(youjiali1995): new regions inherit old region's buckets now. Maybe we should make
+            // EpochNotMatch error carry buckets information. Can it bring much overhead?
+            let buckets = cache
+                .ver_id_to_region
+                .get(&ver_id)
+                .and_then(|entry| entry.region.buckets.clone());
+            cache.invalidate_region(&ver_id);
+            for mut region in new_regions {
+                region.buckets = buckets.clone();
+                let ttl_ms = self.core.next_ttl_ms(now_ms);
+                cache.insert_region(region, true, ttl_ms, &self.core.store_tracks);
+            }
+            self.core.invalidate_region_read_snap_locked();
         }
+        RegionCacheCore::schedule_region_snap_rebuild(&self.core);
         EpochNotMatchOutcome::Updated
     }
 
@@ -1771,18 +2462,38 @@ impl<C: RetryClientTrait> RegionCache<C> {
         version: u64,
         keys: Vec<Vec<u8>>,
     ) {
-        let mut cache = self.core.region_cache.write().await;
-        let Some(entry) = cache.ver_id_to_region.get_mut(ver_id) else {
-            return;
+        let updated = {
+            let mut cache = self.core.region_cache.write().await;
+            let Some(old_entry) = cache.ver_id_to_region.get(ver_id).cloned() else {
+                return;
+            };
+            if old_entry
+                .region
+                .buckets
+                .as_ref()
+                .is_none_or(|b| b.version < version)
+            {
+                let mut updated_region = old_entry.region.clone();
+                updated_region.buckets = Some(Arc::new(metapb::Buckets {
+                    version,
+                    keys,
+                    region_id: ver_id.id,
+                    ..Default::default()
+                }));
+                let new_entry = Arc::new(old_entry.clone_with_updated_region(updated_region, None));
+                old_entry.mark_invalidated();
+                cache
+                    .ver_id_to_region
+                    .insert(ver_id.clone(), Arc::clone(&new_entry));
+                cache.record_delta(SnapDelta::Upsert(new_entry));
+                self.core.invalidate_region_read_snap_locked();
+                true
+            } else {
+                false
+            }
         };
-        let buckets = &mut entry.region.buckets;
-        if buckets.as_ref().is_none_or(|b| b.version < version) {
-            *buckets = Some(Arc::new(metapb::Buckets {
-                version,
-                keys,
-                region_id: ver_id.id,
-                ..Default::default()
-            }));
+        if updated {
+            RegionCacheCore::schedule_region_snap_rebuild(&self.core);
         }
     }
 
@@ -1797,11 +2508,33 @@ impl<C: RetryClientTrait> RegionCache<C> {
         C: 'static,
     {
         let buckets_ver = {
-            let cache = self.core.region_cache.read().await;
-            let Some(entry) = cache.ver_id_to_region.get(ver_id) else {
+            let mut slow = true;
+            let mut found = None;
+            {
+                let snap_guard = self.core.region_read_snap.load();
+                if let Some(snap) = snap_guard.as_ref() {
+                    match snap.ver_id_to_region.get(ver_id) {
+                        Some(entry) if !entry.is_invalidated() => {
+                            found = Some(entry.region.bucket_version());
+                            slow = false;
+                        }
+                        Some(_) => {}
+                        None if !self.core.is_snap_dirty(snap) => return,
+                        None => {}
+                    }
+                }
+            }
+            if slow {
+                let cache = self.core.region_cache.read().await;
+                found = cache
+                    .ver_id_to_region
+                    .get(ver_id)
+                    .map(|entry| entry.region.bucket_version());
+            }
+            let Some(v) = found else {
                 return;
             };
-            entry.region.bucket_version()
+            v
         };
         if buckets_ver >= latest_ver {
             return;
@@ -1836,8 +2569,12 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 }
             };
             let ttl_ms = core.next_ttl_ms(core.now_ms());
-            let mut cache = core.region_cache.write().await;
-            cache.insert_region(region, false, ttl_ms, &core.store_tracks);
+            {
+                let mut cache = core.region_cache.write().await;
+                cache.insert_region(region, false, ttl_ms, &core.store_tracks);
+                core.invalidate_region_read_snap_locked();
+            }
+            RegionCacheCore::schedule_region_snap_rebuild(&core);
         });
     }
 
@@ -1846,6 +2583,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let mut cache = self.core.store_cache.write().await;
         let removed = cache.remove(&store_id);
         if removed.is_some() {
+            self.core.publish_store_read_snap_locked(&cache);
             debug!(store_id = store_id; "invalidated store cache entry");
         }
         removed
@@ -1872,20 +2610,37 @@ impl<C: RetryClientTrait> RegionCache<C> {
         key: &[u8],
         need_leader: bool,
     ) -> Option<RegionWithLeader> {
+        {
+            let snap_guard = self.core.region_read_snap.load();
+            if let Some(snap) = snap_guard.as_ref() {
+                match snap.find_by_key(key) {
+                    Some(entry) if !entry.is_invalidated() => {
+                        return ((!need_leader || has_leader(&entry.region))
+                            && self.core.check_entry_ttl(entry))
+                        .then(|| entry.region.clone());
+                    }
+                    Some(_) => {}
+                    None if !self.core.is_snap_dirty(snap) => return None,
+                    None => {}
+                }
+            }
+        }
         let guard = self.core.region_cache.read().await;
-        let (_, candidate_ver_id) = guard
+        guard
             .key_to_ver_id
             .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(key)))
-            .next_back()?;
-        let entry = guard.ver_id_to_region.get(candidate_ver_id)?;
-        if entry.region.contains_bytes(key)
-            && (!need_leader || has_leader(&entry.region))
-            && self.core.check_entry_ttl(entry)
-        {
-            Some(entry.region.clone())
-        } else {
-            None
-        }
+            .next_back()
+            .and_then(|(_, candidate_ver_id)| {
+                let entry = guard.ver_id_to_region.get(candidate_ver_id)?;
+                if entry.region.contains_bytes(key)
+                    && (!need_leader || has_leader(&entry.region))
+                    && self.core.check_entry_ttl(entry)
+                {
+                    Some(entry.region.clone())
+                } else {
+                    None
+                }
+            })
     }
 
     /// Scan contiguous cached regions starting from `start_key` (which must match a cached region
@@ -1902,6 +2657,49 @@ impl<C: RetryClientTrait> RegionCache<C> {
     ) -> Vec<RegionWithLeader> {
         if limit == 0 {
             return Vec::new();
+        }
+        {
+            let snap_guard = self.core.region_read_snap.load();
+            if let Some(snap) = snap_guard.as_ref() {
+                let mut regions = Vec::new();
+                let mut last_start_key = start_key;
+                let mut saw_stale = false;
+                for entry in snap.slice_from(start_key) {
+                    let region_start = entry.region.start_key_bytes();
+                    if !end_key.is_empty() && region_start >= end_key {
+                        break;
+                    }
+                    if entry.is_invalidated() {
+                        saw_stale = true;
+                        break;
+                    }
+                    if !self.core.check_entry_ttl(entry) {
+                        break;
+                    }
+                    if need_leader && !has_leader(&entry.region) {
+                        break;
+                    }
+                    if !entry.region.contains_bytes(last_start_key) {
+                        if self.core.is_snap_dirty(snap) {
+                            saw_stale = true;
+                        }
+                        break;
+                    }
+                    last_start_key = entry.region.end_key_bytes();
+                    regions.push(entry.region.clone());
+                    if regions.len() >= limit || last_start_key.is_empty() {
+                        break;
+                    }
+                }
+                if !saw_stale
+                    && (!self.core.is_snap_dirty(snap)
+                        || regions.len() >= limit
+                        || last_start_key.is_empty()
+                        || (!end_key.is_empty() && last_start_key >= end_key))
+                {
+                    return regions;
+                }
+            }
         }
         let guard = self.core.region_cache.read().await;
         let mut regions = Vec::new();
@@ -2401,15 +3199,19 @@ impl<C: RetryClientTrait> RegionCache<C> {
             return;
         }
         let now_ms = self.core.now_ms();
-        let mut cache = self.core.region_cache.write().await;
-        for region in regions {
-            let ttl_ms = self.core.next_ttl_ms(now_ms);
-            if let Some(buckets) =
-                cache.insert_region(region.clone(), false, ttl_ms, &self.core.store_tracks)
-            {
-                region.buckets = buckets;
+        {
+            let mut cache = self.core.region_cache.write().await;
+            for region in regions {
+                let ttl_ms = self.core.next_ttl_ms(now_ms);
+                if let Some(buckets) =
+                    cache.insert_region(region.clone(), false, ttl_ms, &self.core.store_tracks)
+                {
+                    region.buckets = buckets;
+                }
             }
+            self.core.invalidate_region_read_snap_locked();
         }
+        RegionCacheCore::schedule_region_snap_rebuild(&self.core);
     }
 }
 
@@ -5912,10 +6714,9 @@ mod test {
         assert!(
             !cache_down
                 .core
-                .region_cache
-                .read()
-                .await
                 .on_my_way_id
+                .lock()
+                .unwrap()
                 .contains_key(&99),
             "on_my_way_id must be cleaned up after PdRpc backoff exhaustion"
         );
@@ -6580,5 +7381,1271 @@ mod test {
         assert!(cache.get_cached_tikv_stores().await.is_empty());
         assert_eq!(pd.get_all_stores_count.load(SeqCst), 0);
         assert_eq!(pd.get_store_count.load(SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn waitfree_snapshot_invalidation_epoch_not_match_and_leader_update_visibility() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use super::EpochNotMatchOutcome;
+        use super::RegionCacheConfig;
+        use crate::RegionVerId;
+
+        let make_region =
+            |id: u64, ver: u64, conf_ver: u64, start: Vec<u8>, end: Vec<u8>, leader_store: u64| {
+                let mut r = metapb::Region {
+                    id,
+                    start_key: start,
+                    end_key: end,
+                    region_epoch: Some(metapb::RegionEpoch {
+                        conf_ver,
+                        version: ver,
+                    }),
+                    peers: vec![
+                        metapb::Peer {
+                            id: id * 10 + 1,
+                            store_id: 1,
+                            ..Default::default()
+                        },
+                        metapb::Peer {
+                            id: id * 10 + 2,
+                            store_id: 2,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let leader = r.peers.iter().find(|p| p.store_id == leader_store).cloned();
+                let _ = &mut r;
+                RegionWithLeader::new(r, leader)
+            };
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = Arc::new(RegionCache::with_config(
+            pd,
+            RegionCacheConfig {
+                gc_interval: Duration::ZERO,
+                store_refresh_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        ));
+
+        // 1. Insert region covering [a, z) at ver=1 and wait for the background publisher to
+        //    publish the wait-free snapshot.
+        let r_old = make_region(100, 1, 1, b"a".to_vec(), b"z".to_vec(), 1);
+        let old_ver = r_old.ver_id();
+        cache.add_region(r_old.clone()).await;
+        let k_left: Key = b"b".to_vec().into();
+        let k_right: Key = b"y".to_vec().into();
+        for _ in 0..100 {
+            if cache.core.region_read_snap.load().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(cache.core.region_read_snap.load().is_some());
+        assert_eq!(
+            cache.get_region_by_key(&k_left).await.unwrap().ver_id(),
+            old_ver
+        );
+
+        // 2. Concurrent readers during update_leader, on_region_epoch_not_match (split), and
+        //    invalidate_region_cache.
+        // phase 0: initial [a, z) leader=1
+        // phase 1: after update_leader -> leader=2 (same ver=1)
+        // phase 2: after on_region_epoch_not_match -> split [a, m) id=100 ver=2 & [m, z) id=101 ver=2
+        // phase 3: after invalidate_region_cache(id=100 ver=2) -> ver=2 id=100 must NEVER be returned
+        let phase = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..6 {
+            let c = Arc::clone(&cache);
+            let p = Arc::clone(&phase);
+            let st = Arc::clone(&stop);
+            let kl = k_left.clone();
+            let kr = k_right.clone();
+            let ov = old_ver.clone();
+            readers.push(tokio::spawn(async move {
+                while !st.load(Ordering::Acquire) {
+                    let cur_phase = p.load(Ordering::Acquire);
+                    // get_cached_region_by_ver_id never triggers PD read-through.
+                    let old_obs = c.get_cached_region_by_ver_id(&ov).await;
+                    if cur_phase >= 2 {
+                        // Once on_region_epoch_not_match has returned, old_ver must NEVER appear.
+                        assert!(
+                            old_obs.is_none(),
+                            "observed invalidated old_ver {ov:?} in phase {cur_phase}"
+                        );
+                    }
+                    if let Some(r) = old_obs {
+                        // Must be a consistent region with valid leader (either 1 or 2).
+                        let l_store = r.leader.as_ref().unwrap().store_id;
+                        assert!(l_store == 1 || l_store == 2);
+                        if cur_phase == 1 {
+                            assert_eq!(l_store, 2, "observed stale leader after update_leader");
+                        }
+                    }
+
+                    // Check key-range lookup consistency before phase 3 (when id=100 is invalidated).
+                    if cur_phase < 3 {
+                        if let Some(rl) = c.try_find_cached_region_by_key(b"b", true).await {
+                            let v = rl.ver_id();
+                            assert!(
+                                (v.id == 100 && v.ver == 1 && rl.end_key_bytes() == b"z")
+                                    || (v.id == 100 && v.ver == 2 && rl.end_key_bytes() == b"m"),
+                                "torn region observed for b: {rl:?}"
+                            );
+                        }
+                        if let Some(rr) = c.try_find_cached_region_by_key(b"y", true).await {
+                            let v = rr.ver_id();
+                            assert!(
+                                (v.id == 100 && v.ver == 1 && rr.start_key_bytes() == b"a")
+                                    || (v.id == 101 && v.ver == 2 && rr.start_key_bytes() == b"m"),
+                                "torn region observed for y: {rr:?}"
+                            );
+                        }
+                    } else {
+                        // Phase 3: id=100 ver=2 has been invalidated; must NEVER be returned.
+                        let split_left_ver = RegionVerId {
+                            id: 100,
+                            conf_ver: 1,
+                            ver: 2,
+                        };
+                        assert!(
+                            c.get_cached_region_by_ver_id(&split_left_ver)
+                                .await
+                                .is_none(),
+                            "observed invalidated split-left region after invalidate_region_cache"
+                        );
+                        assert!(
+                            c.try_find_cached_region_by_key(b"b", false).await.is_none(),
+                            "observed invalidated key b after invalidate_region_cache"
+                        );
+                        // Right sibling [m, z) must still be served cleanly.
+                        let rr = c.get_region_by_key(&kr).await.unwrap();
+                        assert_eq!(rr.id(), 101);
+                        assert_eq!(rr.ver_id().ver, 2);
+                    }
+                    // Also exercise get_region_by_end_key on right region in phase 2+.
+                    if cur_phase >= 2 {
+                        let _ = c
+                            .get_cached_region_by_ver_id(&RegionVerId {
+                                id: 101,
+                                conf_ver: 1,
+                                ver: 2,
+                            })
+                            .await;
+                    }
+                    let _ = &kl;
+                }
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Transition 0 -> 1: update_leader to store 2.
+        let new_leader = metapb::Peer {
+            id: 1002,
+            store_id: 2,
+            ..Default::default()
+        };
+        cache
+            .update_leader(old_ver.clone(), new_leader)
+            .await
+            .unwrap();
+        phase.store(1, Ordering::Release);
+        // Re-warm snapshot under phase 1.
+        for _ in 0..32 {
+            let r = cache.get_region_by_key(&k_left).await.unwrap();
+            assert_eq!(r.leader.as_ref().unwrap().store_id, 2);
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Transition 1 -> 2: on_region_epoch_not_match splits [a, z) into [a, m) & [m, z).
+        let split_left = make_region(100, 2, 1, b"a".to_vec(), b"m".to_vec(), 2);
+        let split_right = make_region(101, 2, 1, b"m".to_vec(), b"z".to_vec(), 2);
+        let outcome = cache
+            .on_region_epoch_not_match(
+                old_ver.clone(),
+                Some(2),
+                vec![(*split_left.region).clone(), (*split_right.region).clone()],
+            )
+            .await;
+        assert_eq!(outcome, EpochNotMatchOutcome::Updated);
+        phase.store(2, Ordering::Release);
+        for _ in 0..32 {
+            assert_eq!(
+                cache.get_region_by_key(&k_left).await.unwrap().ver_id().ver,
+                2
+            );
+            assert_eq!(cache.get_region_by_key(&k_right).await.unwrap().id(), 101);
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Transition 2 -> 3: invalidate split-left [a, m).
+        cache.invalidate_region_cache(split_left.ver_id()).await;
+        phase.store(3, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        stop.store(true, Ordering::Release);
+        for h in readers {
+            h.await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn snapshot_rebuild_never_publishes_stale_entry_after_concurrent_invalidation() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use super::RegionCacheConfig;
+        use crate::RegionVerId;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = Arc::new(RegionCache::with_config(
+            pd,
+            RegionCacheConfig {
+                gc_interval: Duration::ZERO,
+                store_refresh_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        ));
+
+        let make_reg = |i: u64, ver: u64| {
+            let start = format!("k{i:06}").into_bytes();
+            let end = format!("k{:06}", i + 1).into_bytes();
+            let region = metapb::Region {
+                id: i + 1,
+                start_key: start,
+                end_key: end,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: ver,
+                }),
+                peers: vec![metapb::Peer {
+                    id: i * 10 + 1,
+                    store_id: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let leader = region.peers[0].clone();
+            RegionWithLeader::new(region, Some(leader))
+        };
+
+        for i in 0..64u64 {
+            cache.add_region(make_reg(i, 1)).await;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for tid in 0..6u64 {
+            let c = Arc::clone(&cache);
+            let st = Arc::clone(&stop);
+            readers.push(tokio::spawn(async move {
+                let mut n = 0u64;
+                while !st.load(Ordering::Relaxed) {
+                    let i = (n + tid * 7) % 64;
+                    let key = format!("k{i:06}a").into_bytes();
+                    let _ = c.try_find_cached_region_by_key(&key, false).await;
+                    let _ = c
+                        .get_cached_region_by_ver_id(&RegionVerId {
+                            id: i + 1,
+                            conf_ver: 1,
+                            ver: 1,
+                        })
+                        .await;
+                    n += 1;
+                }
+            }));
+        }
+
+        // Interleave rapid snapshot rebuilds with invalidations and version bumps.
+        for round in 0..40u64 {
+            let target = round % 32;
+            cache
+                .invalidate_region_cache(RegionVerId {
+                    id: target + 1,
+                    conf_ver: 1,
+                    ver: 1,
+                })
+                .await;
+            cache.add_region(make_reg(target + 32, round + 2)).await;
+            tokio::task::yield_now().await;
+        }
+
+        // Final deterministic state: invalidate 0..32 (ver 1), leave 32..64 at latest ver.
+        for i in 0..32u64 {
+            cache
+                .invalidate_region_cache(RegionVerId {
+                    id: i + 1,
+                    conf_ver: 1,
+                    ver: 1,
+                })
+                .await;
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.await.unwrap();
+        }
+
+        // Wait for coalesced background publisher to converge after writers quiesce, then assert
+        // snapshot == authoritative map.
+        for _ in 0..200 {
+            if cache.core.region_read_snap.load().is_some() && !cache.core.is_region_snap_dirty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cache.core.region_read_snap.load().is_some());
+        assert!(!cache.core.is_region_snap_dirty());
+        for i in 32..64u64 {
+            let key = format!("k{i:06}a").into_bytes();
+            assert!(cache
+                .try_find_cached_region_by_key(&key, false)
+                .await
+                .is_some());
+        }
+        for i in 0..32u64 {
+            let key = format!("k{i:06}a").into_bytes();
+            assert!(
+                cache
+                    .try_find_cached_region_by_key(&key, false)
+                    .await
+                    .is_none(),
+                "stale region {i} survived in snapshot!"
+            );
+            assert!(cache
+                .get_cached_region_by_ver_id(&RegionVerId {
+                    id: i + 1,
+                    conf_ver: 1,
+                    ver: 1,
+                })
+                .await
+                .is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_snapshot_window_never_returns_old_region_for_split_merge_leader_or_delete() {
+        use std::time::Duration;
+
+        use super::EpochNotMatchOutcome;
+        use super::RegionCacheConfig;
+        use crate::RegionVerId;
+
+        let make_region =
+            |id: u64, ver: u64, conf_ver: u64, start: Vec<u8>, end: Vec<u8>, leader_store: u64| {
+                let r = metapb::Region {
+                    id,
+                    start_key: start,
+                    end_key: end,
+                    region_epoch: Some(metapb::RegionEpoch {
+                        conf_ver,
+                        version: ver,
+                    }),
+                    peers: vec![
+                        metapb::Peer {
+                            id: id * 10 + 1,
+                            store_id: 1,
+                            ..Default::default()
+                        },
+                        metapb::Peer {
+                            id: id * 10 + 2,
+                            store_id: 2,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let leader = r.peers.iter().find(|p| p.store_id == leader_store).cloned();
+                RegionWithLeader::new(r, leader)
+            };
+
+        let wait_converged = |cache: Arc<RegionCache<MockRetryClient>>| async move {
+            for _ in 0..200 {
+                if cache.core.region_read_snap.load().is_some()
+                    && !cache.core.is_region_snap_dirty()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("snapshot did not converge within timeout");
+        };
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = Arc::new(RegionCache::with_config(
+            pd,
+            RegionCacheConfig {
+                gc_interval: Duration::ZERO,
+                store_refresh_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        ));
+
+        // Seed [a, z) (id=10, ver=1, leader=1) and wait for initial clean snapshot.
+        let r0 = make_region(10, 1, 1, b"a".to_vec(), b"z".to_vec(), 1);
+        cache.add_region(r0.clone()).await;
+        wait_converged(Arc::clone(&cache)).await;
+
+        // 1. Leader change during stale-snapshot window (before 100ms background rebuild):
+        cache
+            .update_leader(
+                r0.ver_id(),
+                metapb::Peer {
+                    id: 102,
+                    store_id: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cache.core.is_region_snap_dirty());
+        let got = cache
+            .get_region_by_key(&Key::from(b"b".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(got.leader.as_ref().unwrap().store_id, 2);
+        let got_by_id = cache.get_region_by_id(10).await.unwrap();
+        assert_eq!(got_by_id.leader.as_ref().unwrap().store_id, 2);
+        let got_by_ver = cache
+            .get_cached_region_by_ver_id(&r0.ver_id())
+            .await
+            .unwrap();
+        assert_eq!(got_by_ver.leader.as_ref().unwrap().store_id, 2);
+        wait_converged(Arc::clone(&cache)).await;
+
+        // 2. Split [a, z) -> [a, m) (id=10, ver=2) + [m, z) (id=11, ver=2) during stale window:
+        let split_l = make_region(10, 2, 1, b"a".to_vec(), b"m".to_vec(), 2);
+        let split_r = make_region(11, 2, 1, b"m".to_vec(), b"z".to_vec(), 2);
+        assert_eq!(
+            cache
+                .on_region_epoch_not_match(
+                    r0.ver_id(),
+                    Some(2),
+                    vec![(*split_l.region).clone(), (*split_r.region).clone()],
+                )
+                .await,
+            EpochNotMatchOutcome::Updated
+        );
+        assert!(cache.core.is_region_snap_dirty());
+        assert!(cache
+            .get_cached_region_by_ver_id(&r0.ver_id())
+            .await
+            .is_none());
+        assert_eq!(
+            cache
+                .get_region_by_key(&Key::from(b"b".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            split_l.ver_id()
+        );
+        assert_eq!(
+            cache
+                .get_region_by_key(&Key::from(b"y".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            split_r.ver_id()
+        );
+        assert_eq!(
+            cache
+                .get_region_by_end_key(&Key::from(b"m".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            split_l.ver_id()
+        );
+        let scanned = cache.scan_regions_from_cache(b"a", b"z", 10, true).await;
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0].ver_id(), split_l.ver_id());
+        assert_eq!(scanned[1].ver_id(), split_r.ver_id());
+        wait_converged(Arc::clone(&cache)).await;
+
+        // 3. Merge [a, m) + [m, z) -> [a, z) (id=10, ver=3) during stale window:
+        let merged = make_region(10, 3, 1, b"a".to_vec(), b"z".to_vec(), 1);
+        assert_eq!(
+            cache
+                .on_region_epoch_not_match(
+                    split_l.ver_id(),
+                    Some(1),
+                    vec![(*merged.region).clone()],
+                )
+                .await,
+            EpochNotMatchOutcome::Updated
+        );
+        assert!(cache.core.is_region_snap_dirty());
+        assert!(cache
+            .get_cached_region_by_ver_id(&split_l.ver_id())
+            .await
+            .is_none());
+        assert!(cache
+            .get_cached_region_by_ver_id(&split_r.ver_id())
+            .await
+            .is_none());
+        assert_eq!(
+            cache
+                .get_region_by_key(&Key::from(b"b".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            merged.ver_id()
+        );
+        assert_eq!(
+            cache
+                .get_region_by_key(&Key::from(b"y".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            merged.ver_id()
+        );
+        let scanned_after_merge = cache.scan_regions_from_cache(b"a", b"z", 10, true).await;
+        assert_eq!(scanned_after_merge.len(), 1);
+        assert_eq!(scanned_after_merge[0].ver_id(), merged.ver_id());
+        wait_converged(Arc::clone(&cache)).await;
+
+        // 4. Deletion (invalidate_region_cache) during stale window:
+        cache.invalidate_region_cache(merged.ver_id()).await;
+        assert!(cache.core.is_region_snap_dirty());
+        assert!(cache
+            .get_cached_region_by_ver_id(&merged.ver_id())
+            .await
+            .is_none());
+        assert!(cache
+            .try_find_cached_region_by_key(b"b", false)
+            .await
+            .is_none());
+        assert!(cache
+            .scan_regions_from_cache(b"a", b"z", 10, false)
+            .await
+            .is_empty());
+        wait_converged(Arc::clone(&cache)).await;
+        assert!(cache
+            .get_cached_region_by_ver_id(&merged.ver_id())
+            .await
+            .is_none());
+        assert!(cache
+            .core
+            .region_read_snap
+            .load()
+            .as_ref()
+            .unwrap()
+            .sorted_regions
+            .is_empty());
+
+        // Verify delta-converged snapshot still works for new inserts in a previously empty cache.
+        let r_new = make_region(20, 1, 1, b"d".to_vec(), b"f".to_vec(), 1);
+        cache.add_region(r_new.clone()).await;
+        assert!(cache.core.is_region_snap_dirty());
+        assert_eq!(
+            cache
+                .get_region_by_key(&Key::from(b"e".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            RegionVerId {
+                id: 20,
+                conf_ver: 1,
+                ver: 1,
+            }
+        );
+        wait_converged(Arc::clone(&cache)).await;
+        assert_eq!(
+            cache
+                .get_region_by_key(&Key::from(b"e".to_vec()))
+                .await
+                .unwrap()
+                .ver_id(),
+            r_new.ver_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_build_failure_discards_snapshot_and_recovers_with_full_rebuild() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = Arc::new(RegionCache::new(pd));
+
+        let make_region = |id: u64, ver: u64, start: Vec<u8>, end: Vec<u8>, leader_store: u64| {
+            let region = metapb::Region {
+                id,
+                start_key: start,
+                end_key: end,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: ver,
+                }),
+                peers: vec![
+                    metapb::Peer {
+                        id: 1,
+                        store_id: 1,
+                        ..Default::default()
+                    },
+                    metapb::Peer {
+                        id: 2,
+                        store_id: 2,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let leader = metapb::Peer {
+                id: leader_store,
+                store_id: leader_store,
+                ..Default::default()
+            };
+            RegionWithLeader::new(region, Some(leader))
+        };
+
+        let wait_converged = |cache: Arc<RegionCache<MockRetryClient>>| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if cache.core.region_read_snap.load().is_some()
+                    && !cache.core.is_region_snap_dirty()
+                    && !cache.core.fail_next_snap_build.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("region_read_snap did not converge after injected build failure");
+        };
+
+        // 1. Seed initial regions and wait for the initial clean snapshot.
+        let r1 = make_region(1, 1, b"a".to_vec(), b"m".to_vec(), 1);
+        let r2 = make_region(2, 1, b"m".to_vec(), b"t".to_vec(), 1);
+        cache.add_region(r1.clone()).await;
+        cache.add_region(r2.clone()).await;
+        wait_converged(Arc::clone(&cache)).await;
+
+        // 2. Inject a panic into the next background delta-apply build AFTER deltas are drained.
+        cache
+            .core
+            .fail_next_snap_build
+            .store(true, Ordering::Release);
+        let r3 = make_region(3, 1, b"t".to_vec(), b"x".to_vec(), 2);
+        cache.add_region(r3.clone()).await;
+        let new_leader = metapb::Peer {
+            id: 2,
+            store_id: 2,
+            ..Default::default()
+        };
+        cache
+            .update_leader(r1.ver_id(), new_leader.clone())
+            .await
+            .unwrap();
+
+        // 3. Wait for the failed delta pass to discard the snapshot and recover via a full rebuild.
+        wait_converged(Arc::clone(&cache)).await;
+        {
+            let snap_guard = cache.core.region_read_snap.load();
+            let snap = snap_guard.as_ref().expect("recovered snapshot must exist");
+            assert_eq!(
+                snap.gen,
+                cache.core.region_write_gen.load(Ordering::Acquire)
+            );
+
+            let snap_r1 = snap
+                .find_by_key(b"b")
+                .expect("r1 must be in recovered snap");
+            assert!(!snap_r1.is_invalidated());
+            assert_eq!(
+                snap_r1.region.leader.as_ref().unwrap().store_id,
+                2,
+                "leader update drained by failed delta pass must be restored by full rebuild"
+            );
+
+            let snap_r2 = snap
+                .find_by_key(b"n")
+                .expect("r2 must be in recovered snap");
+            assert!(!snap_r2.is_invalidated());
+
+            let snap_r3 = snap
+                .find_by_key(b"u")
+                .expect("r3 must be in recovered snap");
+            assert!(!snap_r3.is_invalidated());
+            assert_eq!(snap_r3.region.ver_id(), r3.ver_id());
+        }
+
+        // 4. Subsequent steady-state delta builds continue working cleanly on top of the recovered snapshot.
+        let r4 = make_region(4, 1, b"x".to_vec(), b"z".to_vec(), 1);
+        cache.add_region(r4.clone()).await;
+        wait_converged(Arc::clone(&cache)).await;
+        {
+            let snap_guard = cache.core.region_read_snap.load();
+            let snap = snap_guard.as_ref().unwrap();
+            assert!(!cache.core.is_snap_dirty(snap));
+            assert_eq!(snap.sorted_regions.len(), 4);
+            assert!(snap.find_by_key(b"u").is_some_and(|e| !e.is_invalidated()));
+            assert!(snap.find_by_key(b"y").is_some_and(|e| !e.is_invalidated()));
+        }
+    }
+
+    #[test]
+    fn snapshot_rebuild_works_without_tokio_runtime_and_stops_on_shutdown_drop() {
+        use std::sync::Weak;
+        use std::time::Duration;
+
+        use super::RegionCacheConfig;
+
+        // 1. Outside any Tokio runtime: add/read/invalidate work with zero panic (fallback path).
+        let pd = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::with_config(
+            pd,
+            RegionCacheConfig {
+                gc_interval: Duration::ZERO,
+                store_refresh_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let region = metapb::Region {
+            id: 42,
+            start_key: b"a".to_vec(),
+            end_key: b"z".to_vec(),
+            region_epoch: Some(metapb::RegionEpoch {
+                conf_ver: 1,
+                version: 1,
+            }),
+            peers: vec![metapb::Peer {
+                id: 1,
+                store_id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let leader = region.peers[0].clone();
+        let rwl = RegionWithLeader::new(region, Some(leader));
+        futures::executor::block_on(cache.add_region(rwl.clone()));
+        assert!(cache.core.region_read_snap.load().is_none());
+        assert_eq!(
+            futures::executor::block_on(cache.get_region_by_key(&Key::from(b"m".to_vec())))
+                .unwrap()
+                .ver_id(),
+            rwl.ver_id()
+        );
+        futures::executor::block_on(cache.invalidate_region_cache(rwl.ver_id()));
+        assert!(
+            futures::executor::block_on(cache.get_cached_region_by_ver_id(&rwl.ver_id())).is_none()
+        );
+
+        // 2. Inside a Tokio runtime: dropping RegionCache stops any active rebuild task promptly
+        //    and releases the core (Weak::upgrade becomes None).
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let weak_core: Weak<super::RegionCacheCore> = rt.block_on(async {
+            let pd = Arc::new(MockRetryClient::default());
+            let cache = RegionCache::with_config(
+                pd,
+                RegionCacheConfig {
+                    gc_interval: Duration::ZERO,
+                    store_refresh_interval: Duration::ZERO,
+                    ..Default::default()
+                },
+            );
+            cache.add_region(rwl.clone()).await;
+            let weak = Arc::downgrade(&cache.core);
+            drop(cache);
+            weak
+        });
+        for _ in 0..100 {
+            if weak_core.upgrade().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            weak_core.upgrade().is_none(),
+            "background snapshot rebuild task leaked RegionCacheCore after Drop"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_658_region_cache_hit_scaling() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+
+        use super::RegionCacheConfig;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        const RUNS: usize = 3;
+        const SECS: f64 = 1.5;
+        const THREADS: [usize; 3] = [1, 4, 8];
+        const NUM_REGIONS: usize = 1024;
+
+        fn median(mut xs: Vec<f64>) -> f64 {
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            xs[xs.len() / 2]
+        }
+
+        let build_cache = || -> (Arc<RegionCache<MockRetryClient>>, Vec<Key>, Vec<RegionId>) {
+            let pd = Arc::new(MockRetryClient::default());
+            let cache = Arc::new(RegionCache::with_config(
+                pd,
+                RegionCacheConfig {
+                    gc_interval: std::time::Duration::ZERO,
+                    store_refresh_interval: std::time::Duration::ZERO,
+                    ..Default::default()
+                },
+            ));
+            let mut keys = Vec::with_capacity(NUM_REGIONS);
+            let mut ids = Vec::with_capacity(NUM_REGIONS);
+            let mut stores = Vec::new();
+            for s in 1..=8u64 {
+                stores.push(Arc::new(metapb::Store {
+                    id: s,
+                    address: format!("127.0.0.1:{}", 20160 + s),
+                    state: metapb::StoreState::Up as i32,
+                    ..Default::default()
+                }));
+            }
+            rt.block_on(cache.core.apply_store_updates(stores, false));
+
+            let mut regs = Vec::with_capacity(NUM_REGIONS);
+            for i in 0..NUM_REGIONS {
+                let start = format!("k{i:06}").into_bytes();
+                let end = if i + 1 == NUM_REGIONS {
+                    Vec::new()
+                } else {
+                    format!("k{:06}", i + 1).into_bytes()
+                };
+                let lookup_key = Key::from(format!("k{i:06}a").into_bytes());
+                let store_id = (i as u64 % 8) + 1;
+                let region = metapb::Region {
+                    id: (i + 1) as u64,
+                    start_key: start,
+                    end_key: end,
+                    region_epoch: Some(metapb::RegionEpoch {
+                        conf_ver: 1,
+                        version: 1,
+                    }),
+                    peers: vec![metapb::Peer {
+                        id: (i as u64 + 1) * 10,
+                        store_id,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let leader = region.peers[0].clone();
+                regs.push(RegionWithLeader::new(region, Some(leader)));
+                keys.push(lookup_key);
+                ids.push((i + 1) as u64);
+            }
+            rt.block_on(cache.insert_regions_batch(&mut regs));
+            for _ in 0..200 {
+                if cache.core.region_read_snap.load().is_some()
+                    && !cache.core.is_region_snap_dirty()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(cache.core.region_read_snap.load().is_some());
+            (cache, keys, ids)
+        };
+
+        type BenchWorkFn =
+            fn(&RegionCache<MockRetryClient>, &[Key], &[RegionId], usize, u64) -> usize;
+        let run_mt = |name: &str, f: BenchWorkFn| {
+            println!("\n--- {name} ---");
+            let mut s_meds = Vec::new();
+            let mut p_meds = Vec::new();
+            for &t in &THREADS {
+                let mut s_runs = Vec::with_capacity(RUNS);
+                let mut p_runs = Vec::with_capacity(RUNS);
+                for _ in 0..RUNS {
+                    let (c, k, i) = build_cache();
+                    let k = Arc::new(k);
+                    let i = Arc::new(i);
+                    s_runs.push(exec_once(
+                        t,
+                        move |_| (Arc::clone(&c), Arc::clone(&k), Arc::clone(&i)),
+                        f,
+                    ));
+                    let privs: Vec<_> = (0..t)
+                        .map(|_| {
+                            let (c, k, i) = build_cache();
+                            (c, Arc::new(k), Arc::new(i))
+                        })
+                        .collect();
+                    p_runs.push(exec_once(
+                        t,
+                        move |tid| {
+                            (
+                                Arc::clone(&privs[tid].0),
+                                Arc::clone(&privs[tid].1),
+                                Arc::clone(&privs[tid].2),
+                            )
+                        },
+                        f,
+                    ));
+                }
+                let sm = median(s_runs.clone());
+                let pm = median(p_runs.clone());
+                s_meds.push((t, sm));
+                p_meds.push((t, pm));
+                println!(
+                    "  t={t}: SHARED {:>10.1} kops/s (runs: {:.1}/{:.1}/{:.1}) | PRIVATE {:>10.1} kops/s | SHARED/PRIVATE = {:5.1}%",
+                    sm / 1e3,
+                    s_runs[0] / 1e3,
+                    s_runs[1] / 1e3,
+                    s_runs[2] / 1e3,
+                    pm / 1e3,
+                    (sm / pm) * 100.0
+                );
+            }
+            println!(
+                "  summary: t8/t1 SHARED = {:.2}x | t8 SHARED/PRIVATE = {:.1}%",
+                s_meds[2].1 / s_meds[0].1,
+                (s_meds[2].1 / p_meds[2].1) * 100.0
+            );
+        };
+
+        fn exec_once<G, F>(threads: usize, get: G, f: F) -> f64
+        where
+            G: Fn(
+                usize,
+            ) -> (
+                Arc<RegionCache<MockRetryClient>>,
+                Arc<Vec<Key>>,
+                Arc<Vec<RegionId>>,
+            ),
+            F: Fn(&RegionCache<MockRetryClient>, &[Key], &[RegionId], usize, u64) -> usize
+                + Send
+                + Sync
+                + Copy
+                + 'static,
+        {
+            let barrier = Arc::new(Barrier::new(threads + 1));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut hs = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let (c, k, i) = get(tid);
+                let b = Arc::clone(&barrier);
+                let st = Arc::clone(&stop);
+                hs.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut ops = 0u64;
+                    let mut acc = 0usize;
+                    while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                        for _ in 0..128 {
+                            acc = acc.wrapping_add(f(&c, &k, &i, tid, ops));
+                            ops += 1;
+                        }
+                    }
+                    black_box(acc);
+                    ops
+                }));
+            }
+            barrier.wait();
+            let t0 = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_secs_f64(SECS));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut total = 0u64;
+            for h in hs {
+                total += h.join().unwrap();
+            }
+            total as f64 / t0.elapsed().as_secs_f64()
+        }
+
+        println!(
+            "=== #658 P0 AFTER client-rust RegionCache Read-Hit Scaling Bench ({SECS}s/pt, {RUNS} runs median, {NUM_REGIONS} regions) ==="
+        );
+
+        run_mt(
+            "5a. RegionCache::get_region_by_key (1 hot key)",
+            |c, k, _, _, _| {
+                let r = futures::executor::block_on(c.get_region_by_key(&k[512])).unwrap();
+                r.region.id as usize
+            },
+        );
+
+        run_mt(
+            "5b. RegionCache::get_region_by_key (1024 regions spread)",
+            |c, k, _, tid, ops| {
+                let idx = ((ops as usize).wrapping_add(tid * 131)) & (NUM_REGIONS - 1);
+                let r = futures::executor::block_on(c.get_region_by_key(&k[idx])).unwrap();
+                r.region.id as usize
+            },
+        );
+
+        run_mt(
+            "5c. RegionCache::get_region_by_id + get_store_by_id (rpc_context path, 1024 regions spread)",
+            |c, _, ids, tid, ops| {
+                let idx = ((ops as usize).wrapping_add(tid * 131)) & (NUM_REGIONS - 1);
+                let r = futures::executor::block_on(c.get_region_by_id(ids[idx])).unwrap();
+                let s = futures::executor::block_on(c.get_store_by_id(r.get_store_id().unwrap()))
+                    .unwrap();
+                s.address.len()
+            },
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_658_s1_100k_churn() {
+        use std::hint::black_box;
+        use std::sync::atomic::Ordering;
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        use super::RegionCacheConfig;
+
+        const NUM_REGIONS: usize = 100_000;
+        const READERS: usize = 8;
+        const SECS: u64 = 5;
+
+        // Build a tokio multi-thread runtime (so background tasks work when enabled).
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let make_region = |i: usize, ver: u64| {
+            let start = format!("k{i:07}").into_bytes();
+            let end = if i + 1 == NUM_REGIONS {
+                Vec::new()
+            } else {
+                format!("k{:07}", i + 1).into_bytes()
+            };
+            let store_id = (i as u64 % 8) + 1;
+            let region = metapb::Region {
+                id: (i + 1) as u64,
+                start_key: start,
+                end_key: end,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: ver,
+                }),
+                peers: vec![metapb::Peer {
+                    id: (i as u64 + 1) * 10,
+                    store_id,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let leader = region.peers[0].clone();
+            RegionWithLeader::new(region, Some(leader))
+        };
+
+        let build_100k = || {
+            let pd = Arc::new(MockRetryClient::default());
+            let cache = Arc::new(RegionCache::with_config(
+                pd,
+                RegionCacheConfig {
+                    gc_interval: Duration::ZERO,
+                    store_refresh_interval: Duration::ZERO,
+                    ..Default::default()
+                },
+            ));
+            let mut regions = Vec::with_capacity(NUM_REGIONS);
+            let mut keys = Vec::with_capacity(NUM_REGIONS);
+            for i in 0..NUM_REGIONS {
+                regions.push(make_region(i, 1));
+                keys.push(Key::from(format!("k{i:07}a").into_bytes()));
+            }
+            rt.block_on(cache.insert_regions_batch(&mut regions));
+            // Warm up read snapshot (past threshold + allow any async builder to finish).
+            for k in keys.iter().take(64) {
+                let _ = rt.block_on(cache.get_region_by_key(k)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            (cache, Arc::new(keys))
+        };
+
+        // Compact log-linear latency histogram in nanoseconds (covers 0ns..1s accurately).
+        // Bucket layout:
+        // - 0..1000: 100ns steps (0..100 us)
+        // - 1000..1900: 1us steps (100us..1000us)
+        // - 1900..2900: 100us steps (1ms..101ms)
+        // - 2900..3000: 10ms steps (101ms..1.1s+)
+        const HIST_LEN: usize = 3000;
+        fn hist_idx(ns: u64) -> usize {
+            if ns < 100_000 {
+                (ns / 100) as usize
+            } else if ns < 1_000_000 {
+                1000 + ((ns - 100_000) / 1_000) as usize
+            } else if ns < 101_000_000 {
+                1900 + ((ns - 1_000_000) / 100_000) as usize
+            } else {
+                (2900 + ((ns - 101_000_000) / 10_000_000) as usize).min(HIST_LEN - 1)
+            }
+        }
+        fn hist_bucket_us(idx: usize) -> f64 {
+            if idx < 1000 {
+                (idx as f64 + 0.5) * 0.1
+            } else if idx < 1900 {
+                100.0 + (idx - 1000) as f64 + 0.5
+            } else if idx < 2900 {
+                1000.0 + ((idx - 1900) as f64 + 0.5) * 100.0
+            } else {
+                101_000.0 + ((idx - 2900) as f64 + 0.5) * 10_000.0
+            }
+        }
+        fn percentile_us(hist: &[u64], pct: f64) -> f64 {
+            let total: u64 = hist.iter().sum();
+            if total == 0 {
+                return 0.0;
+            }
+            let target = ((total as f64) * pct).ceil() as u64;
+            let mut acc = 0u64;
+            for (i, &c) in hist.iter().enumerate() {
+                acc += c;
+                if acc >= target {
+                    return hist_bucket_us(i);
+                }
+            }
+            hist_bucket_us(hist.len() - 1)
+        }
+
+        println!("=== #658 S1 100k-Region Churn Bench ({NUM_REGIONS} regions, {READERS} readers + 1 writer, {SECS}s/rate) ===");
+        let (cache, keys) = build_100k();
+
+        for &writes_per_sec in &[0u64, 100u64, 1000u64] {
+            let barrier = Arc::new(Barrier::new(READERS + 2));
+            let stop = Arc::new(AtomicBool::new(false));
+            let handle = rt.handle().clone();
+
+            let mut reader_hs = Vec::with_capacity(READERS);
+            for tid in 0..READERS {
+                let c = Arc::clone(&cache);
+                let k = Arc::clone(&keys);
+                let b = Arc::clone(&barrier);
+                let st = Arc::clone(&stop);
+                let h = handle.clone();
+                reader_hs.push(std::thread::spawn(move || {
+                    let _g = h.enter();
+                    let mut hist = vec![0u64; HIST_LEN];
+                    let mut ops = 0u64;
+                    let mut max_ns = 0u64;
+                    let mut acc = 0usize;
+                    let mut rng: u64 = (tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    b.wait();
+                    while !st.load(Ordering::Relaxed) {
+                        for i in 0..64 {
+                            // Fast xorshift64 across all 100,000 regions
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let idx = (rng as usize) % NUM_REGIONS;
+                            if i & 7 == 0 {
+                                // Measure latency on 1/8 of ops (captures every slow op accurately with minimal clock overhead)
+                                let t0 = Instant::now();
+                                let r = futures::executor::block_on(c.get_region_by_key(&k[idx]))
+                                    .unwrap();
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                hist[hist_idx(ns)] += 1;
+                                if ns > max_ns {
+                                    max_ns = ns;
+                                }
+                                acc = acc.wrapping_add(r.region.id as usize);
+                            } else {
+                                let r = futures::executor::block_on(c.get_region_by_key(&k[idx]))
+                                    .unwrap();
+                                acc = acc.wrapping_add(r.region.id as usize);
+                            }
+                            ops += 1;
+                        }
+                    }
+                    black_box(acc);
+                    (ops, hist, max_ns)
+                }));
+            }
+
+            // 1 writer thread paced at `writes_per_sec` (updates version of rotating regions via add_region).
+            let wc = Arc::clone(&cache);
+            let wb = Arc::clone(&barrier);
+            let wst = Arc::clone(&stop);
+            let wh = handle.clone();
+            let writer_h = std::thread::spawn(move || {
+                let _g = wh.enter();
+                let mut w_ops = 0u64;
+                let mut w_hist = vec![0u64; HIST_LEN];
+                let mut w_max_ns = 0u64;
+                let mut ver_base = 2u64 + writes_per_sec * 100;
+                wb.wait();
+                if writes_per_sec > 0 {
+                    let interval = Duration::from_nanos(1_000_000_000 / writes_per_sec);
+                    let start = Instant::now();
+                    let mut next_tick = start;
+                    while !wst.load(Ordering::Relaxed) {
+                        let now = Instant::now();
+                        if now < next_tick {
+                            let rem = next_tick - now;
+                            if rem > Duration::from_micros(200) {
+                                std::thread::sleep(rem - Duration::from_micros(100));
+                            } else {
+                                std::hint::spin_loop();
+                            }
+                            continue;
+                        }
+                        let idx = ((w_ops as usize) * 997) % NUM_REGIONS;
+                        ver_base += 1;
+                        let reg = make_region(idx, ver_base);
+                        let t0 = Instant::now();
+                        futures::executor::block_on(wc.add_region(reg));
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        w_hist[hist_idx(ns)] += 1;
+                        if ns > w_max_ns {
+                            w_max_ns = ns;
+                        }
+                        w_ops += 1;
+                        next_tick += interval;
+                    }
+                }
+                (w_ops, w_hist, w_max_ns)
+            });
+
+            barrier.wait();
+            let t0 = Instant::now();
+            std::thread::sleep(Duration::from_secs(SECS));
+            stop.store(true, Ordering::Relaxed);
+            let elapsed = t0.elapsed().as_secs_f64();
+
+            let mut total_ops = 0u64;
+            let mut merged = vec![0u64; HIST_LEN];
+            let mut max_ns = 0u64;
+            for h in reader_hs {
+                let (ops, hist, m) = h.join().unwrap();
+                total_ops += ops;
+                if m > max_ns {
+                    max_ns = m;
+                }
+                for (a, b) in merged.iter_mut().zip(hist.iter()) {
+                    *a += *b;
+                }
+            }
+            let (w_ops, w_hist, w_max_ns) = writer_h.join().unwrap();
+            println!(
+                "  writes={:>4}/s (actual {:>6.1}/s): read {:>8.1} kops/s | read p50={:>6.1}us p99={:>8.1}us p99.9={:>8.1}us max={:>8.1}us | write p99={:>8.1}us max={:>8.1}us",
+                writes_per_sec,
+                w_ops as f64 / elapsed,
+                (total_ops as f64 / elapsed) / 1e3,
+                percentile_us(&merged, 0.50),
+                percentile_us(&merged, 0.99),
+                percentile_us(&merged, 0.999),
+                max_ns as f64 / 1e3,
+                percentile_us(&w_hist, 0.99),
+                w_max_ns as f64 / 1e3,
+            );
+        }
     }
 }
