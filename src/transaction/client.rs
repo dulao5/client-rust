@@ -523,6 +523,19 @@ impl Client {
         self.pd.get_resource_control()
     }
 
+    /// Dynamically update this client's per-store in-flight request limit (`tidb_store_limit`).
+    ///
+    /// Values `<= 0` disable the limit (default: `0`). Requests already in flight when the limit
+    /// changes finish normally without hanging or leaking slots.
+    pub fn set_store_limit(&self, limit: i64) {
+        self.pd.set_store_limit(limit);
+    }
+
+    /// Return this client's current per-store in-flight request limit (`<= 0` means unlimited).
+    pub fn store_limit(&self) -> i64 {
+        self.pd.store_limit()
+    }
+
     /// Fetch MVCC debug metadata for `key` (`MvccGetByKey`).
     ///
     /// Encodes `key` for the client's configured keyspace (`KeyMode::Txn`), locates the single

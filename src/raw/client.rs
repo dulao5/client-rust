@@ -130,6 +130,18 @@ impl Client<PdRpcClient> {
         })
     }
 
+    /// Dynamically update this client's per-store in-flight request limit (`tidb_store_limit`).
+    ///
+    /// Values `<= 0` disable the limit (default: `0`).
+    pub fn set_store_limit(&self, limit: i64) {
+        self.rpc.set_store_limit(limit);
+    }
+
+    /// Return this client's current per-store in-flight request limit (`<= 0` means unlimited).
+    pub fn store_limit(&self) -> i64 {
+        self.rpc.store_limit()
+    }
+
     // go: client-go rawkv.Client.SetColumnFamily L3
     // go: client-go rawkv.SetColumnFamily L3
     /// Create a new client which is a clone of `self`, but which uses an explicit column family for

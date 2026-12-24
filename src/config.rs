@@ -64,6 +64,10 @@ pub struct Config {
     /// example [`DEFAULT_TIKV_DIAL_TIMEOUT`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tikv_dial_timeout: Option<Duration>,
+    /// Optional per-store in-flight request limit (`client-go` `tikv-client.store-limit` /
+    /// `tidb_store_limit`). `0` (the default) disables the limit with zero hot-path overhead.
+    #[serde(default)]
+    pub store_limit: i64,
 }
 
 // go: client-go config.DefaultPDClient L2
@@ -112,6 +116,7 @@ impl Default for Config {
             pd_init_max_retries: DEFAULT_PD_INIT_MAX_RETRIES,
             pd_init_retry_interval: DEFAULT_PD_INIT_RETRY_INTERVAL,
             tikv_dial_timeout: None,
+            store_limit: 0,
         }
     }
 }
@@ -305,6 +310,14 @@ impl Config {
         self.pd_init_retry_interval = interval;
         self
     }
+
+    // go: client-go config.TiKVClient.StoreLimit L2
+    /// Set the initial per-store in-flight request limit (`0` = unlimited, default).
+    #[must_use]
+    pub fn with_store_limit(mut self, limit: i64) -> Self {
+        self.store_limit = limit;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +437,23 @@ mod tests {
         let custom_json = serde_json::to_string(&custom).unwrap();
         assert!(custom_json.contains("tikv-dial-timeout"), "{custom_json}");
         let decoded: Config = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn store_limit_defaults_to_zero_and_roundtrips() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.store_limit, 0);
+
+        let from_empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.store_limit, 0);
+
+        let custom = Config::default().with_store_limit(128);
+        assert_eq!(custom.store_limit, 128);
+
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("store-limit"), "{json}");
+        let decoded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, custom);
     }
 }

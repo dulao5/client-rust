@@ -205,6 +205,11 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     fn narrow_batch_get_keys(&mut self, _keys: Vec<Vec<u8>>) -> bool {
         false
     }
+
+    /// Attach `limiter` when `tidb_store_limit` became non-zero after this plan was constructed
+    /// (zero-cost no-op while `limit <= 0`).
+    #[doc(hidden)]
+    fn refresh_store_limiter(&mut self, _limiter: Option<&Arc<crate::store_limit::StoreLimiter>>) {}
 }
 
 /// The simplest plan which just dispatches a request to a specific kv server.
@@ -228,11 +233,13 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) rpc_trace_observer: Option<crate::RpcTraceObserver>,
     /// Optional `Context.source_stmt.{connection_id, session_alias}` injected on outbound RPCs.
     pub(crate) source_stmt: Option<crate::SourceStmtInfo>,
-    /// Target store address captured in `apply_store` only when `rpc_target_observer` or
-    /// `rpc_trace_observer` is `Some`.
+    /// Target store address captured in `apply_store` only when `rpc_target_observer`,
+    /// `rpc_trace_observer`, or an active `store_limiter` needs it.
     pub(crate) target_addr: Option<String>,
     /// Target region ID captured when targeting a region for [`Self::rpc_trace_observer`].
     pub(crate) target_region_id: u64,
+    /// Target TiKV store ID captured in `apply_store` / `set_target` for [`Self::store_limiter`].
+    pub(crate) target_store_id: u64,
     /// Active `SendReqCtx`-equivalent grouping ID (`0` until first traced attempt).
     pub(crate) trace_send_seq: u64,
     /// Zero-based attempt index within [`Self::trace_send_seq`].
@@ -244,6 +251,8 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) stale_read: Option<StaleRead>,
     /// Optional client-side resource group controller (RU accounting and per-group priority override).
     pub(crate) resource_control: Option<Arc<crate::ResourceGroupController>>,
+    /// Per-client per-store in-flight request limiter (`None` when `limit <= 0` at plan build).
+    pub(crate) store_limiter: Option<Arc<crate::store_limit::StoreLimiter>>,
     /// Number of Voter + Learner peers in the target region (client-go `req.ReplicaNumber`),
     /// defaulting to `1` when peer metadata is absent.
     pub(crate) replica_number: i64,
@@ -530,6 +539,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     fn set_target(&mut self, region: &RegionWithLeader, peer: &metapb::Peer, replica_read: bool) {
         self.target_region_id = region.region.id;
+        self.target_store_id = peer.store_id;
         self.replica_number = region_replica_number(&region.region);
         self.request.set_target(region, peer, replica_read);
         // go: client-go locate.RegionRequestSender.SendReqCtx L2
@@ -572,6 +582,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         }
         let stale_read = stale_read && active;
         self.target_region_id = region.region.id;
+        self.target_store_id = peer.store_id;
         self.request.set_target(region, peer, replica_read);
         if stale_read {
             self.request.set_stale_read(true);
@@ -674,7 +685,25 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         }
     }
 
+    fn refresh_store_limiter(&mut self, limiter: Option<&Arc<crate::store_limit::StoreLimiter>>) {
+        if self.store_limiter.is_none() {
+            if let Some(limiter) = limiter {
+                if limiter.limit() > 0 {
+                    self.store_limiter = Some(Arc::clone(limiter));
+                }
+            }
+        }
+    }
+
     async fn execute(&self) -> Result<Self::Result> {
+        // go: client-go locate.RegionRequestSender.trySend L2
+        let _store_token = match &self.store_limiter {
+            Some(limiter) if self.target_store_id != 0 => limiter.acquire_if_enabled(
+                self.target_store_id,
+                self.target_addr.as_deref().unwrap_or(""),
+            )?,
+            _ => None,
+        };
         let stats = tikv_stats(self.request.label());
         // client-go `ClientHelper.SendReqCtx`: `req.ResolvedLocks = resolvedLocks.GetAll()`,
         // `req.CommittedLocks = committedLocks.GetAll()` on every send.
@@ -779,6 +808,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         } else {
             (kv_client.dispatch(request).await, None, None)
         };
+        drop(_store_token);
         let result = stats.done(result);
         if let (Some((controller, is_write)), Ok(resp)) = (rc_active, &result) {
             let (read_bytes, kv_cpu) =
@@ -1436,6 +1466,7 @@ where
                 return CandidateAttempt::MapRegionToStoreError(err);
             }
         };
+        plan.refresh_store_limiter(pd_client.store_limiter());
         if let Err(error) = plan.apply_store(&region_store) {
             // Applying a successfully mapped Store mutates the request. This is
             // not a PD/connection lookup failure and trying another peer cannot
@@ -2900,6 +2931,13 @@ macro_rules! forward_target_plan_methods {
 
         fn restart_batch_get(&mut self, same_region: bool) {
             self.inner.restart_batch_get(same_region);
+        }
+
+        fn refresh_store_limiter(
+            &mut self,
+            limiter: Option<&Arc<crate::store_limit::StoreLimiter>>,
+        ) {
+            self.inner.refresh_store_limiter(limiter);
         }
     };
 }
@@ -9884,5 +9922,207 @@ mod test {
             .await
             .unwrap();
         assert_eq!(pw_stats.time_detail(), crate::TimeDetailSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn store_limit_get_rejects_without_retry_or_invalidation_and_handles_dynamic_resize_and_cancel(
+    ) {
+        use std::any::Any;
+        use std::sync::atomic::AtomicBool;
+
+        use crate::mock::MockKvClient;
+
+        struct GateGetClient {
+            block: AtomicBool,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            dispatches: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl crate::store::KvClient for GateGetClient {
+            async fn dispatch(&self, req: &dyn crate::store::Request) -> Result<Box<dyn Any>> {
+                self.dispatches.fetch_add(1, AtomicOrdering::SeqCst);
+                if self.block.load(AtomicOrdering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                if req.as_any().is::<kvrpcpb::GetRequest>() {
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        value: b"ok".to_vec(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(bg) = req.as_any().downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: bg
+                            .keys
+                            .iter()
+                            .map(|k| kvrpcpb::KvPair {
+                                key: k.clone(),
+                                value: b"ok".to_vec(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request {}", req.label());
+            }
+        }
+
+        let kv = Arc::new(GateGetClient {
+            block: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            dispatches: AtomicUsize::new(0),
+        });
+        let kv_hook = Arc::clone(&kv);
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let inv_hook = Arc::clone(&invalidations);
+        let r1 = multi_peer_region(101, vec![], b"m".to_vec(), 1, &[1, 2, 3]);
+        let r2 = multi_peer_region(102, b"m".to_vec(), vec![], 1, &[1, 2, 3]);
+        let r1_for_key = r1.clone();
+        let r2_for_key = r2.clone();
+
+        let pd = Arc::new(
+            MockPdClient::new(MockKvClient::default())
+                .with_store_limit(1)
+                .with_region_for_key_hook(move |k| {
+                    let bytes: &[u8] = k.as_ref();
+                    if bytes < b"m".as_slice() {
+                        Ok(r1_for_key.clone())
+                    } else {
+                        Ok(r2_for_key.clone())
+                    }
+                })
+                .with_invalidate_region_hook(move |_| {
+                    inv_hook.fetch_add(1, AtomicOrdering::SeqCst);
+                })
+                .with_map_region_to_store_hook(move |r| {
+                    let sid = r.leader.as_ref().map_or(1, |p| p.store_id);
+                    Ok(
+                        crate::store::RegionStore::new(r, Arc::clone(&kv_hook) as _).with_store(
+                            Arc::new(metapb::Store {
+                                id: sid,
+                                address: format!("10.0.2.{sid}:20160"),
+                                ..Default::default()
+                            }),
+                        ),
+                    )
+                }),
+        );
+
+        let run_get = |pd: Arc<MockPdClient>, key: &[u8]| {
+            let key = key.to_vec();
+            async move {
+                let req = kvrpcpb::GetRequest {
+                    key,
+                    version: 100,
+                    ..Default::default()
+                };
+                crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+                    .retry_multi_region(Backoff::time_budget(5_000))
+                    .merge(CollectSingle)
+                    .post_process_default()
+                    .plan()
+                    .execute()
+                    .await
+            }
+        };
+
+        // 1. First Get holds store 1's single slot; second Get fails fast with TokenLimit without
+        //    retrying, failing over to peers 2/3, or invalidating the region cache.
+        let mut h1 = tokio::spawn(run_get(Arc::clone(&pd), b"a"));
+        kv.entered.notified().await;
+        assert_eq!(pd.store_limit_inflight(1), 1);
+
+        let err = run_get(Arc::clone(&pd), b"a").await.unwrap_err();
+        assert!(matches!(err, Error::TokenLimit { store_id: 1 }), "{err:?}");
+        assert_eq!(kv.dispatches.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(invalidations.load(AtomicOrdering::SeqCst), 0);
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let families = prometheus::gather();
+            let hit = families
+                .iter()
+                .find(|f| f.get_name() == "tidb_tikvclient_get_store_limit_token_error")
+                .and_then(|f| {
+                    f.get_metric().iter().find(|m| {
+                        m.get_label()
+                            .iter()
+                            .any(|l| l.get_name() == "address" && l.get_value() == "10.0.2.1:20160")
+                            && m.get_label()
+                                .iter()
+                                .any(|l| l.get_name() == "store" && l.get_value() == "1")
+                    })
+                });
+            assert!(
+                hit.is_some_and(|m| m.get_counter().get_value() >= 1.0),
+                "expected tidb_tikvclient_get_store_limit_token_error{{address=\"10.0.2.1:20160\",store=\"1\"}}"
+            );
+        }
+
+        // 2. Disable limit (1 -> 0) while h1 is in flight: new requests pass with no guard;
+        //    cancelling h1 releases its slot so re-enabling starts cleanly at 0.
+        pd.set_store_limit(0);
+        kv.block.store(false, AtomicOrdering::Release);
+        assert_eq!(
+            run_get(Arc::clone(&pd), b"a").await.unwrap(),
+            Some(b"ok".to_vec())
+        );
+        assert_eq!(pd.store_limit_inflight(1), 1);
+        h1.abort();
+        let _ = (&mut h1).await;
+        assert_eq!(pd.store_limit_inflight(1), 0);
+
+        // 3. Re-enable limit = 1 and fan out a 2-region BatchGet to the same store 1 while
+        //    blocking: shard 1 holds the single slot so shard 2 fails fast with TokenLimit; once
+        //    shard 1 completes, BatchGet surfaces TokenLimit and leaves inflight == 0.
+        pd.set_store_limit(1);
+        kv.block.store(true, AtomicOrdering::Release);
+        let bg_req = kvrpcpb::BatchGetRequest {
+            keys: vec![b"a".to_vec(), b"z".to_vec()],
+            version: 100,
+            ..Default::default()
+        };
+        let bg_pd = Arc::clone(&pd);
+        let bg_handle = tokio::spawn(async move {
+            crate::request::PlanBuilder::new(bg_pd, Keyspace::Disable, bg_req)
+                .retry_multi_region(Backoff::time_budget(5_000))
+                .plan()
+                .execute()
+                .await
+        });
+        kv.entered.notified().await;
+        // Let the sibling shard attempt acquisition and hit TokenLimit before unblocking shard 1.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pd.store_limit_inflight(1), 1);
+        kv.release.notify_one();
+        let bg_err = bg_handle.await.unwrap().unwrap_err();
+        assert!(
+            matches!(bg_err, Error::TokenLimit { store_id: 1 }),
+            "{bg_err:?}"
+        );
+        assert_eq!(pd.store_limit_inflight(1), 0);
+
+        // 4. Raise limit to 2: both regions succeed concurrently and release cleanly on return.
+        pd.set_store_limit(2);
+        kv.block.store(false, AtomicOrdering::Release);
+        let bg_req2 = kvrpcpb::BatchGetRequest {
+            keys: vec![b"a".to_vec(), b"z".to_vec()],
+            version: 100,
+            ..Default::default()
+        };
+        let res = crate::request::PlanBuilder::new(Arc::clone(&pd), Keyspace::Disable, bg_req2)
+            .retry_multi_region(Backoff::no_backoff())
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(pd.store_limit_inflight(1), 0);
     }
 }

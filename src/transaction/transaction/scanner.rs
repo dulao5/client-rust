@@ -6481,4 +6481,128 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn scanner_store_limit_releases_after_each_page_and_fails_fast() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateScanClient {
+            block: AtomicBool,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl crate::store::KvClient for GateScanClient {
+            async fn dispatch(
+                &self,
+                _req: &dyn crate::store::Request,
+            ) -> crate::Result<Box<dyn Any>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.block.load(Ordering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                let pairs = if n == 0 {
+                    vec![
+                        kvrpcpb::KvPair {
+                            key: vec![1u8],
+                            value: b"v1".to_vec(),
+                            ..Default::default()
+                        },
+                        kvrpcpb::KvPair {
+                            key: vec![2u8],
+                            value: b"v2".to_vec(),
+                            ..Default::default()
+                        },
+                    ]
+                } else {
+                    vec![]
+                };
+                Ok(Box::new(kvrpcpb::ScanResponse {
+                    pairs,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            }
+        }
+
+        let kv = Arc::new(GateScanClient {
+            block: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let kv_hook = Arc::clone(&kv);
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let inv_hook = Arc::clone(&invalidations);
+        let pd_client = Arc::new(
+            MockPdClient::new(MockKvClient::default())
+                .with_store_limit(1)
+                .with_invalidate_region_hook(move |_| {
+                    inv_hook.fetch_add(1, Ordering::SeqCst);
+                })
+                .with_map_region_to_store_hook(move |r| {
+                    let sid = r.leader.as_ref().map_or(1, |p| p.store_id);
+                    Ok(
+                        RegionStore::new(r, Arc::clone(&kv_hook) as _).with_store(Arc::new(
+                            metapb::Store {
+                                id: sid,
+                                address: format!("10.0.3.{sid}:20160"),
+                                ..Default::default()
+                            },
+                        )),
+                    )
+                }),
+        );
+
+        let txn = Transaction::new(
+            Timestamp::from_version(100),
+            Arc::clone(&pd_client),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(crate::RetryOptions::new(
+                    crate::Backoff::time_budget(5_000),
+                    crate::Backoff::no_backoff(),
+                )),
+            Keyspace::Disable,
+        );
+        let mut scanner = txn.owned_scanner(
+            (vec![1u8]..vec![9u8]).into(),
+            super::ScanOptions::default().batch_size(2),
+        );
+        // Fetch page 1 (2 rows); token must be released as soon as the Scan RPC returns,
+        // NOT held while the caller reads buffered rows from the page.
+        // (`MockPdClient::region1()` is hosted on store_id 41.)
+        let first = scanner.next().await.unwrap().expect("row 1");
+        assert_eq!(first, KvPair::new(vec![1u8], b"v1".to_vec()));
+        assert_eq!(pd_client.store_limit_inflight(41), 0);
+
+        // Now block the next page RPC in flight; a concurrent scanner fails fast with TokenLimit
+        // without retrying or invalidating the region cache.
+        kv.block.store(true, Ordering::Release);
+        let second = scanner.next().await.unwrap().expect("row 2 (buffered)");
+        assert_eq!(second, KvPair::new(vec![2u8], b"v2".to_vec()));
+        let mut page2_task = tokio::spawn(async move { scanner.next().await });
+        kv.entered.notified().await;
+        assert_eq!(pd_client.store_limit_inflight(41), 1);
+
+        let mut scanner2 = txn.owned_scanner(
+            (vec![1u8]..vec![9u8]).into(),
+            super::ScanOptions::default().batch_size(2),
+        );
+        let err = scanner2.next().await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::TokenLimit { store_id: 41 }),
+            "{err:?}"
+        );
+        assert_eq!(kv.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        // Dropping/aborting the in-flight page RPC releases the slot cleanly.
+        page2_task.abort();
+        let _ = (&mut page2_task).await;
+        assert_eq!(pd_client.store_limit_inflight(41), 0);
+    }
 }
