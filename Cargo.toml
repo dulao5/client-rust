@@ -29,6 +29,7 @@ members = [
 ]
 
 [dependencies]
+arc-swap = "1"
 async-recursion = "0.3"
 async-trait = "0.1"
 derive-new = "0.5"
