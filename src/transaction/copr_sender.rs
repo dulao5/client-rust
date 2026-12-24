@@ -760,6 +760,13 @@ impl<PdC: PdClient> CopSender<PdC> {
                 addr: region_store.store_address().to_owned(),
             });
 
+            // go: client-go locate.RegionRequestSender.trySend L2
+            let _store_token = match self.pd_client.store_limiter() {
+                Some(limiter) if target.peer.store_id != 0 => limiter
+                    .acquire_if_enabled(target.peer.store_id, region_store.store_address())?,
+                _ => None,
+            };
+
             // Same request as a fresh copy of the caller's: the context is the only part an
             // attempt changes.
             let mut rpc = CoprocessorRpc {
@@ -834,6 +841,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             } else {
                 (region_store.client.dispatch(&rpc).await, None)
             };
+            drop(_store_token);
             *req = rpc.inner;
             let result: Result<coprocessor::Response> = stats.done(dispatched).map(|resp| {
                 *resp
@@ -6215,5 +6223,157 @@ mod tests {
                 session_alias: "override".to_owned(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn cop_sender_store_limit_fails_fast_without_retry_invalidation_or_leak() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        struct GateKvClient {
+            block: AtomicBool,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            dispatches: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::store::KvClient for GateKvClient {
+            async fn dispatch(&self, _req: &dyn crate::store::Request) -> Result<Box<dyn Any>> {
+                self.dispatches.fetch_add(1, AtomicOrdering::SeqCst);
+                if self.block.load(AtomicOrdering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
+            }
+        }
+
+        let kv = Arc::new(GateKvClient {
+            block: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            dispatches: AtomicUsize::new(0),
+        });
+        let kv_hook = Arc::clone(&kv);
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let inv_hook = Arc::clone(&invalidations);
+        let mut region = MockPdClient::region1();
+        // 3 peers so any erroneous failover would hit store 2 or store 3.
+        Arc::make_mut(&mut region.region).peers = vec![
+            metapb::Peer {
+                id: 11,
+                store_id: 1,
+                ..Default::default()
+            },
+            metapb::Peer {
+                id: 12,
+                store_id: 2,
+                ..Default::default()
+            },
+            metapb::Peer {
+                id: 13,
+                store_id: 3,
+                ..Default::default()
+            },
+        ];
+        region.leader = Some(region.region.peers[0].clone());
+        let ver = region.ver_id();
+        let region_for_hook = region.clone();
+
+        let pd = Arc::new(
+            MockPdClient::new(MockKvClient::default())
+                .with_store_limit(1)
+                .with_region_for_id_hook(move |_| Ok(region_for_hook.clone()))
+                .with_invalidate_region_hook(move |_| {
+                    inv_hook.fetch_add(1, AtomicOrdering::SeqCst);
+                })
+                .with_map_region_to_store_hook(move |r| {
+                    let sid = r.leader.as_ref().map_or(1, |p| p.store_id);
+                    Ok(
+                        crate::store::RegionStore::new(r, Arc::clone(&kv_hook) as _).with_store(
+                            Arc::new(metapb::Store {
+                                id: sid,
+                                address: format!("10.0.1.{sid}:20160"),
+                                ..Default::default()
+                            }),
+                        ),
+                    )
+                }),
+        );
+
+        let s = CopSender::new(Arc::clone(&pd), Keyspace::Disable, Timestamp::default()).unwrap();
+
+        // Launch 1st Cop RPC that holds store 1's single slot.
+        let s1 = s.clone();
+        let ver1 = ver.clone();
+        let mut req1_handle = tokio::spawn(async move {
+            let mut bo = Backoff::time_budget(5_000);
+            s1.send(
+                &mut bo,
+                &ver1,
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+        });
+        kv.entered.notified().await;
+        assert_eq!(pd.store_limit_inflight(1), 1);
+
+        // 2nd Cop RPC fails fast with TokenLimit without retry, failover, backoff, or invalidation.
+        let mut bo2 = Backoff::time_budget(5_000);
+        let err = s
+            .send(
+                &mut bo2,
+                &ver,
+                coprocessor::Request::default(),
+                crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::TokenLimit { store_id: 1 }), "{err:?}");
+        assert_eq!(kv.dispatches.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(invalidations.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(bo2.total_sleep_ms(), 0);
+        #[cfg(feature = "client-go-metrics")]
+        {
+            let families = prometheus::gather();
+            let hit = families
+                .iter()
+                .find(|f| f.get_name() == "tidb_tikvclient_get_store_limit_token_error")
+                .and_then(|f| {
+                    f.get_metric().iter().find(|m| {
+                        m.get_label()
+                            .iter()
+                            .any(|l| l.get_name() == "address" && l.get_value() == "10.0.1.1:20160")
+                            && m.get_label()
+                                .iter()
+                                .any(|l| l.get_name() == "store" && l.get_value() == "1")
+                    })
+                });
+            assert!(
+                hit.is_some_and(|m| m.get_counter().get_value() >= 1.0),
+                "expected tidb_tikvclient_get_store_limit_token_error{{address=\"10.0.1.1:20160\",store=\"1\"}}"
+            );
+        }
+
+        // Cancel the in-flight request mid-RPC: slot must be released without leaking.
+        req1_handle.abort();
+        let _ = (&mut req1_handle).await;
+        assert_eq!(pd.store_limit_inflight(1), 0);
+
+        // Next request succeeds once slot is free.
+        kv.block.store(false, AtomicOrdering::Release);
+        let mut bo3 = Backoff::no_backoff();
+        s.send(
+            &mut bo3,
+            &ver,
+            coprocessor::Request::default(),
+            crate::transaction::DEFAULT_COPROCESSOR_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pd.store_limit_inflight(1), 0);
     }
 }

@@ -191,6 +191,10 @@ Use the async TransactionClient instead, or create and use SyncTransactionClient
     /// `ErrClientGetResourceGroup` / `NewResourceGroupNotExistErr`).
     #[error("{message}")]
     ResourceGroupError { name: String, message: String },
+    // go: client-go error.ErrTokenLimit.Error L1
+    /// Per-store in-flight request limit (`tidb_store_limit`) was reached for `store_id`.
+    #[error("Store token is up to the limit, store id = {store_id}.")]
+    TokenLimit { store_id: u64 },
 }
 
 impl Error {

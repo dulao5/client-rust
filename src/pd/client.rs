@@ -160,6 +160,11 @@ pub trait PdClient: Send + Sync + 'static {
         None
     }
 
+    /// Return the per-client [`StoreLimiter`](crate::store_limit::StoreLimiter), if supported.
+    fn store_limiter(&self) -> Option<&Arc<crate::store_limit::StoreLimiter>> {
+        None
+    }
+
     /// The network address of `store_id` (cached in `RegionCache`; reads through to PD on miss).
     /// Returns an empty string for test doubles that do not track store addresses.
     async fn store_address(&self, _store_id: StoreId) -> Result<String> {
@@ -775,6 +780,8 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     /// Optional client-side resource group controller (RU calculation, PD coefficient hot-reload,
     /// and per-group `override_priority`).
     resource_control: std::sync::RwLock<Option<Arc<crate::ResourceGroupController>>>,
+    /// Per-client per-store in-flight request limiter (`tidb_store_limit`, `0` = unlimited).
+    store_limiter: Arc<crate::store_limit::StoreLimiter>,
 }
 
 #[async_trait]
@@ -1039,6 +1046,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
             .clone()
     }
 
+    fn store_limiter(&self) -> Option<&Arc<crate::store_limit::StoreLimiter>> {
+        Some(&self.store_limiter)
+    }
+
     fn store_liveness(&self) -> Option<&StoreLiveness> {
         Some(self.store_liveness.get_or_init(|| {
             // The probe resolves the store's current address through the store cache
@@ -1273,12 +1284,23 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             safe_ts_cache: OnceLock::new(),
             diag_http: OnceLock::new(),
             resource_control: std::sync::RwLock::new(None),
+            store_limiter: Arc::new(crate::store_limit::StoreLimiter::new(config.store_limit)),
         })
     }
 
     /// Return the PD cluster ID captured during handshake (0 extra RPCs).
     pub fn cluster_id(&self) -> u64 {
         self.pd.cluster_id()
+    }
+
+    /// Dynamically update this client's per-store in-flight request limit (`<= 0` = unlimited).
+    pub fn set_store_limit(&self, limit: i64) {
+        self.store_limiter.set_limit(limit);
+    }
+
+    /// Return this client's current per-store in-flight request limit (`<= 0` = unlimited).
+    pub fn store_limit(&self) -> i64 {
+        self.store_limiter.limit()
     }
 
     /// Install or replace the client-side [`ResourceGroupController`](crate::ResourceGroupController).

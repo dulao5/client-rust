@@ -1395,6 +1395,29 @@ pub(crate) fn pd_request_tso(d: Duration, ok: bool) {
     }
 }
 
+// go: client-go metrics.TiKVStoreLimitErrorCounter L1
+static STORE_LIMIT_TOKEN_ERROR: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "tidb",
+        "tikvclient",
+        "get_store_limit_token_error",
+        "store token is up to the limit, probably because one of the stores is the hotspot or unavailable",
+        &["address", "store"],
+    )
+});
+
+// go: client-go locate.RegionRequestSender.getStoreToken L1
+/// One request rejected because the target TiKV store reached `tidb_store_limit`.
+pub(crate) fn store_limit_token_error(addr: &str, store_id: u64) {
+    if !ENABLED {
+        return;
+    }
+    let store = store_id.to_string();
+    STORE_LIMIT_TOKEN_ERROR
+        .with_label_values(&[addr, &store])
+        .inc();
+}
+
 // go: client-go metrics.RegisterMetrics L3
 /// Register every family and the children Go creates at start-up, so a scrape shows them
 /// before any request (and the dashboard lists them). No-op without `client-go-metrics`.
@@ -1430,6 +1453,9 @@ pub fn register() {
     // one only when a replica selector fails (`replica_selector_failure`), so the family is
     // absent from the text output until then.
     LazyLock::force(&REPLICA_SELECTOR_FAILURE);
+    // `tidb_tikvclient_get_store_limit_token_error` also creates children on demand per
+    // `(address, store)` when a request hits `tidb_store_limit`.
+    LazyLock::force(&STORE_LIMIT_TOKEN_ERROR);
     // client-go `initShortcuts` creates every stale read child at start-up.
     for result in ["hit", "miss"] {
         STALE_READ_COUNTER.with_label_values(&[result]);
@@ -1931,5 +1957,23 @@ mod tests {
         assert!(has_bo_label("regionScheduling"));
         assert!(has_bo_label("pdRPC"));
         assert!(has_bo_label(""));
+
+        let before = STORE_LIMIT_TOKEN_ERROR
+            .with_label_values(&["10.0.0.1:20160", "1"])
+            .get();
+        store_limit_token_error("10.0.0.1:20160", 1);
+        assert_eq!(
+            STORE_LIMIT_TOKEN_ERROR
+                .with_label_values(&["10.0.0.1:20160", "1"])
+                .get(),
+            before + 1
+        );
+        let families = prometheus::gather();
+        assert!(
+            families
+                .iter()
+                .any(|f| f.get_name() == "tidb_tikvclient_get_store_limit_token_error"),
+            "tidb_tikvclient_get_store_limit_token_error not registered"
+        );
     }
 }

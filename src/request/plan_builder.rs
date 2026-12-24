@@ -66,6 +66,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             request.clear_replica_read();
         }
         let resource_control = pd_client.resource_control();
+        let store_limiter = pd_client.store_limiter().filter(|l| l.limit() > 0).cloned();
         PlanBuilder {
             pd_client,
             plan: Dispatch {
@@ -80,11 +81,13 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 source_stmt: None,
                 target_addr: None,
                 target_region_id: 0,
+                target_store_id: 0,
                 trace_send_seq: 0,
                 trace_attempt: 0,
                 request_source: Default::default(),
                 stale_read: None,
                 resource_control,
+                store_limiter,
                 replica_number: 1,
             },
             phantom: PhantomData,
@@ -505,7 +508,15 @@ impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
         let replica_read = replica_read && self.plan.request.is_read_req();
         self.plan.request.set_target(region, peer, replica_read);
         self.plan.target_region_id = region.region.id;
-        if self.plan.rpc_target_observer.is_some() || self.plan.rpc_trace_observer.is_some() {
+        self.plan.target_store_id = peer.store_id;
+        if self.plan.rpc_target_observer.is_some()
+            || self.plan.rpc_trace_observer.is_some()
+            || self
+                .plan
+                .store_limiter
+                .as_ref()
+                .is_some_and(|l| l.limit() > 0)
+        {
             self.plan.target_addr = Some(store.store_address().to_owned());
         }
         self.plan.kv_client = Some(store.client);
@@ -573,7 +584,11 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
 ) -> Result<PlanBuilder<PdC, Dispatch<R>, Targetted>> {
     plan.request.set_leader(&store.region_with_leader)?;
     plan.target_region_id = store.region_with_leader.region.id;
-    if plan.rpc_target_observer.is_some() || plan.rpc_trace_observer.is_some() {
+    plan.target_store_id = store.store_id();
+    if plan.rpc_target_observer.is_some()
+        || plan.rpc_trace_observer.is_some()
+        || plan.store_limiter.as_ref().is_some_and(|l| l.limit() > 0)
+    {
         plan.target_addr = Some(store.store_address().to_owned());
     }
     plan.kv_client = Some(store.client);

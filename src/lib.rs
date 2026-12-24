@@ -119,6 +119,8 @@ mod region;
 mod region_cache;
 mod stats;
 mod store;
+#[doc(hidden)]
+pub mod store_limit;
 mod timestamp;
 mod util;
 

@@ -73,6 +73,15 @@ impl RegionStore {
             .as_deref()
             .map_or(self.store_address.as_str(), |s| s.address.as_str())
     }
+
+    // go: client-go locate.Store.StoreID L2
+    pub fn store_id(&self) -> u64 {
+        self.store
+            .as_deref()
+            .map(|s| s.id)
+            .or_else(|| self.region_with_leader.leader.as_ref().map(|p| p.store_id))
+            .unwrap_or(0)
+    }
 }
 
 #[derive(new, Clone)]

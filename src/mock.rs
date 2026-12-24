@@ -197,6 +197,9 @@ pub struct MockPdClient {
     /// Optional client-side resource group controller attached for tests.
     #[new(default)]
     resource_control: Option<Arc<crate::ResourceGroupController>>,
+    /// Optional per-client store limiter attached for tests.
+    #[new(default)]
+    store_limiter: Option<Arc<crate::store_limit::StoreLimiter>>,
 }
 
 #[async_trait]
@@ -312,6 +315,26 @@ impl MockPdClient {
     ) -> MockPdClient {
         self.resource_control = Some(controller);
         self
+    }
+
+    /// Attach a per-client store limiter initialized to `limit` (`0` = unlimited).
+    pub fn with_store_limit(mut self, limit: i64) -> MockPdClient {
+        self.store_limiter = Some(Arc::new(crate::store_limit::StoreLimiter::new(limit)));
+        self
+    }
+
+    /// Dynamically update the attached store limiter's limit.
+    pub fn set_store_limit(&self, limit: i64) {
+        if let Some(limiter) = &self.store_limiter {
+            limiter.set_limit(limit);
+        }
+    }
+
+    /// Return current in-flight token count for `store_id` on the attached store limiter.
+    pub fn store_limit_inflight(&self, store_id: u64) -> i64 {
+        self.store_limiter
+            .as_ref()
+            .map_or(0, |l| l.inflight(store_id))
     }
 
     pub fn with_map_region_to_store_hook<F>(mut self, hook: F) -> MockPdClient
@@ -478,6 +501,10 @@ impl PdClient for MockPdClient {
 
     fn resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
         self.resource_control.clone()
+    }
+
+    fn store_limiter(&self) -> Option<&Arc<crate::store_limit::StoreLimiter>> {
+        self.store_limiter.as_ref()
     }
 
     fn store_liveness(&self) -> Option<&StoreLiveness> {
