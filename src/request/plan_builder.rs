@@ -9,6 +9,7 @@ use super::Keyspace;
 use crate::backoff::Backoff;
 use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::pd::PdClient;
+use crate::proto::kvrpcpb;
 use crate::proto::metapb;
 use crate::region::RegionWithLeader;
 use crate::request::plan::{CleanupLocks, RetryableAllStores};
@@ -30,6 +31,7 @@ use crate::request::{DefaultProcessor, StoreRequest};
 use crate::store::HasKeyErrors;
 use crate::store::HasRegionError;
 use crate::store::HasRegionErrors;
+use crate::store::Liveness;
 use crate::store::RegionStore;
 use crate::transaction::HasLocks;
 use crate::transaction::ReadLockHints;
@@ -89,6 +91,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 resource_control,
                 store_limiter,
                 replica_number: 1,
+                first_outcome: None,
             },
             phantom: PhantomData,
         }
@@ -195,6 +198,75 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         timeout: Option<crate::request::plan::ReadTimeout>,
     ) -> Self {
         self.plan.read_timeout = timeout;
+        self
+    }
+}
+
+/// What became of [`PlanBuilder::send_first`].
+pub(crate) enum FirstSend {
+    /// TiKV answered without a region error and without a key error.
+    Clean(kvrpcpb::GetResponse),
+    /// The request was sent to the leader of this region and needs the retry plan.
+    NeedsPlan(RegionWithLeader, Result<kvrpcpb::GetResponse>),
+    /// Nothing was sent.
+    NotSent,
+}
+
+impl<PdC: PdClient> PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget> {
+    /// Send a point get to the leader of its region, without the retry plan around it.
+    ///
+    /// Nearly every point get is answered by its first attempt. For those the plan
+    /// ([`RetryableMultiRegion`] over [`ResolveLock`]) only adds copies of the request, one
+    /// boxed future per layer, a semaphore and a replica selector. The attempt sent here is the
+    /// one the plan would send: the same region, leader, request, statistics and metrics.
+    /// Everything that is not a clean answer goes to the plan through
+    /// [`first_outcome`](Self::first_outcome).
+    ///
+    /// The caller must not use it for a read that starts elsewhere than at the leader, a stale
+    /// read, a read with its own first timeout or a traced read: their first attempt has state
+    /// that belongs to the plan.
+    pub(crate) async fn send_first(self, key: &crate::Key) -> FirstSend {
+        let PlanBuilder {
+            pd_client,
+            mut plan,
+            ..
+        } = self;
+        debug_assert!(
+            plan.stale_read.is_none()
+                && plan.read_timeout.is_none()
+                && plan.rpc_trace_observer.is_none()
+        );
+        let Ok(region) = pd_client.region_for_key(key).await else {
+            return FirstSend::NotSent;
+        };
+        let Some(leader) = region.leader.clone() else {
+            return FirstSend::NotSent;
+        };
+        if pd_client
+            .store_liveness()
+            .is_some_and(|l| l.get(leader.store_id) != Liveness::Reachable)
+        {
+            return FirstSend::NotSent;
+        }
+        let Ok(store) = pd_client.map_region_to_store(region.clone()).await else {
+            return FirstSend::NotSent;
+        };
+        if plan.apply_store(&store).is_err() {
+            return FirstSend::NotSent;
+        }
+        plan.set_target(&region, &leader, false);
+        match plan.send().await {
+            Ok(response) if response.region_error.is_none() && response.error.is_none() => {
+                FirstSend::Clean(response)
+            }
+            outcome => FirstSend::NeedsPlan(region, outcome),
+        }
+    }
+
+    /// Give the plan the outcome of [`send_first`](Self::send_first) as the outcome of its first
+    /// attempt.
+    pub(crate) fn first_outcome(mut self, outcome: Option<Result<kvrpcpb::GetResponse>>) -> Self {
+        self.plan.first_outcome = outcome.map(crate::request::plan::FirstOutcome::new);
         self
     }
 }
