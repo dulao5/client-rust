@@ -1350,6 +1350,8 @@ mod tests {
         open: Arc<AtomicUsize>,
         batch_sizes: Arc<Mutex<Vec<usize>>>,
         paths: Arc<Mutex<Vec<String>>>,
+        /// The client address of every connection that sent a request.
+        peers: Arc<Mutex<std::collections::HashSet<std::net::SocketAddr>>>,
     }
 
     impl NamedService for FakeTikv {
@@ -1441,6 +1443,13 @@ mod tests {
         fn call(&mut self, req: http::Request<B>) -> Self::Future {
             let path = req.uri().path().to_owned();
             self.paths.lock().unwrap().push(path.clone());
+            let info = req
+                .extensions()
+                .get::<tonic::transport::server::TcpConnectInfo>();
+            self.peers
+                .lock()
+                .unwrap()
+                .extend(info.and_then(|info| info.remote_addr()));
             let fake = self.clone();
             Box::pin(async move {
                 if path == "/tikvpb.Tikv/BatchCommands" {
@@ -1703,6 +1712,78 @@ mod tests {
         );
         assert!(fake.streams.load(Ordering::SeqCst) <= 4);
     }
+
+    /// With request runtimes, a connection's tasks run on the first runtime that uses it, a
+    /// request takes the connection of the runtime it is sent from, and the number of
+    /// connections stays the same.
+    #[test]
+    fn requests_use_the_connection_of_their_runtime() {
+        let one_worker = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let others = one_worker();
+        let fake = FakeTikv::default();
+        let addr = others
+            .block_on(others.spawn(start_fake(fake.clone())))
+            .unwrap();
+        let sessions: Vec<_> = (0..4).map(|_| one_worker()).collect();
+        let connect = TikvConnect::new(
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(10),
+            usize::MAX,
+        )
+        .with_connection_count(2);
+        let handles = || sessions.iter().map(|rt| rt.handle().clone()).collect();
+        assert!(!connect.set_request_runtimes(Vec::new()));
+        assert!(connect.set_request_runtimes(handles()));
+        assert!(!connect.set_request_runtimes(handles()));
+        let client = others
+            .block_on(others.spawn(async move { connect.connect(&addr).await }))
+            .unwrap()
+            .unwrap();
+        // Blocks the only worker thread of `rt` until the sender is dropped.
+        let block = |rt: &tokio::runtime::Runtime| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            rt.spawn(async move {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            started_rx.recv().unwrap();
+            release_tx
+        };
+        let answered = |rt: &tokio::runtime::Runtime, wait: Duration| {
+            let client = client.clone();
+            others
+                .block_on(rt.spawn(async move {
+                    tokio::time::timeout(wait, value_of(&client, &get("a"))).await
+                }))
+                .unwrap()
+                .is_ok_and(|v| v.unwrap() == b"a")
+        };
+        let long = Duration::from_secs(10);
+        for rt in sessions.iter().chain([&others]) {
+            assert!(answered(rt, long));
+        }
+        // Runtimes 0 and 1 share the connection of runtime 0, 2 and 3 that of runtime 2.
+        let first = block(&sessions[0]);
+        assert!(!answered(&sessions[1], Duration::from_millis(300)));
+        assert!(answered(&sessions[2], long));
+        assert!(answered(&sessions[3], long));
+        drop(first);
+        assert!(answered(&sessions[1], long));
+        // A runtime that only uses a connection holds up nobody else.
+        let _second = block(&sessions[1]);
+        assert!(answered(&sessions[0], long));
+        // Two streams for the sessions, at most one more per connection for the others.
+        assert!((3..=4).contains(&fake.streams.load(Ordering::SeqCst)));
+        assert_eq!(fake.peers.lock().unwrap().len(), 2);
+    }
+
     /// A TiFlash store never gets a batch client (client-go enables batching only for TiKV,
     /// internal/client/client.go:586-589): a coprocessor request to it is a unary RPC.
     #[tokio::test]

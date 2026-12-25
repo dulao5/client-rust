@@ -1385,6 +1385,11 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         self.connection_runtime.set(handle).is_ok()
     }
 
+    /// See [`TransactionClient::with_request_runtimes`](crate::TransactionClient::with_request_runtimes).
+    pub fn set_request_runtimes(&self, runtimes: Vec<tokio::runtime::Handle>) -> bool {
+        self.kv_connect.set_request_runtimes(runtimes)
+    }
+
     // go: pd/client pd.client.Close L3
     /// Stop any running [`StoreLiveness`] background health-check loops.
     pub fn shutdown_liveness(&self) {
