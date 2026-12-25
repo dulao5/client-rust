@@ -192,6 +192,11 @@ impl Client {
     /// anywhere else use all connections in turn, as without this setting. The number of
     /// connections does not change.
     ///
+    /// The first runtime of each group therefore also decodes responses that are not for its own
+    /// sessions: those of batched requests from elsewhere and of all unary requests. A large
+    /// response uses CPU on that thread, and a long poll there delays every response of the
+    /// connection.
+    ///
     /// The send and receive loops of requests from elsewhere run on the runtime given to
     /// [`with_connection_runtime`](Self::with_connection_runtime): set it as well. The runtimes
     /// must outlive the client's requests. Call this immediately after constructing the client,
