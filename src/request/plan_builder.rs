@@ -123,6 +123,11 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// `kvrpcpb::Context.source_stmt.{connection_id, session_alias}` on every outbound RPC
     /// attempt.
     pub fn source_stmt(mut self, info: Option<crate::SourceStmtInfo>) -> Self {
+        if let Some(info) = &info {
+            self.plan
+                .request
+                .set_source_stmt(info.connection_id, &info.session_alias);
+        }
         self.plan.source_stmt = info;
         self
     }
