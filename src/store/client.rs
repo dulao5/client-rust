@@ -1,9 +1,11 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -45,6 +47,14 @@ pub trait KvConnect: Sized + Send + Sync + 'static {
     async fn check_liveness(&self, _address: &str) -> Liveness {
         Liveness::Reachable
     }
+
+    /// Divide the connections to each store among `runtimes` (see
+    /// [`TransactionClient::with_request_runtimes`](crate::TransactionClient::with_request_runtimes)).
+    /// Returns `false` if that was done before, or if the connector does not support it (the
+    /// default).
+    fn set_request_runtimes(&self, _runtimes: Vec<tokio::runtime::Handle>) -> bool {
+        false
+    }
 }
 
 // go: client-go tikv.NewRPCClient L3
@@ -58,6 +68,55 @@ pub struct TikvConnect {
     connection_count: usize,
     #[new(default)]
     batch: BatchConfig,
+    #[new(default)]
+    request_runtimes: Arc<OnceLock<RequestRuntimes>>,
+}
+
+/// The runtimes that share the connections to each store, in order: neighbours share one.
+struct RequestRuntimes(Vec<tokio::runtime::Handle>);
+
+thread_local! {
+    /// The runtime of this thread, looked up at its first request: the lookup copies a reference
+    /// count that all threads of the runtime share. A thread that changes its runtime later only
+    /// uses a connection that is not the best one.
+    static THREAD_RUNTIME: Cell<Option<tokio::runtime::Id>> = const { Cell::new(None) };
+}
+
+impl RequestRuntimes {
+    /// The connection (of `connections`) of runtime `index`: runtimes are spread evenly over the
+    /// connections, or each has its own when there are enough.
+    fn connection_of(&self, index: usize, connections: usize) -> usize {
+        let runtimes = self.0.len();
+        if runtimes >= connections {
+            index * connections / runtimes
+        } else {
+            // The first connection whose home is this runtime.
+            (index * connections).div_ceil(runtimes)
+        }
+    }
+
+    /// The runtime that opens `connection` and so runs its background tasks: the first one that
+    /// uses it.
+    fn home_of(&self, connection: usize, connections: usize) -> &tokio::runtime::Handle {
+        let runtimes = self.0.len();
+        if runtimes >= connections {
+            &self.0[(connection * runtimes).div_ceil(connections)]
+        } else {
+            &self.0[connection * runtimes / connections]
+        }
+    }
+
+    /// The calling thread's runtime among these.
+    fn current(&self) -> Option<usize> {
+        let id = THREAD_RUNTIME.with(|cell| {
+            cell.get().or_else(|| {
+                let id = tokio::runtime::Handle::try_current().ok()?.id();
+                cell.set(Some(id));
+                Some(id)
+            })
+        })?;
+        self.0.iter().position(|runtime| runtime.id() == id)
+    }
 }
 
 impl TikvConnect {
@@ -74,6 +133,35 @@ impl TikvConnect {
     pub fn with_batch_config(mut self, batch: BatchConfig) -> Self {
         self.batch = batch;
         self
+    }
+
+    /// One connection to the store at `address`: its unary client and its batch stream's client.
+    async fn connect_one(&self, address: &str) -> Result<(TikvClient<Channel>, BatchGrpc)> {
+        let max_decoding = self.grpc_max_decoding_message_size;
+        self.security_mgr
+            .connect_with_timeout(address, self.timeout, move |channel| {
+                // The batch stream's client: the same connection and settings.
+                let batch_grpc = BatchGrpc::new(channel.clone())
+                    .max_decoding_message_size(max_decoding)
+                    .accept_compressed(CompressionEncoding::Gzip);
+                let client = TikvClient::new(channel)
+                    .max_decoding_message_size(max_decoding)
+                    .accept_compressed(CompressionEncoding::Gzip);
+                (client, batch_grpc)
+            })
+            .await
+    }
+}
+
+/// Run `task` on `runtime` and wait for it; a panic continues here.
+async fn on_runtime<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    task: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    match runtime.spawn(task).await {
+        Ok(res) => res,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(crate::Error::JoinError(e)),
     }
 }
 
@@ -115,22 +203,22 @@ impl KvConnect for TikvConnect {
     // go: client-go client.connArray.Init L3
     // go: client-go client.newConnArray L3
     async fn connect_store(&self, address: &str, store_type: StoreType) -> Result<KvRpcClient> {
-        let mut clients = Vec::with_capacity(self.connection_count);
-        let mut batch_grpcs = Vec::with_capacity(self.connection_count);
-        for _ in 0..self.connection_count.max(1) {
-            let (client, batch_grpc) = self
-                .security_mgr
-                .connect_with_timeout(address, self.timeout, move |channel| {
-                    // The batch stream's client: the same connection and settings.
-                    let batch_grpc = BatchGrpc::new(channel.clone())
-                        .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                        .accept_compressed(CompressionEncoding::Gzip);
-                    let client = TikvClient::new(channel)
-                        .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                        .accept_compressed(CompressionEncoding::Gzip);
-                    (client, batch_grpc)
-                })
-                .await?;
+        let connections = self.connection_count.max(1);
+        let runtimes = self.request_runtimes.get();
+        let mut clients = Vec::with_capacity(connections);
+        let mut batch_grpcs = Vec::with_capacity(connections);
+        for i in 0..connections {
+            let (client, batch_grpc) = match runtimes {
+                Some(runtimes) => {
+                    // The connection's background tasks run where it is opened.
+                    let (connect, target) = (self.clone(), address.to_owned());
+                    on_runtime(runtimes.home_of(i, connections), async move {
+                        connect.connect_one(&target).await
+                    })
+                    .await?
+                }
+                None => self.connect_one(address).await?,
+            };
             clients.push(client);
             batch_grpcs.push(batch_grpc);
         }
@@ -144,8 +232,27 @@ impl KvConnect for TikvConnect {
                 &batch_grpcs,
                 self.batch.clone(),
             )));
+            if let Some(runtimes) = runtimes {
+                let mut own_batches = Vec::with_capacity(connections);
+                for (i, grpc) in batch_grpcs.into_iter().enumerate() {
+                    let (target, cfg) = (address.to_owned(), self.batch.clone());
+                    let batch = on_runtime(runtimes.home_of(i, connections), async move {
+                        Ok(BatchConn::start(&target, &[grpc], cfg))
+                    })
+                    .await?;
+                    own_batches.push(batch);
+                }
+                client.own_batches = Some(Arc::new(OwnBatches {
+                    runtimes: self.request_runtimes.clone(),
+                    batches: own_batches,
+                }));
+            }
         }
         Ok(client)
+    }
+
+    fn set_request_runtimes(&self, runtimes: Vec<tokio::runtime::Handle>) -> bool {
+        !runtimes.is_empty() && self.request_runtimes.set(RequestRuntimes(runtimes)).is_ok()
     }
 
     // go: client-go locate.invokeKVStatusAPI L2
@@ -218,6 +325,23 @@ pub struct KvRpcClient {
     rpc_clients: Arc<[TikvClient<Channel>]>,
     next: Arc<AtomicUsize>,
     pub(super) batch: Option<Arc<BatchConn>>,
+    /// With request runtimes: the batch transports of single connections.
+    own_batches: Option<Arc<OwnBatches>>,
+}
+
+/// One batch transport per connection, for the runtimes that share the connection.
+struct OwnBatches {
+    runtimes: Arc<OnceLock<RequestRuntimes>>,
+    batches: Vec<BatchConn>,
+}
+
+impl OwnBatches {
+    /// The transport of the calling thread's runtime.
+    fn of_caller(&self) -> Option<&BatchConn> {
+        let runtimes = self.runtimes.get()?;
+        let connection = runtimes.connection_of(runtimes.current()?, self.batches.len());
+        self.batches.get(connection)
+    }
 }
 
 impl KvRpcClient {
@@ -232,6 +356,7 @@ impl KvRpcClient {
             rpc_clients: rpc_clients.into(),
             next: Arc::new(AtomicUsize::new(0)),
             batch: None,
+            own_batches: None,
         }
     }
 
@@ -264,7 +389,8 @@ impl KvClient for KvRpcClient {
         // `KvRpcClient` is already connected before `dispatch` runs, so this window excludes
         // connection dialing just like client-go `sendRequest` (`internal/client/client.go:597`).
         let _kv_wait = crate::util::exec_details::KvWaitGuard::new();
-        if let Some(batch) = &self.batch {
+        let own = self.own_batches.as_ref().and_then(|own| own.of_caller());
+        if let Some(batch) = own.or(self.batch.as_deref()) {
             if let Some((cmd, timeout)) = request.encoded_batch_cmd(request.default_timeout()) {
                 let start = std::time::Instant::now();
                 let result =
@@ -305,6 +431,37 @@ mod tests {
     use super::*;
     use crate::proto::kvrpcpb;
     use crate::Config;
+
+    /// Whatever the numbers, a connection's home is the first runtime that uses it, every
+    /// runtime has a connection, and the runtimes are spread evenly.
+    #[test]
+    fn runtimes_share_connections_evenly() {
+        for count in 1..=17 {
+            let runtimes: Vec<_> = (0..count)
+                .map(|_| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let shared = RequestRuntimes(runtimes.iter().map(|rt| rt.handle().clone()).collect());
+            for connections in 1..=9 {
+                let mut users = vec![Vec::new(); connections];
+                for index in 0..count {
+                    users[shared.connection_of(index, connections)].push(index);
+                }
+                for (connection, users) in users.iter().enumerate() {
+                    let home = shared.home_of(connection, connections).id();
+                    if let Some(first) = users.first() {
+                        assert_eq!(home, shared.0[*first].id(), "{count} {connections}");
+                    }
+                }
+                let used = users.iter().map(Vec::len);
+                let (min, max) = (used.clone().min().unwrap(), used.max().unwrap());
+                assert!(max - min <= 1, "{count} {connections}: {users:?}");
+            }
+        }
+    }
 
     /// What the fake TiKV saw of one request: its method, `Context.max_execution_duration_ms`
     /// and its `grpc-timeout` header.

@@ -182,6 +182,33 @@ impl Client {
         self
     }
 
+    /// Divide the connections to each store ([`Config::grpc_connection_count`]) among
+    /// `runtimes`, for a caller that keeps each of its sessions on one thread and gives every
+    /// such thread a runtime.
+    ///
+    /// The background tasks of a connection run on the first of the runtimes that share it. A
+    /// batched request sent from one of the runtimes uses that runtime's connection, so with one
+    /// connection per runtime its response arrives on the thread that waits for it. Requests from
+    /// anywhere else use all connections in turn, as without this setting. The number of
+    /// connections does not change.
+    ///
+    /// The first runtime of each group therefore also decodes responses that are not for its own
+    /// sessions: those of batched requests from elsewhere and of all unary requests. A large
+    /// response uses CPU on that thread, and a long poll there delays every response of the
+    /// connection.
+    ///
+    /// The send and receive loops of requests from elsewhere run on the runtime given to
+    /// [`with_connection_runtime`](Self::with_connection_runtime): set it as well. The runtimes
+    /// must outlive the client's requests. Call this immediately after constructing the client,
+    /// before any request; a second call, or an empty list, changes nothing.
+    ///
+    /// client-go has no counterpart: goroutines are not tied to threads.
+    #[must_use]
+    pub fn with_request_runtimes(self, runtimes: Vec<tokio::runtime::Handle>) -> Self {
+        self.pd.set_request_runtimes(runtimes);
+        self
+    }
+
     // go: client-go tikv.KVStore.Close L3
     /// Stop any running background store-liveness health-check loops.
     pub fn shutdown_liveness(&self) {
