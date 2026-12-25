@@ -311,4 +311,19 @@ mod test {
         assert!(matches!(&errs[0], Error::KeyError(e) if e.abort == "top-level error"));
         assert!(matches!(&errs[1], Error::KeyError(e) if e.retryable == "pair error"));
     }
+
+    /// Read responses are moved several times per request: their rarely set fields are boxed
+    /// (`BOXED_FIELDS` in `proto-build`), or they would be 1.3 to 1.9 KB each.
+    #[test]
+    fn read_responses_are_small() {
+        use std::mem::size_of;
+
+        use crate::proto::coprocessor;
+
+        assert!(size_of::<kvrpcpb::GetResponse>() <= 96);
+        assert!(size_of::<kvrpcpb::BatchGetResponse>() <= 96);
+        assert!(size_of::<kvrpcpb::ScanResponse>() <= 96);
+        assert!(size_of::<kvrpcpb::KvPair>() <= 96);
+        assert!(size_of::<coprocessor::Response>() <= 384);
+    }
 }
