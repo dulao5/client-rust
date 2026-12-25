@@ -24,11 +24,13 @@ use crate::request::Collect;
 use crate::request::CollectError;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
+use crate::request::DefaultProcessor;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::request::Plan;
 use crate::request::PlanBuilder;
+use crate::request::Process;
 use crate::request::ReplicaRead;
 use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
@@ -1690,7 +1692,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
     let lock_backoff = retry_options
         .lock_backoff
         .with_snapshot_runtime_stats(runtime_stats.clone());
-    let mut request = new_get_request(key, timestamp.clone());
+    let mut request = new_get_request(key.clone(), timestamp.clone());
     apply_read_context(&read_ctx, &mut request.context);
     let plan = PlanBuilder::new(rpc, keyspace, request)
         .read_lock_hints(hints.clone())
@@ -1710,10 +1712,8 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         // `client-go-parity.md` P0-1).
         .lock_region_backoff(region_backoff.clone())
         .retry_multi_region(region_backoff)
-        .merge(CollectSingle)
-        .post_process_default()
         .plan();
-    plan.execute().await
+    DefaultProcessor.process(plan.execute_single_key(&key).await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1767,12 +1767,10 @@ async fn get_at_max_ts<PdC: PdClient>(
             )
             // The caller's budget, as for `get` (P0-1).
             .retry_multi_region(region_backoff.clone())
-            .merge(CollectSingle)
-            .post_process_default()
             .plan();
-        let mut locks = match plan.execute().await {
+        let mut locks = match plan.execute_single_key(&key).await {
             Err(Error::ResolveLockError(locks)) if !locks.is_empty() => locks,
-            other => return other,
+            other => return DefaultProcessor.process(other),
         };
         let lock = locks.swap_remove(0);
         match first_lock {

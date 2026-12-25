@@ -710,7 +710,17 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         let hints = self.lock_hints.as_ref().and_then(ReadLockHints::get_all);
         let deadline = self.read_timeout.as_ref().and_then(ReadTimeout::current);
         let clear_replica_read = !self.request.is_read_req() && self.request.has_replica_read();
-        let source_stmt = self.source_stmt.as_ref();
+        // `PlanBuilder::source_stmt` already wrote it into the request; a request without it (a
+        // plan that replaced its context) gets it here.
+        let source_stmt = self.source_stmt.as_ref().filter(|info| {
+            !self
+                .request
+                .kvrpc_context()
+                .and_then(|c| c.source_stmt.as_ref())
+                .is_some_and(|s| {
+                    s.connection_id == info.connection_id && s.session_alias == info.session_alias
+                })
+        });
 
         // Client-side resource control pre-RPC hook (client-go `interceptedClient.SendRequest`,
         // `client_interceptor.go:48-66`): computes base RU cost, validates resource group, and fills
@@ -1251,10 +1261,84 @@ pub(crate) async fn load_selector_store_labels<PdC: PdClient>(
     selector.set_store_labels(|store_id| labels_by_store.remove(&store_id).unwrap_or_default());
 }
 
+impl<P, PdC: PdClient> RetryableMultiRegion<P, PdC>
+where
+    P: Plan + Shardable<Shard = Vec<Vec<u8>>>,
+    P::Result: HasKeyErrors + HasRegionError,
+{
+    // go: client-go txnsnapshot.KVSnapshot.get L3
+    // go: client-go locate.RegionCache.LocateKey L3
+    /// Runs a plan whose request reads exactly `key`: locate the region of the key and send
+    /// the request there, as client-go's `KVSnapshot.get` does (snapshot.go:836-871). It is
+    /// [`Plan::execute`] without the copies of the plan and the stream of shards, which one key
+    /// does not need. Errors are handled by the same code; a region error splits again there.
+    pub(crate) async fn execute_single_key(self, key: &crate::Key) -> Result<P::Result> {
+        let context = self.retry_context();
+        let mut plan = self.inner;
+        let mut backoff = self.backoff;
+        if backoff.is_unstarted_time_budget() {
+            backoff = backoff.start();
+        }
+        let region = loop {
+            match context.pd_client.region_for_key(key).await {
+                Ok(region) => break region,
+                Err(err) if err.is_pd_rpc_error() => {
+                    backoff.backoff(BackoffType::PdRpc, err).await?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        plan.apply_shard(vec![key.clone().into()]);
+        if backoff.is_time_budget() {
+            plan.use_budget(&backoff);
+        }
+        let mut results = Self::first_shard_attempt(context, plan, region, backoff).await?;
+        debug_assert_eq!(results.len(), 1, "one key has one response");
+        results.pop().unwrap_or_else(|| {
+            Err(Error::StringError(
+                "a read of one key without response".into(),
+            ))
+        })
+    }
+}
+
 impl<P: Plan + Shardable, PdC: PdClient> RetryableMultiRegion<P, PdC>
 where
     P::Result: HasKeyErrors + HasRegionError,
 {
+    fn retry_context(&self) -> RetryContext<PdC> {
+        // Limit the maximum concurrency of multi-region request. If there are
+        // too many concurrent requests, TiKV is more likely to return a "TiKV
+        // is busy" error
+        // go: client-go util.NewRateLimit L3
+        let concurrency_permits = Arc::new(Semaphore::new(MULTI_REGION_CONCURRENCY));
+        RetryContext {
+            pd_client: self.pd_client.clone(),
+            permits: concurrency_permits,
+            preserve_region_results: self.preserve_region_results,
+            terminal_on_undetermined: self.terminal_on_undetermined,
+            terminal_on_dispatch_error: self.terminal_on_dispatch_error,
+        }
+    }
+
+    /// The first attempt of a plan with one shard, run on the calling task.
+    async fn first_shard_attempt(
+        context: RetryContext<PdC>,
+        plan: P,
+        region: RegionWithLeader,
+        backoff: Backoff,
+    ) -> Result<<Self as Plan>::Result> {
+        let selector = ReplicaSelector::new_with_stale_read(
+            region,
+            plan.is_read_req(),
+            plan.replica_read(),
+            plan.stale_read_phase().select_mode(),
+        );
+        // Boxed as the spawned task was: the handler's future is large, and polling it
+        // inline on the caller's stack can overflow small stacks (debug builds, tests).
+        Box::pin(Self::single_shard_handler(context, plan, selector, backoff)).await
+    }
+
     // A plan may involve multiple shards
     // go: client-go transaction.twoPhaseCommitter.doActionOnBatches L2
     // go: client-go txnsnapshot.KVSnapshot.batchGetKeysByRegions L2
@@ -1300,23 +1384,7 @@ where
             if backoff.is_time_budget() {
                 plan.use_budget(&backoff);
             }
-            let is_read_req = plan.is_read_req();
-            let replica_read = plan.replica_read();
-            let stale_select = plan.stale_read_phase().select_mode();
-            // Boxed as the spawned task was: the handler's future is large, and polling it
-            // inline on the caller's stack can overflow small stacks (debug builds, tests).
-            let result = Box::pin(Self::single_shard_handler(
-                context.clone(),
-                plan,
-                ReplicaSelector::new_with_stale_read(
-                    region,
-                    is_read_req,
-                    replica_read,
-                    stale_select,
-                ),
-                backoff,
-            ))
-            .await;
+            let result = Self::first_shard_attempt(context.clone(), plan, region, backoff).await;
             return Self::merge_shard_results(&context, vec![result]);
         }
         let exec_details = crate::util::exec_details::current_exec_details();
@@ -2657,18 +2725,7 @@ where
     type Result = Vec<Result<P::Result>>;
 
     async fn execute(&self) -> Result<Self::Result> {
-        // Limit the maximum concurrency of multi-region request. If there are
-        // too many concurrent requests, TiKV is more likely to return a "TiKV
-        // is busy" error
-        // go: client-go util.NewRateLimit L3
-        let concurrency_permits = Arc::new(Semaphore::new(MULTI_REGION_CONCURRENCY));
-        let context = RetryContext {
-            pd_client: self.pd_client.clone(),
-            permits: concurrency_permits,
-            preserve_region_results: self.preserve_region_results,
-            terminal_on_undetermined: self.terminal_on_undetermined,
-            terminal_on_dispatch_error: self.terminal_on_dispatch_error,
-        };
+        let context = self.retry_context();
         let mut inner = self.inner.clone();
         let mut backoff = self.backoff.clone();
         if backoff.is_unstarted_time_budget() {
@@ -3080,8 +3137,9 @@ where
             "{}: a read's lock resolution has an unstarted time budget",
             self.inner.label()
         );
-        let mut inner = self.inner.clone();
-        let mut result = inner.execute().await?;
+        let mut result = self.inner.execute().await?;
+        // The copy that is changed for the retries, made only once a lock is met.
+        let mut retry: Option<P> = None;
         let mut collected_pairs: Vec<kvrpcpb::KvPair> = Vec::new();
         let mut lock_backoff = LockBackoff::new(self.backoff.clone());
         let mut resolving_guard: Option<crate::transaction::ResolvingLocksGuard<PdC>> = None;
@@ -3120,6 +3178,7 @@ where
                 }
                 locks = expanded;
             }
+            let inner = retry.get_or_insert_with(|| self.inner.clone());
             // Once a response returned locks, the first selector round is over; post-lock retries
             // must use the default timeout (`snapshot.go:845`).
             inner.consume_read_timeout();
