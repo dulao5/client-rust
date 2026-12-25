@@ -1621,27 +1621,27 @@ mod tests {
         // and TimeDetailV2 wins over TimeDetail.
         let get = kvrpcpb::GetResponse {
             value: b"abcde".to_vec(),
-            exec_details_v2: Some(details(250_000_000, 9_000, 77)),
+            exec_details_v2: Some(Box::new(details(250_000_000, 9_000, 77))),
             ..Default::default()
         };
         assert_eq!(snapshot_read_sli_inputs(&get), Some((5, 0.25, 77.0)));
         // BatchGet: the pair count; TimeDetail (ms) when there is no TimeDetailV2.
         let batch = kvrpcpb::BatchGetResponse {
             pairs: vec![Default::default(); 3],
-            exec_details_v2: Some(details(0, 1_500, 4_096)),
+            exec_details_v2: Some(Box::new(details(0, 1_500, 4_096))),
             ..Default::default()
         };
         assert_eq!(snapshot_read_sli_inputs(&batch), Some((3, 1.5, 4096.0)));
         // A region error, a non-lock key error, or no ExecDetailsV2: client-go observes nothing.
         let region_err = kvrpcpb::GetResponse {
             region_error: Some(Default::default()),
-            exec_details_v2: Some(details(1, 0, 1)),
+            exec_details_v2: Some(Box::new(details(1, 0, 1))),
             ..Default::default()
         };
         assert_eq!(snapshot_read_sli_inputs(&region_err), None);
         let key_err = kvrpcpb::BatchGetResponse {
             error: Some(Default::default()),
-            exec_details_v2: Some(details(1, 0, 1)),
+            exec_details_v2: Some(Box::new(details(1, 0, 1))),
             ..Default::default()
         };
         assert_eq!(snapshot_read_sli_inputs(&key_err), None);

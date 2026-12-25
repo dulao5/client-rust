@@ -28,7 +28,7 @@ macro_rules! has_region_error {
     ($type:ty) => {
         impl HasRegionError for $type {
             fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
-                self.region_error.take().map(|e| e.into())
+                self.region_error.take().map(|e| *e)
             }
         }
     };
@@ -179,19 +179,31 @@ impl HasKeyErrors for kvrpcpb::RawBatchScanResponse {
 
 impl HasKeyErrors for kvrpcpb::PrewriteResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
+        extract_errors(
+            std::mem::take(&mut self.errors)
+                .into_iter()
+                .map(|e| Some(Box::new(e))),
+        )
     }
 }
 
 impl HasKeyErrors for kvrpcpb::PessimisticLockResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
+        extract_errors(
+            std::mem::take(&mut self.errors)
+                .into_iter()
+                .map(|e| Some(Box::new(e))),
+        )
     }
 }
 
 impl HasKeyErrors for kvrpcpb::PessimisticRollbackResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(std::mem::take(&mut self.errors).into_iter().map(Some))
+        extract_errors(
+            std::mem::take(&mut self.errors)
+                .into_iter()
+                .map(|e| Some(Box::new(e))),
+        )
     }
 }
 
@@ -239,7 +251,7 @@ impl<T: HasRegionError> HasRegionErrors for Vec<T> {
 
 // go: client-go error.ExtractKeyErr L3
 fn extract_errors(
-    error_iter: impl Iterator<Item = Option<kvrpcpb::KeyError>>,
+    error_iter: impl Iterator<Item = Option<Box<kvrpcpb::KeyError>>>,
 ) -> Option<Vec<Error>> {
     let errors: Vec<Error> = error_iter.flatten().map(Into::into).collect();
     if errors.is_empty() {
@@ -273,10 +285,10 @@ mod test {
     #[test]
     fn batch_get_response_extracts_top_level_and_pair_key_errors() {
         let mut resp = kvrpcpb::BatchGetResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 abort: "top-level error".to_owned(),
                 ..Default::default()
-            }),
+            })),
             pairs: vec![
                 kvrpcpb::KvPair {
                     key: b"k1".to_vec(),
@@ -285,10 +297,10 @@ mod test {
                 },
                 kvrpcpb::KvPair {
                     key: b"k2".to_vec(),
-                    error: Some(kvrpcpb::KeyError {
+                    error: Some(Box::new(kvrpcpb::KeyError {
                         retryable: "pair error".to_owned(),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 },
             ],

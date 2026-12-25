@@ -964,13 +964,13 @@ mod test {
                 )))
             } else {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         not_leader: Some(crate::proto::errorpb::NotLeader {
                             region_id: 1,
                             leader: None,
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             }
@@ -1064,13 +1064,13 @@ mod test {
                     "leader unavailable",
                 ))),
                 44 => Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         not_leader: Some(crate::proto::errorpb::NotLeader {
                             region_id: 1,
                             leader: None,
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>),
                 45 => Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>),
@@ -1123,7 +1123,7 @@ mod test {
                 ..Default::default()
             });
             Ok(Box::new(kvrpcpb::GetResponse {
-                region_error: Some(crate::proto::errorpb::Error {
+                region_error: Some(Box::new(crate::proto::errorpb::Error {
                     not_leader: Some(crate::proto::errorpb::NotLeader {
                         region_id: 1,
                         // Store 44 points at store 45, but fallback deliberately
@@ -1132,7 +1132,7 @@ mod test {
                         leader,
                     }),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }) as Box<dyn Any>)
         });
@@ -1183,10 +1183,10 @@ mod test {
                 )))
             } else {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         server_is_busy: Some(crate::proto::errorpb::ServerIsBusy::default()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             }
@@ -1223,13 +1223,13 @@ mod test {
                 )))
             } else {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         not_leader: Some(crate::proto::errorpb::NotLeader {
                             region_id: 1,
                             leader: None,
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             }
@@ -1269,13 +1269,13 @@ mod test {
             if store_id == 41 {
                 dispatch_leader_busy.store(true, Ordering::SeqCst);
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         server_is_busy: Some(crate::proto::errorpb::ServerIsBusy {
                             estimated_wait_ms: 500,
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             } else {
@@ -1323,20 +1323,20 @@ mod test {
                 .push((store_id, context.replica_read));
             match store_id {
                 41 => Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         server_is_busy: Some(crate::proto::errorpb::ServerIsBusy::default()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>),
                 44 => Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         not_leader: Some(crate::proto::errorpb::NotLeader {
                             region_id: 1,
                             leader: None,
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>),
                 45 => Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>),
@@ -1383,10 +1383,10 @@ mod test {
             if store_id == 41 {
                 if dispatch_leader_attempts.fetch_add(1, Ordering::SeqCst) < 3 {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        region_error: Some(crate::proto::errorpb::Error {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
                             server_is_busy: Some(crate::proto::errorpb::ServerIsBusy::default()),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -1394,13 +1394,13 @@ mod test {
             }
 
             Ok(Box::new(kvrpcpb::GetResponse {
-                region_error: Some(crate::proto::errorpb::Error {
+                region_error: Some(Box::new(crate::proto::errorpb::Error {
                     not_leader: Some(crate::proto::errorpb::NotLeader {
                         region_id: 1,
                         leader: None,
                     }),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }) as Box<dyn Any>)
         });
@@ -1441,7 +1441,7 @@ mod test {
                 )))
             } else {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    error: Some(kvrpcpb::KeyError::default()),
+                    error: Some(Box::new(kvrpcpb::KeyError::default())),
                     ..Default::default()
                 }) as Box<dyn Any>)
             }
@@ -1504,13 +1504,13 @@ mod test {
                     tonic::Status::unavailable("connection refused"),
                 )),
                 44 => Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         not_leader: Some(crate::proto::errorpb::NotLeader {
                             region_id: 1,
                             leader: None,
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>),
                 _ => Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>),

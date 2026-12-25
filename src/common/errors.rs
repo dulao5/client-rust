@@ -230,6 +230,12 @@ impl From<ProtoKeyError> for Error {
     }
 }
 
+impl From<Box<ProtoKeyError>> for Error {
+    fn from(e: Box<ProtoKeyError>) -> Error {
+        Error::KeyError(e)
+    }
+}
+
 /// A result holding an [`Error`](enum@Error).
 pub type Result<T> = result::Result<T, Error>;
 

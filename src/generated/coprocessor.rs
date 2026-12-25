@@ -87,10 +87,14 @@ pub struct Request {
 pub struct Response {
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
-    #[prost(message, optional, tag = "2")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
-    #[prost(message, optional, tag = "3")]
-    pub locked: ::core::option::Option<super::kvrpcpb::LockInfo>,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub locked: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::kvrpcpb::LockInfo>,
+    >,
     #[prost(string, tag = "4")]
     pub other_error: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "5")]
@@ -101,8 +105,10 @@ pub struct Response {
     pub exec_details: ::core::option::Option<super::kvrpcpb::ExecDetails>,
     /// This field is provided in later versions, containing more detailed
     /// information.
-    #[prost(message, optional, tag = "11")]
-    pub exec_details_v2: ::core::option::Option<super::kvrpcpb::ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "11")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::kvrpcpb::ExecDetailsV2>,
+    >,
     #[prost(bool, tag = "7")]
     pub is_cache_hit: bool,
     #[prost(uint64, tag = "8")]
@@ -254,16 +260,20 @@ pub struct StoreBatchTask {
 pub struct StoreBatchTaskResponse {
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
-    #[prost(message, optional, tag = "2")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "3")]
     pub locked: ::core::option::Option<super::kvrpcpb::LockInfo>,
     #[prost(string, tag = "4")]
     pub other_error: ::prost::alloc::string::String,
     #[prost(uint64, tag = "5")]
     pub task_id: u64,
-    #[prost(message, optional, tag = "6")]
-    pub exec_details_v2: ::core::option::Option<super::kvrpcpb::ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "6")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::kvrpcpb::ExecDetailsV2>,
+    >,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -290,8 +300,10 @@ pub struct DelegateResponse {
     pub mem_table_data: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
     pub snapshot: ::prost::alloc::vec::Vec<u8>,
-    #[prost(message, optional, tag = "3")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "4")]
     pub locked: ::core::option::Option<super::kvrpcpb::LockInfo>,
     #[prost(string, tag = "5")]

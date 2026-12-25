@@ -246,11 +246,11 @@ impl<PdC: PdClient> Clone for CopSender<PdC> {
 /// or all replicas in the selector round exhausted without a usable region error.
 fn epoch_not_match_resp() -> coprocessor::Response {
     coprocessor::Response {
-        region_error: Some(errorpb::Error {
+        region_error: Some(Box::new(errorpb::Error {
             message: "region epoch is ahead of tikv or the region is not in the cache".into(),
             epoch_not_match: Some(errorpb::EpochNotMatch::default()),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }
 }
@@ -293,7 +293,7 @@ struct ExhaustedRoundState {
     last_routing_error: Option<Error>,
     invalidate_region: bool,
     saw_fallback_not_leader: bool,
-    last_server_busy: Option<(errorpb::Error, SelectedReplica)>,
+    last_server_busy: Option<(Box<errorpb::Error>, SelectedReplica)>,
 }
 
 impl<PdC: PdClient> CopSender<PdC> {
@@ -722,7 +722,7 @@ impl<PdC: PdClient> CopSender<PdC> {
         let mut last_routing_error: Option<Error> = None;
         let mut invalidate_region = false;
         let mut saw_fallback_not_leader = false;
-        let mut last_server_busy: Option<(errorpb::Error, SelectedReplica)> = None;
+        let mut last_server_busy: Option<(Box<errorpb::Error>, SelectedReplica)> = None;
 
         while let Some(target) = selector.next(|store_id| self.liveness(store_id)) {
             assert!(
@@ -870,7 +870,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     exec_details_v2: result
                         .as_ref()
                         .ok()
-                        .and_then(|resp| resp.exec_details_v2.clone()),
+                        .and_then(|resp| resp.exec_details_v2.as_deref().cloned()),
                     batch_receive,
                 };
                 observer.observe(&event);
@@ -977,9 +977,9 @@ impl<PdC: PdClient> CopSender<PdC> {
         region_store: RegionStore,
         mut resp: coprocessor::Response,
         rpc_ctx: Option<CopRpcContext>,
-        region_error: errorpb::Error,
+        region_error: Box<errorpb::Error>,
         saw_fallback_not_leader: &mut bool,
-        last_server_busy: &mut Option<(errorpb::Error, SelectedReplica)>,
+        last_server_busy: &mut Option<(Box<errorpb::Error>, SelectedReplica)>,
     ) -> Result<RegionErrOutcome> {
         if let Some(not_leader) = region_error.not_leader.as_ref() {
             let hint = not_leader.leader.clone();
@@ -1010,7 +1010,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     Self::backoff(
                         bo,
                         BackoffType::RegionScheduling,
-                        Error::RegionError(Box::new(region_error)),
+                        Error::RegionError(region_error),
                     )
                     .await?;
                     return Ok(RegionErrOutcome::ContinueRound);
@@ -1075,7 +1075,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 Self::backoff(
                     bo,
                     BackoffType::RegionScheduling,
-                    Error::RegionError(Box::new(region_error)),
+                    Error::RegionError(region_error),
                 )
                 .await?;
                 return Ok(RegionErrOutcome::ContinueRound);
@@ -1123,7 +1123,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             Self::backoff(
                 bo,
                 BackoffType::ServerBusy,
-                Error::RegionError(Box::new(region_error)),
+                Error::RegionError(region_error),
             )
             .await?;
             if wait_ms > 0 {
@@ -1158,7 +1158,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                     Self::backoff(
                         bo,
                         BackoffType::RegionMiss,
-                        Error::RegionError(Box::new(region_error)),
+                        Error::RegionError(region_error),
                     )
                     .await?;
                     return Ok(self.next_round_after_in_place_backoff(selector));
@@ -1182,7 +1182,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             let t = metrics::backoff_type_for_region_error(&region_error);
             let _ =
                 handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
-            Self::backoff(bo, t, Error::RegionError(Box::new(region_error))).await?;
+            Self::backoff(bo, t, Error::RegionError(region_error)).await?;
             return Ok(self.next_round_after_in_place_backoff(selector));
         }
 
@@ -1222,7 +1222,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             let t = metrics::backoff_type_for_region_error(&region_error);
             let _ =
                 handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
-            Self::backoff(bo, t, Error::RegionError(Box::new(region_error.clone()))).await?;
+            Self::backoff(bo, t, Error::RegionError(region_error.clone())).await?;
             resp.region_error = Some(region_error);
             return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
                 resp,
@@ -1310,7 +1310,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 Self::backoff(
                     bo,
                     BackoffType::ServerBusy,
-                    Error::RegionError(Box::new(region_error)),
+                    Error::RegionError(region_error),
                 )
                 .await?;
                 return Ok(RoundOutcome::Done(Box::new(CopSendResult {
@@ -1324,7 +1324,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             Self::backoff(
                 bo,
                 BackoffType::ServerBusy,
-                Error::RegionError(Box::new(region_error)),
+                Error::RegionError(region_error),
             )
             .await?;
             return Ok(RoundOutcome::RetryNextRound);
@@ -1449,7 +1449,7 @@ mod tests {
 
     fn region_err(e: errorpb::Error) -> Result<Box<dyn Any>> {
         Ok(Box::new(coprocessor::Response {
-            region_error: Some(e),
+            region_error: Some(Box::new(e)),
             ..Default::default()
         }))
     }
@@ -2755,7 +2755,7 @@ mod tests {
         CopSender::<RegionCachePdClient>::backoff(
             &mut backoff,
             BackoffType::RegionMiss,
-            Error::RegionError(Box::new(region_err)),
+            Error::RegionError(region_err),
         )
         .await
         .unwrap();
@@ -3683,7 +3683,7 @@ mod tests {
         CopSender::<RegionCachePdClient>::backoff(
             &mut backoff,
             BackoffType::RegionMiss,
-            Error::RegionError(Box::new(region_err)),
+            Error::RegionError(region_err),
         )
         .await
         .unwrap();
@@ -5671,10 +5671,10 @@ mod tests {
                     // Transient ServerIsBusy on attempt 0 forces an in-sender retry: outgoing
                     // ranges/tasks must NOT be double-encoded on attempt 1.
                     return Ok(Box::new(coprocessor::Response {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             server_is_busy: Some(errorpb::ServerIsBusy::default()),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -5700,14 +5700,14 @@ mod tests {
                             start: [prefix.as_slice(), b"a"].concat(),
                             end: vec![b'x', 0, 0, 8, b'z'],
                         }),
-                        locked: Some(wrapper),
+                        locked: Some(Box::new(wrapper)),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
                 // Call 2 (region 702): return EpochNotMatch with 1 in-keyspace split child and
                 // 1 out-of-keyspace region (memcomparable-encoded on wire).
                 return Ok(Box::new(coprocessor::Response {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         epoch_not_match: Some(errorpb::EpochNotMatch {
                             current_regions: vec![
                                 metapb::Region {
@@ -5738,7 +5738,7 @@ mod tests {
                             ],
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -5839,7 +5839,7 @@ mod tests {
         assert_eq!(decoded_lock.shared_lock_infos[0].primary_lock, b"p1");
 
         // 3. resolve_lock re-encodes the decoded SharedLock wrapper back to physical keys.
-        cop.resolve_lock(&mut backoff, decoded_lock).await.unwrap();
+        cop.resolve_lock(&mut backoff, *decoded_lock).await.unwrap();
         assert_eq!(
             *seen_check_primary.lock().unwrap(),
             vec![[prefix.as_slice(), b"p1"].concat()]
@@ -5991,28 +5991,28 @@ mod tests {
                 if attempt.store_id == 41 {
                     Ok(Box::new(coprocessor::Response {
                         data: b"leader-ok".to_vec(),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 process_wall_time_ns: 410,
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }))
                 } else {
                     Ok(Box::new(coprocessor::Response {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             region_not_found: Some(errorpb::RegionNotFound { region_id: 21 }),
                             ..Default::default()
-                        }),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        })),
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 process_wall_time_ns: 420,
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }))
                 }

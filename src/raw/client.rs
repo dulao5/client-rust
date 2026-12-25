@@ -1142,11 +1142,11 @@ mod tests {
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |_: &dyn Any| {
                 Ok(Box::new(kvrpcpb::RawScanResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         message: "raw-scan-not-leader".to_owned(),
                         not_leader: Some(crate::proto::errorpb::NotLeader::default()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
@@ -1431,13 +1431,13 @@ mod tests {
         let sched_pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |_: &dyn Any| {
                 Ok(Box::new(kvrpcpb::RawScanResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         message: "read-index-not-ready".to_owned(),
                         read_index_not_ready: Some(
                             crate::proto::errorpb::ReadIndexNotReady::default(),
                         ),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
@@ -1465,11 +1465,11 @@ mod tests {
             move |_: &dyn Any| {
                 if busy_hook.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Ok(Box::new(kvrpcpb::RawScanResponse {
-                        region_error: Some(crate::proto::errorpb::Error {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
                             message: "busy".to_owned(),
                             server_is_busy: Some(crate::proto::errorpb::ServerIsBusy::default()),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -1502,13 +1502,13 @@ mod tests {
             move |_: &dyn Any| {
                 term_hook.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(kvrpcpb::RawScanResponse {
-                    region_error: Some(crate::proto::errorpb::Error {
+                    region_error: Some(Box::new(crate::proto::errorpb::Error {
                         message: "too large".to_owned(),
                         raft_entry_too_large: Some(
                             crate::proto::errorpb::RaftEntryTooLarge::default(),
                         ),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
@@ -1570,7 +1570,7 @@ mod tests {
                             "{name}: retryable_scan spun without exhausting backoff ({n} calls)"
                         );
                         Ok(Box::new(kvrpcpb::RawScanResponse {
-                            region_error: Some(region_error.clone()),
+                            region_error: Some(Box::new(region_error.clone())),
                             ..Default::default()
                         }) as Box<dyn Any>)
                     }))

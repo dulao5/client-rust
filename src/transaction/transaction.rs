@@ -3254,9 +3254,11 @@ mod tests {
                             ..Default::default()
                         });
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: locked.map(|l| kvrpcpb::KeyError {
-                            locked: Some(l),
-                            ..Default::default()
+                        error: locked.map(|l| {
+                            Box::new(kvrpcpb::KeyError {
+                                locked: Some(l),
+                                ..Default::default()
+                            })
                         }),
                         value: b"v".to_vec(),
                         ..Default::default()
@@ -3332,9 +3334,11 @@ mod tests {
             if req.is::<kvrpcpb::GetRequest>() {
                 let locked = !rolled_back.load(Ordering::SeqCst);
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    error: locked.then(|| kvrpcpb::KeyError {
-                        locked: Some(lock.clone()),
-                        ..Default::default()
+                    error: locked.then(|| {
+                        Box::new(kvrpcpb::KeyError {
+                            locked: Some(lock.clone()),
+                            ..Default::default()
+                        })
                     }),
                     value: b"v".to_vec(),
                     ..Default::default()
@@ -3472,9 +3476,11 @@ mod tests {
                         _ => None,
                     };
                     let resp = kvrpcpb::GetResponse {
-                        error: locked.map(|l| kvrpcpb::KeyError {
-                            locked: Some(l),
-                            ..Default::default()
+                        error: locked.map(|l| {
+                            Box::new(kvrpcpb::KeyError {
+                                locked: Some(l),
+                                ..Default::default()
+                            })
                         }),
                         value: b"v".to_vec(),
                         ..Default::default()
@@ -3558,7 +3564,7 @@ mod tests {
                 let n = gets_cloned.fetch_add(1, Ordering::SeqCst);
                 let resp = if n < 15 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(region_not_initialized()),
+                        region_error: Some(Box::new(region_not_initialized())),
                         ..Default::default()
                     }
                 } else {
@@ -3595,7 +3601,7 @@ mod tests {
                 if req.downcast_ref::<kvrpcpb::GetRequest>().is_some() {
                     let resp = if gets_cloned.fetch_add(1, Ordering::SeqCst) == 0 {
                         kvrpcpb::GetResponse {
-                            error: Some(kvrpcpb::KeyError {
+                            error: Some(Box::new(kvrpcpb::KeyError {
                                 locked: Some(kvrpcpb::LockInfo {
                                     key: b"k".to_vec(),
                                     primary_lock: b"k".to_vec(),
@@ -3604,7 +3610,7 @@ mod tests {
                                     ..Default::default()
                                 }),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }
                     } else {
@@ -3620,7 +3626,7 @@ mod tests {
                 {
                     let resp = if checks_cloned.fetch_add(1, Ordering::SeqCst) < 15 {
                         kvrpcpb::CheckTxnStatusResponse {
-                            region_error: Some(region_not_initialized()),
+                            region_error: Some(Box::new(region_not_initialized())),
                             ..Default::default()
                         }
                     } else {
@@ -3671,13 +3677,13 @@ mod tests {
                 assert!(req.downcast_ref::<kvrpcpb::GetRequest>().is_some());
                 let resp = if gets_cloned.fetch_add(1, Ordering::SeqCst) < 60 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(crate::proto::errorpb::Error {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
                             server_is_busy: Some(crate::proto::errorpb::ServerIsBusy {
                                 reason: "busy".to_owned(),
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }
                 } else {
@@ -3721,15 +3727,15 @@ mod tests {
                     // 30 region errors: 510 ms + 22 × 500 ms (11.5 s) of the 20 s.
                     let resp = if gets_cloned.fetch_add(1, Ordering::SeqCst) < 30 {
                         kvrpcpb::GetResponse {
-                            region_error: Some(crate::proto::errorpb::Error {
+                            region_error: Some(Box::new(crate::proto::errorpb::Error {
                                 region_not_found: Some(Default::default()),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }
                     } else {
                         kvrpcpb::GetResponse {
-                            error: Some(kvrpcpb::KeyError {
+                            error: Some(Box::new(kvrpcpb::KeyError {
                                 locked: Some(kvrpcpb::LockInfo {
                                     key: b"k".to_vec(),
                                     primary_lock: b"k".to_vec(),
@@ -3738,7 +3744,7 @@ mod tests {
                                     ..Default::default()
                                 }),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }
                     };
@@ -3748,7 +3754,7 @@ mod tests {
                     .is_some()
                 {
                     Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
-                        region_error: Some(region_not_initialized()),
+                        region_error: Some(Box::new(region_not_initialized())),
                         ..Default::default()
                     }) as Box<dyn Any>)
                 } else {
@@ -3785,10 +3791,10 @@ mod tests {
             move |_: &dyn Any| {
                 let resp = if gets_cloned.fetch_add(1, Ordering::SeqCst) < 400 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(crate::proto::errorpb::Error {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
                             server_is_busy: Some(Default::default()),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }
                 } else {
@@ -3838,7 +3844,7 @@ mod tests {
                             if locked.insert(key.clone(), true).is_none() {
                                 kvrpcpb::KvPair {
                                     key: key.clone(),
-                                    error: Some(kvrpcpb::KeyError {
+                                    error: Some(Box::new(kvrpcpb::KeyError {
                                         locked: Some(kvrpcpb::LockInfo {
                                             key: key.clone(),
                                             primary_lock: key.clone(),
@@ -3847,7 +3853,7 @@ mod tests {
                                             ..Default::default()
                                         }),
                                         ..Default::default()
-                                    }),
+                                    })),
                                     ..Default::default()
                                 }
                             } else {
@@ -3869,7 +3875,7 @@ mod tests {
                     *n += 1;
                     let resp = if *n <= 22 {
                         kvrpcpb::CheckTxnStatusResponse {
-                            region_error: Some(region_not_initialized()),
+                            region_error: Some(Box::new(region_not_initialized())),
                             ..Default::default()
                         }
                     } else {
@@ -3923,7 +3929,7 @@ mod tests {
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |_: &dyn Any| {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(region_not_initialized()),
+                    region_error: Some(Box::new(region_not_initialized())),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
@@ -4048,7 +4054,7 @@ mod tests {
                 deadlines.push(deadline_ms(&req.context));
                 let resp = if deadlines.len() == 1 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(region_not_found()),
+                        region_error: Some(Box::new(region_not_found())),
                         ..Default::default()
                     }
                 } else {
@@ -4090,7 +4096,7 @@ mod tests {
                 let resp =
                     if req.keys == vec![vec![5u8]] && failed.fetch_add(1, Ordering::SeqCst) == 0 {
                         kvrpcpb::BatchGetResponse {
-                            region_error: Some(region_not_found()),
+                            region_error: Some(Box::new(region_not_found())),
                             ..Default::default()
                         }
                     } else {
@@ -4167,7 +4173,7 @@ mod tests {
                 deadlines.push(deadline_ms(&req.context));
                 let resp = if deadlines.len() == 1 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(deadline_busy()),
+                        region_error: Some(Box::new(deadline_busy())),
                         ..Default::default()
                     }
                 } else {
@@ -4207,7 +4213,7 @@ mod tests {
                 let _ = req.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
                 let resp = if calls_cloned.fetch_add(1, Ordering::SeqCst) == 0 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(region_not_initialized()),
+                        region_error: Some(Box::new(region_not_initialized())),
                         ..Default::default()
                     }
                 } else {
@@ -5080,13 +5086,13 @@ mod tests {
                 let stale = record("get", &r.key, r.context.as_ref());
                 if r.key == b"not-ready" && stale {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        region_error: Some(not_ready()),
+                        region_error: Some(Box::new(not_ready())),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
                 if locked.lock().unwrap().remove(&r.key) {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(lock_err(&r.key)),
+                        error: Some(Box::new(lock_err(&r.key))),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -5101,7 +5107,7 @@ mod tests {
                 if locked.lock().unwrap().remove(&key) {
                     return Ok(Box::new(kvrpcpb::BatchGetResponse {
                         pairs: vec![kvrpcpb::KvPair {
-                            error: Some(lock_err(&key)),
+                            error: Some(Box::new(lock_err(&key))),
                             key,
                             ..Default::default()
                         }],
@@ -5365,13 +5371,13 @@ mod tests {
                 let ctx = record("get", r.context.as_ref());
                 if let Some(err) = region_error(&r.key, &ctx) {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        region_error: Some(err),
+                        region_error: Some(Box::new(err)),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
                 if locked.lock().unwrap().remove(&r.key) {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(lock_err(&r.key)),
+                        error: Some(Box::new(lock_err(&r.key))),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -5385,7 +5391,7 @@ mod tests {
                 let key = r.keys[0].clone();
                 if let Some(err) = region_error(&key, &ctx) {
                     return Ok(Box::new(kvrpcpb::BatchGetResponse {
-                        region_error: Some(err),
+                        region_error: Some(Box::new(err)),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -5558,7 +5564,7 @@ mod tests {
                 push("get", get.context.as_ref());
                 if locked_flag.swap(false, Ordering::SeqCst) {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 primary_lock: b"primary".to_vec(),
                                 lock_version: 55,
@@ -5567,7 +5573,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -5581,7 +5587,7 @@ mod tests {
                 if bg_locked_flag.swap(false, Ordering::SeqCst) {
                     return Ok(Box::new(kvrpcpb::BatchGetResponse {
                         pairs: vec![kvrpcpb::KvPair {
-                            error: Some(kvrpcpb::KeyError {
+                            error: Some(Box::new(kvrpcpb::KeyError {
                                 locked: Some(kvrpcpb::LockInfo {
                                     primary_lock: b"k2".to_vec(),
                                     lock_version: 55,
@@ -5590,7 +5596,7 @@ mod tests {
                                     ..Default::default()
                                 }),
                                 ..Default::default()
-                            }),
+                            })),
                             key: b"k2".to_vec(),
                             ..Default::default()
                         }],
@@ -6220,7 +6226,7 @@ mod tests {
                                 },
                                 kvrpcpb::KvPair {
                                     key: vec![2],
-                                    error: Some(kvrpcpb::KeyError {
+                                    error: Some(Box::new(kvrpcpb::KeyError {
                                         locked: Some(kvrpcpb::LockInfo {
                                             key: vec![2],
                                             primary_lock: vec![2],
@@ -6229,7 +6235,7 @@ mod tests {
                                             ..Default::default()
                                         }),
                                         ..Default::default()
-                                    }),
+                                    })),
                                     ..Default::default()
                                 },
                                 kvrpcpb::KvPair {
@@ -6324,7 +6330,7 @@ mod tests {
                             return Ok(Box::new(kvrpcpb::BatchGetResponse {
                                 pairs: vec![kvrpcpb::KvPair {
                                     key: vec![2],
-                                    error: Some(kvrpcpb::KeyError {
+                                    error: Some(Box::new(kvrpcpb::KeyError {
                                         locked: Some(kvrpcpb::LockInfo {
                                             key: vec![2],
                                             primary_lock: vec![2],
@@ -6333,7 +6339,7 @@ mod tests {
                                             ..Default::default()
                                         }),
                                         ..Default::default()
-                                    }),
+                                    })),
                                     ..Default::default()
                                 }],
                                 ..Default::default()
@@ -6341,12 +6347,12 @@ mod tests {
                         }
                         if seen.len() == 1 {
                             return Ok(Box::new(kvrpcpb::BatchGetResponse {
-                                region_error: Some(crate::proto::errorpb::Error {
+                                region_error: Some(Box::new(crate::proto::errorpb::Error {
                                     epoch_not_match: Some(
                                         crate::proto::errorpb::EpochNotMatch::default(),
                                     ),
                                     ..Default::default()
-                                }),
+                                })),
                                 ..Default::default()
                             }) as Box<dyn Any>);
                         }
@@ -7260,13 +7266,13 @@ mod tests {
                     let process_ns = if get.version == u64::MAX { 700 } else { 300 };
                     return Ok(Box::new(kvrpcpb::GetResponse {
                         value: b"val".to_vec(),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 process_wall_time_ns: process_ns,
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -7281,13 +7287,13 @@ mod tests {
                                 ..Default::default()
                             })
                             .collect(),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 process_wall_time_ns: 1_100,
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -7381,16 +7387,16 @@ mod tests {
                     let n = attempts_hook.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            region_error: Some(errorpb::Error {
+                            region_error: Some(Box::new(errorpb::Error {
                                 region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }) as Box<dyn Any>);
                     }
                     if n == 1 {
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            error: Some(kvrpcpb::KeyError {
+                            error: Some(Box::new(kvrpcpb::KeyError {
                                 locked: Some(kvrpcpb::LockInfo {
                                     primary_lock: b"k1".to_vec(),
                                     lock_version: 5,
@@ -7399,13 +7405,13 @@ mod tests {
                                     ..Default::default()
                                 }),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }) as Box<dyn Any>);
                     }
                     return Ok(Box::new(kvrpcpb::GetResponse {
                         value: b"ok".to_vec(),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                                 total_versions: 1,
                                 processed_versions: 1,
@@ -7419,7 +7425,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -7486,7 +7492,7 @@ mod tests {
                 if n == 0 {
                     // First attempt fails with NotLeader to force retry on a different store.
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             not_leader: Some(errorpb::NotLeader {
                                 region_id: 1,
                                 leader: Some(metapb::Peer {
@@ -7496,7 +7502,7 @@ mod tests {
                                 }),
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -7657,7 +7663,7 @@ mod tests {
                     // Key [1] (region 1, store 1) is locked by a txn whose primary is [20]
                     // (region 2, store 3).
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 primary_lock: vec![20],
                                 lock_version: 5,
@@ -7667,7 +7673,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -7951,7 +7957,7 @@ mod tests {
                     // Simulate EpochNotMatch re-split where the reloaded region keeps the same
                     // region_id = 1: must allocate a NEW send_seq with attempt = 0.
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             epoch_not_match: Some(errorpb::EpochNotMatch {
                                 current_regions: vec![metapb::Region {
                                     id: 1,
@@ -7970,7 +7976,7 @@ mod tests {
                                 }],
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -7978,7 +7984,7 @@ mod tests {
                 if n == 0 {
                     // RegionError response still exposes ExecDetailsV2 to RpcTraceObserver.
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             not_leader: Some(errorpb::NotLeader {
                                 region_id: 1,
                                 leader: Some(metapb::Peer {
@@ -7988,20 +7994,20 @@ mod tests {
                                 }),
                             }),
                             ..Default::default()
-                        }),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        })),
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 process_wall_time_ns: 111,
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
                 return Ok(Box::new(kvrpcpb::GetResponse {
                     value: b"val".to_vec(),
-                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                         time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                             process_wall_time_ns: 222,
                             wait_wall_time_ns: 33,
@@ -8012,7 +8018,7 @@ mod tests {
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -8028,7 +8034,7 @@ mod tests {
                             ..Default::default()
                         })
                         .collect(),
-                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                         time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                             process_wall_time_ns: region_id * 1000,
                             ..Default::default()
@@ -8038,7 +8044,7 @@ mod tests {
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -8257,7 +8263,7 @@ mod tests {
             if req.is::<kvrpcpb::GetRequest>() {
                 if get_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 primary_lock: vec![20],
                                 lock_version: 5,
@@ -8266,7 +8272,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -8479,7 +8485,7 @@ mod tests {
         let kv_live = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             if req.is::<kvrpcpb::GetRequest>() {
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    error: Some(kvrpcpb::KeyError {
+                    error: Some(Box::new(kvrpcpb::KeyError {
                         locked: Some(kvrpcpb::LockInfo {
                             key: b"k_live".to_vec(),
                             primary_lock: b"p_live".to_vec(),
@@ -8489,7 +8495,7 @@ mod tests {
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -8560,7 +8566,7 @@ mod tests {
             if req.is::<kvrpcpb::ScanRequest>() {
                 if scan_calls_c.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Ok(Box::new(kvrpcpb::ScanResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 key: b"sk1".to_vec(),
                                 primary_lock: b"sp1".to_vec(),
@@ -8570,7 +8576,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -8661,7 +8667,7 @@ mod tests {
                 ));
                 if r.key == b"locked" && return_lock_c.swap(false, Ordering::SeqCst) {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 primary_lock: b"locked".to_vec(),
                                 lock_version: 50,
@@ -8670,7 +8676,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -8858,7 +8864,7 @@ mod tests {
                 ));
                 if return_committed_lock_c.swap(false, Ordering::SeqCst) {
                     return Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 primary_lock: vec![20],
                                 lock_version: 5,
@@ -8867,7 +8873,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }

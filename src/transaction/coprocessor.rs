@@ -61,7 +61,7 @@ impl Request for CoprocessorRpc {
         let start = std::time::Instant::now();
         let result = client.clone().coprocessor(req).await;
         let wall_ns = result.as_ref().map_or(0, |r| {
-            crate::store::exec_details_wall_time_ns(r.get_ref().exec_details_v2.as_ref())
+            crate::store::exec_details_wall_time_ns(r.get_ref().exec_details_v2.as_deref())
         });
         crate::metrics::rpc(
             crate::metrics::CmdType::Cop,
@@ -217,7 +217,7 @@ impl Request for CoprocessorRpc {
             _ => Err(tonic::Status::internal("mismatched batch response")),
         });
         let wall_ns = result.as_ref().map_or(0, |r| {
-            crate::store::exec_details_wall_time_ns(r.exec_details_v2.as_ref())
+            crate::store::exec_details_wall_time_ns(r.exec_details_v2.as_deref())
         });
         crate::metrics::rpc(
             crate::metrics::CmdType::Cop,
