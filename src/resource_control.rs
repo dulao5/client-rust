@@ -299,13 +299,13 @@ pub fn extract_response_info(resp: &dyn Any) -> (u64, Duration) {
     let mut details_v1: Option<&kvrpcpb::ExecDetails> = None;
 
     if let Some(r) = resp.downcast_ref::<coprocessor::Response>() {
-        details_v2 = r.exec_details_v2.as_ref();
+        details_v2 = r.exec_details_v2.as_deref();
         details_v1 = r.exec_details.as_ref();
         read_bytes = r.data.len() as u64;
     } else if let Some(r) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
-        details_v2 = r.exec_details_v2.as_ref();
+        details_v2 = r.exec_details_v2.as_deref();
     } else if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
-        details_v2 = r.exec_details_v2.as_ref();
+        details_v2 = r.exec_details_v2.as_deref();
     } else if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanResponse>() {
         details_v2 = None;
         read_bytes = r.encoded_len() as u64;
@@ -1430,7 +1430,7 @@ mod tests {
         // TimeDetailV2.process_wall_time_ns overrides TimeDetail.process_wall_time_ms.
         let cop_resp = coprocessor::Response {
             data: vec![0u8; 100],
-            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                     processed_versions_size: 4096,
                     ..Default::default()
@@ -1444,7 +1444,7 @@ mod tests {
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         assert_eq!(
@@ -1672,7 +1672,7 @@ mod tests {
                 seen_clone.lock().unwrap().push(pri);
                 return Ok(Box::new(kvrpcpb::GetResponse {
                     value: b"val".to_vec(),
-                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                         scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                             processed_versions_size: 64 * 1024,
                             ..Default::default()
@@ -1682,7 +1682,7 @@ mod tests {
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }));
             }
@@ -1695,7 +1695,7 @@ mod tests {
                 seen_clone.lock().unwrap().push(pri);
                 return Ok(Box::new(coprocessor::Response {
                     data: vec![0u8; 32],
-                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                         scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                             processed_versions_size: 128 * 1024,
                             ..Default::default()
@@ -1705,7 +1705,7 @@ mod tests {
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }));
             }

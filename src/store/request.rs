@@ -185,7 +185,7 @@ macro_rules! wall_time_from_exec_details {
     ($($resp: ident),*) => {
         $(impl TikvWallTime for kvrpcpb::$resp {
             fn tikv_wall_time_ns(&self) -> u64 {
-                exec_details_wall_time_ns(self.exec_details_v2.as_ref())
+                exec_details_wall_time_ns(self.exec_details_v2.as_deref())
             }
         })*
     };

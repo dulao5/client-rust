@@ -1144,7 +1144,7 @@ enum ShardStep<P, R> {
     Done(Result<R>),
     /// Retry the same region, after any backoff already slept.
     Again {
-        plan: P,
+        plan: Box<P>,
         backoff: Backoff,
         selector: ReplicaSelector,
     },
@@ -1274,7 +1274,8 @@ where
     /// does not need. Errors are handled by the same code; a region error splits again there.
     pub(crate) async fn execute_single_key(self, key: &crate::Key) -> Result<P::Result> {
         let context = self.retry_context();
-        let mut plan = self.inner;
+        // One copy to the heap: the retry code below passes the plan (over 1 KB) from step to step.
+        let mut plan = Box::new(self.inner);
         let mut backoff = self.backoff;
         if backoff.is_unstarted_time_budget() {
             backoff = backoff.start();
@@ -1324,7 +1325,7 @@ where
     /// The first attempt of a plan with one shard, run on the calling task.
     async fn first_shard_attempt(
         context: RetryContext<PdC>,
-        plan: P,
+        plan: Box<P>,
         region: RegionWithLeader,
         backoff: Backoff,
     ) -> Result<<Self as Plan>::Result> {
@@ -1347,7 +1348,7 @@ where
     // go: client-go locate.RegionCache.loadRegion L2
     async fn single_plan_handler(
         context: RetryContext<PdC>,
-        current_plan: P,
+        current_plan: Box<P>,
         mut backoff: Backoff,
         first_attempt: bool,
     ) -> Result<<Self as Plan>::Result> {
@@ -1379,7 +1380,7 @@ where
         // more level of polls on the caller's stack.
         if shards_len == 1 && first_attempt {
             let (shard, region) = shards.into_iter().next().expect("one shard")?;
-            let mut plan = current_plan.clone_then_apply_shard(shard);
+            let mut plan = Box::new(current_plan.clone_then_apply_shard(shard));
             // A single region keeps the budget itself (see below).
             if backoff.is_time_budget() {
                 plan.use_budget(&backoff);
@@ -1398,7 +1399,7 @@ where
                     return Err(e);
                 }
             };
-            let mut clone = current_plan.clone_then_apply_shard(shard);
+            let mut clone = Box::new(current_plan.clone_then_apply_shard(shard));
             if shards_len > 1 {
                 // Multi-region fanout (or re-split into multiple shards): each region shard gets
                 // its own `SendReqCtx`-equivalent `send_seq`.
@@ -2042,7 +2043,7 @@ where
     /// leader backs off as client-go's `BoTiKVServerBusy` (`replicaSelector.onServerIsBusy`,
     /// internal/locate/replica_selector.go:562): 2-10 s, not charged to the budget.
     async fn backoff_same_region(
-        plan: P,
+        plan: Box<P>,
         mut backoff: Backoff,
         selector: ReplicaSelector,
         error: Error,
@@ -2069,7 +2070,7 @@ where
     /// (`single_plan_handler`) already run in tasks of their own.
     async fn single_shard_handler(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         mut selector: ReplicaSelector,
         mut backoff: Backoff,
     ) -> Result<<Self as Plan>::Result> {
@@ -2096,7 +2097,7 @@ where
     #[async_recursion]
     async fn single_shard_attempt(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         mut selector: ReplicaSelector,
         backoff: Backoff,
     ) -> ShardStep<P, <Self as Plan>::Result> {
@@ -2234,7 +2235,7 @@ where
     // go: client-go txnsnapshot.KVSnapshot.handleBatchGetRegionError L2
     async fn handle_candidate_response(
         context: RetryContext<PdC>,
-        plan: P,
+        plan: Box<P>,
         mut backoff: Backoff,
         mut selector: ReplicaSelector,
         response: CandidateResponse<P::Result>,
@@ -2399,7 +2400,7 @@ where
 
     async fn handle_region_response(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         region_ver_id: RegionVerId,
         region_store: RegionStore,
         mut backoff: Backoff,
@@ -2464,7 +2465,7 @@ where
 
     async fn retry_after_routing_error(
         context: RetryContext<PdC>,
-        plan: P,
+        plan: Box<P>,
         region: RegionVerId,
         backoff: Backoff,
         error: Error,
@@ -2476,7 +2477,7 @@ where
 
     async fn retry_after_error(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         mut backoff: Backoff,
         error: Error,
     ) -> Result<<Self as Plan>::Result> {
@@ -2736,7 +2737,7 @@ where
             backoff = backoff.start();
             inner.use_budget(&backoff);
         }
-        Self::single_plan_handler(context, inner, backoff, true).await
+        Self::single_plan_handler(context, Box::new(inner), backoff, true).await
     }
 }
 
@@ -3785,10 +3786,10 @@ mod test {
             self.dispatches.fetch_add(1, Ordering::SeqCst);
             // The server says the apply outcome is UNKNOWN.
             Ok(BatchGetResponse {
-                region_error: Some(errorpb::Error {
+                region_error: Some(Box::new(errorpb::Error {
                     undetermined_result: Some(errorpb::UndeterminedResult::default()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             })
         }
@@ -4003,10 +4004,10 @@ mod test {
             } else {
                 // Undetermined, higher index.
                 Ok(BatchGetResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         undetermined_result: Some(errorpb::UndeterminedResult::default()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 })
             }
@@ -4071,15 +4072,15 @@ mod test {
         async fn execute(&self) -> Result<Self::Result> {
             let mut resp = kvrpcpb::GetResponse::default();
             if self.key_error {
-                resp.error = Some(kvrpcpb::KeyError {
+                resp.error = Some(Box::new(kvrpcpb::KeyError {
                     abort: "boom".to_owned(),
                     ..Default::default()
-                });
+                }));
             } else {
-                resp.region_error = Some(errorpb::Error {
+                resp.region_error = Some(Box::new(errorpb::Error {
                     server_is_busy: Some(errorpb::ServerIsBusy::default()),
                     ..Default::default()
-                });
+                }));
             }
             Ok(resp)
         }
@@ -4157,10 +4158,10 @@ mod test {
 
         async fn execute(&self) -> Result<Self::Result> {
             Ok(kvrpcpb::GetResponse {
-                region_error: Some(errorpb::Error {
+                region_error: Some(Box::new(errorpb::Error {
                     server_is_busy: Some(errorpb::ServerIsBusy::default()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             })
         }
@@ -4283,11 +4284,11 @@ mod test {
         let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |_: &dyn Any| {
                 Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         message: "not leader test-812".to_owned(),
                         not_leader: Some(errorpb::NotLeader::default()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
@@ -4898,7 +4899,7 @@ mod test {
                 );
                 let resp = if n < 10 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(kind.to_errorpb(&marker_hook)),
+                        region_error: Some(Box::new(kind.to_errorpb(&marker_hook))),
                         ..Default::default()
                     }
                 } else {
@@ -4917,7 +4918,7 @@ mod test {
                 );
                 let resp = if n < 10 {
                     kvrpcpb::BatchGetResponse {
-                        region_error: Some(kind.to_errorpb(&marker_hook)),
+                        region_error: Some(Box::new(kind.to_errorpb(&marker_hook))),
                         ..Default::default()
                     }
                 } else {
@@ -5019,13 +5020,13 @@ mod test {
             let err = kind.to_errorpb("exhausted");
             if req.is::<kvrpcpb::GetRequest>() {
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(err),
+                    region_error: Some(Box::new(err)),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
             if req.is::<kvrpcpb::BatchGetRequest>() {
                 return Ok(Box::new(kvrpcpb::BatchGetResponse {
-                    region_error: Some(err),
+                    region_error: Some(Box::new(err)),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -5077,9 +5078,9 @@ mod test {
             if req.is::<kvrpcpb::GetRequest>() {
                 let resp = if n == 0 {
                     kvrpcpb::GetResponse {
-                        region_error: Some(
+                        region_error: Some(Box::new(
                             Rr1RegionErrKind::KeyNotInRegion.to_errorpb(&marker_hook),
-                        ),
+                        )),
                         ..Default::default()
                     }
                 } else {
@@ -5093,9 +5094,9 @@ mod test {
             if let Some(bg) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
                 let resp = if n == 0 {
                     kvrpcpb::BatchGetResponse {
-                        region_error: Some(
+                        region_error: Some(Box::new(
                             Rr1RegionErrKind::KeyNotInRegion.to_errorpb(&marker_hook),
-                        ),
+                        )),
                         ..Default::default()
                     }
                 } else {
@@ -5185,7 +5186,9 @@ mod test {
         let kv = crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             assert!(req.is::<kvrpcpb::GetRequest>());
             Ok(Box::new(kvrpcpb::GetResponse {
-                region_error: Some(Rr1RegionErrKind::KeyNotInRegion.to_errorpb("persistent-knir")),
+                region_error: Some(Box::new(
+                    Rr1RegionErrKind::KeyNotInRegion.to_errorpb("persistent-knir"),
+                )),
                 ..Default::default()
             }) as Box<dyn Any>)
         });
@@ -5233,13 +5236,13 @@ mod test {
             let err = kind.to_errorpb("flashback");
             if req.is::<kvrpcpb::GetRequest>() {
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(err),
+                    region_error: Some(Box::new(err)),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
             if req.is::<kvrpcpb::BatchGetRequest>() {
                 return Ok(Box::new(kvrpcpb::BatchGetResponse {
-                    region_error: Some(err),
+                    region_error: Some(Box::new(err)),
                     ..Default::default()
                 }) as Box<dyn Any>);
             }
@@ -5282,13 +5285,13 @@ mod test {
         fn into_get_result(self) -> Result<Box<dyn std::any::Any>> {
             match self {
                 Self::ServerIsBusyDeadline => Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         server_is_busy: Some(errorpb::ServerIsBusy {
                             reason: "deadline is exceeded".to_owned(),
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 })),
                 Self::GrpcDeadlineExceeded => {
@@ -5300,13 +5303,13 @@ mod test {
         fn into_batch_get_result(self) -> Result<Box<dyn std::any::Any>> {
             match self {
                 Self::ServerIsBusyDeadline => Ok(Box::new(kvrpcpb::BatchGetResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         server_is_busy: Some(errorpb::ServerIsBusy {
                             reason: "deadline is exceeded".to_owned(),
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 })),
                 Self::GrpcDeadlineExceeded => {
@@ -6036,12 +6039,12 @@ mod test {
                 if let Some(region_err) = region_err_for(case, is_first_follower) {
                     if bg_keys.is_some() {
                         return Ok(Box::new(kvrpcpb::BatchGetResponse {
-                            region_error: Some(region_err),
+                            region_error: Some(Box::new(region_err)),
                             ..Default::default()
                         }) as Box<dyn Any>);
                     } else {
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            region_error: Some(region_err),
+                            region_error: Some(Box::new(region_err)),
                             ..Default::default()
                         }) as Box<dyn Any>);
                     }
@@ -6252,7 +6255,7 @@ mod test {
                 return match phase_hook.fetch_add(1, Ordering::SeqCst) {
                     0 => ShortTimeoutTrigger::ServerIsBusyDeadline.into_get_result(),
                     1 => Ok(Box::new(kvrpcpb::GetResponse {
-                        error: Some(kvrpcpb::KeyError {
+                        error: Some(Box::new(kvrpcpb::KeyError {
                             locked: Some(kvrpcpb::LockInfo {
                                 primary_lock: vec![3u8],
                                 lock_version: 77,
@@ -6261,7 +6264,7 @@ mod test {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>),
                     _ => Ok(Box::new(kvrpcpb::GetResponse {
@@ -6631,12 +6634,12 @@ mod test {
     ) -> Box<dyn std::any::Any> {
         if req.is::<kvrpcpb::GetRequest>() {
             Box::new(kvrpcpb::GetResponse {
-                region_error: Some(region_err),
+                region_error: Some(Box::new(region_err)),
                 ..Default::default()
             })
         } else if req.is::<kvrpcpb::BatchGetRequest>() {
             Box::new(kvrpcpb::BatchGetResponse {
-                region_error: Some(region_err),
+                region_error: Some(Box::new(region_err)),
                 ..Default::default()
             })
         } else {
@@ -8477,12 +8480,12 @@ mod test {
             match attempt_hook.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(Error::GrpcAPI(tonic::Status::unavailable("transient"))),
                 1 => Ok(Box::new(kvrpcpb::PrewriteResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         epoch_not_match: Some(errorpb::EpochNotMatch {
                             current_regions: vec![left.clone(), right.clone()],
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>),
                 _ => Ok(Box::<kvrpcpb::PrewriteResponse>::default() as Box<dyn Any>),
@@ -8544,12 +8547,12 @@ mod test {
             clean_split_flags_hook.lock().unwrap().push(flag);
             if clean_split_attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(Box::new(kvrpcpb::PrewriteResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         epoch_not_match: Some(errorpb::EpochNotMatch {
                             current_regions: vec![clean_left.clone(), clean_right.clone()],
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             } else {
@@ -8904,7 +8907,7 @@ mod test {
                     seen_stores_hook.lock().unwrap().push(store_id);
                     if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            region_error: Some(injected.clone()),
+                            region_error: Some(Box::new(injected.clone())),
                             ..Default::default()
                         }) as Box<dyn std::any::Any>);
                     }
@@ -9097,13 +9100,13 @@ mod test {
             };
             if req.is::<kvrpcpb::GetRequest>() {
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error: Some(err),
+                    region_error: Some(Box::new(err)),
                     ..Default::default()
                 }) as Box<dyn std::any::Any>);
             }
             if req.is::<kvrpcpb::ScanRequest>() {
                 return Ok(Box::new(kvrpcpb::ScanResponse {
-                    region_error: Some(err),
+                    region_error: Some(Box::new(err)),
                     ..Default::default()
                 }) as Box<dyn std::any::Any>);
             }
@@ -9187,13 +9190,13 @@ mod test {
             });
             if req.is::<kvrpcpb::GetRequest>() {
                 return Ok(Box::new(kvrpcpb::GetResponse {
-                    region_error,
+                    region_error: region_error.map(Box::new),
                     ..Default::default()
                 }) as Box<dyn std::any::Any>);
             }
             if req.is::<kvrpcpb::ScanRequest>() {
                 return Ok(Box::new(kvrpcpb::ScanResponse {
-                    region_error,
+                    region_error: region_error.map(Box::new),
                     ..Default::default()
                 }) as Box<dyn std::any::Any>);
             }
@@ -9315,12 +9318,12 @@ mod test {
                     });
                     if is_get {
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            region_error,
+                            region_error: region_error.map(Box::new),
                             ..Default::default()
                         }) as Box<dyn std::any::Any>);
                     }
                     return Ok(Box::new(kvrpcpb::ScanResponse {
-                        region_error,
+                        region_error: region_error.map(Box::new),
                         ..Default::default()
                     }) as Box<dyn std::any::Any>);
                 }
@@ -9619,7 +9622,7 @@ mod test {
                 _req: &dyn crate::store::Request,
             ) -> Result<Box<dyn std::any::Any>> {
                 Ok(Box::new(kvrpcpb::BatchGetResponse {
-                    exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                         time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                             process_wall_time_ns: 3_000_000, // 3ms -> 1.0 RU
                             ..Default::default()
@@ -9629,7 +9632,7 @@ mod test {
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn std::any::Any>)
             }
@@ -9709,14 +9712,14 @@ mod test {
                     if attempt == 0 {
                         // Region error attempt must NOT be accumulated into time_detail.
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            region_error: Some(errorpb::Error {
+                            region_error: Some(Box::new(errorpb::Error {
                                 not_leader: Some(errorpb::NotLeader {
                                     region_id: 1,
                                     leader: None,
                                 }),
                                 ..Default::default()
-                            }),
-                            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                            })),
+                            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                                 time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                     process_wall_time_ns: 999_999,
                                     ..Default::default()
@@ -9726,13 +9729,13 @@ mod test {
                                     ..Default::default()
                                 }),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }) as Box<dyn std::any::Any>);
                     }
                     return Ok(Box::new(kvrpcpb::GetResponse {
                         value: b"val".to_vec(),
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 wait_wall_time_ns: 1_000,
                                 process_wall_time_ns: 2_000,
@@ -9750,7 +9753,7 @@ mod test {
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn std::any::Any>);
                 }
@@ -9806,20 +9809,20 @@ mod test {
                                 ..Default::default()
                             })
                             .collect(),
-                        exec_details_v2,
+                        exec_details_v2: exec_details_v2.map(Box::new),
                         ..Default::default()
                     }) as Box<dyn std::any::Any>);
                 }
                 if req.as_any().is::<kvrpcpb::PrewriteRequest>() {
                     // Non-snapshot response with ExecDetailsV2 must NOT pollute time_detail.
                     return Ok(Box::new(kvrpcpb::PrewriteResponse {
-                        exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                        exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                             time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                                 process_wall_time_ns: 888_888,
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn std::any::Any>);
                 }

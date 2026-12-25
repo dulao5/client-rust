@@ -3197,7 +3197,7 @@ mod tests {
             |_: &dyn Any| {
                 fail::fail_point!("region-error", |_| {
                     let resp = kvrpcpb::ResolveLockResponse {
-                        region_error: Some(errorpb::Error::default()),
+                        region_error: Some(Box::new(errorpb::Error::default())),
                         ..Default::default()
                     };
                     Ok(Box::new(resp) as Box<dyn Any>)
@@ -3579,7 +3579,7 @@ mod tests {
                         // First attempt, before the split: fail the whole shard.
                         split_in_dispatch.store(true, Ordering::SeqCst);
                         let resp = kvrpcpb::CheckSecondaryLocksResponse {
-                            region_error: Some(errorpb::Error::default()),
+                            region_error: Some(Box::new(errorpb::Error::default())),
                             ..Default::default()
                         };
                         return Ok(Box::new(resp) as Box<dyn Any>);
@@ -4998,7 +4998,7 @@ mod tests {
                 if req.is::<kvrpcpb::GetRequest>() {
                     if get_calls_c.fetch_add(1, Ordering::SeqCst) == 0 {
                         return Ok(Box::new(kvrpcpb::GetResponse {
-                            error: Some(kvrpcpb::KeyError {
+                            error: Some(Box::new(kvrpcpb::KeyError {
                                 locked: Some(kvrpcpb::LockInfo {
                                     key: b"rk".to_vec(),
                                     primary_lock: b"rp".to_vec(),
@@ -5008,7 +5008,7 @@ mod tests {
                                     ..Default::default()
                                 }),
                                 ..Default::default()
-                            }),
+                            })),
                             ..Default::default()
                         }) as Box<dyn Any>);
                     }

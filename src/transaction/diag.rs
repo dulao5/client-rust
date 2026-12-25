@@ -525,10 +525,7 @@ pub(crate) async fn mvcc_get_by_start_ts_in_region_with_pd(
                 pd.invalidate_region_cache(ver_id).await;
             }
             retry_backoff
-                .backoff(
-                    BackoffType::RegionMiss,
-                    Error::RegionError(Box::new(region_err)),
-                )
+                .backoff(BackoffType::RegionMiss, Error::RegionError(region_err))
                 .await?;
             continue;
         }
@@ -1486,10 +1483,10 @@ mod tests {
                 let n = calls_hook.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     return Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             epoch_not_match: Some(errorpb::EpochNotMatch::default()),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -1550,10 +1547,10 @@ mod tests {
             move |req: &dyn Any| {
                 assert!(req.is::<kvrpcpb::MvccGetByStartTsRequest>());
                 Ok(Box::new(kvrpcpb::MvccGetByStartTsResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },

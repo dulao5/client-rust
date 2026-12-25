@@ -1837,14 +1837,14 @@ mod tests {
         use crate::transaction::HasLocks;
 
         let mut resp = kvrpcpb::BatchGetResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 locked: Some(kvrpcpb::LockInfo {
                     key: b"k0".to_vec(),
                     lock_version: 10,
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            })),
             pairs: vec![kvrpcpb::KvPair {
                 key: b"k1".to_vec(),
                 value: b"v1".to_vec(),
@@ -1869,20 +1869,20 @@ mod tests {
         // 1. BatchGetResponse with top-level non-lock KeyError + locked pair: must return empty
         //    locks and preserve top-level error for HasKeyErrors (`snapshot.go:416-423`).
         let mut resp = kvrpcpb::BatchGetResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 abort: "quota exceeded".to_owned(),
                 ..Default::default()
-            }),
+            })),
             pairs: vec![kvrpcpb::KvPair {
                 key: b"k1".to_vec(),
-                error: Some(kvrpcpb::KeyError {
+                error: Some(Box::new(kvrpcpb::KeyError {
                     locked: Some(kvrpcpb::LockInfo {
                         key: b"k1".to_vec(),
                         lock_version: 10,
                         ..Default::default()
                     }),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1900,22 +1900,22 @@ mod tests {
             pairs: vec![
                 kvrpcpb::KvPair {
                     key: b"k0".to_vec(),
-                    error: Some(kvrpcpb::KeyError {
+                    error: Some(Box::new(kvrpcpb::KeyError {
                         retryable: "storage error".to_owned(),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 },
                 kvrpcpb::KvPair {
                     key: b"k1".to_vec(),
-                    error: Some(kvrpcpb::KeyError {
+                    error: Some(Box::new(kvrpcpb::KeyError {
                         locked: Some(kvrpcpb::LockInfo {
                             key: b"k1".to_vec(),
                             lock_version: 10,
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 },
             ],
@@ -1929,20 +1929,20 @@ mod tests {
 
         // 3. ScanResponse with top-level non-lock KeyError + locked pair: must return empty locks.
         let mut scan = kvrpcpb::ScanResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 abort: "scan aborted".to_owned(),
                 ..Default::default()
-            }),
+            })),
             pairs: vec![kvrpcpb::KvPair {
                 key: b"k1".to_vec(),
-                error: Some(kvrpcpb::KeyError {
+                error: Some(Box::new(kvrpcpb::KeyError {
                     locked: Some(kvrpcpb::LockInfo {
                         key: b"k1".to_vec(),
                         lock_version: 10,
                         ..Default::default()
                     }),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }],
             ..Default::default()

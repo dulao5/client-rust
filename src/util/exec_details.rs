@@ -218,46 +218,46 @@ pub(crate) fn cmd_type_from_label(label: &'static str) -> &'static str {
 // go: client-go tikvrpc.Response.GetRegionError L2
 pub(crate) fn extract_region_error(resp: &dyn Any) -> Option<&errorpb::Error> {
     if let Some(r) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<coprocessor::Response>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::PrewriteResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::CommitResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::ResolveLockResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckTxnStatusResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckSecondaryLocksResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticLockResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticRollbackResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchRollbackResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanLockResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::TxnHeartBeatResponse>() {
-        return r.region_error.as_ref();
+        return r.region_error.as_deref();
     }
     None
 }
@@ -268,52 +268,52 @@ pub(crate) fn extract_region_error(resp: &dyn Any) -> Option<&errorpb::Error> {
 // go: client-go tikvrpc.Response.GetExecDetailsV2 L2
 pub(crate) fn extract_exec_details_v2(resp: &dyn Any) -> Option<kvrpcpb::ExecDetailsV2> {
     if let Some(r) = resp.downcast_ref::<kvrpcpb::GetResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchGetResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<coprocessor::Response>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::PrewriteResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::CommitResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticLockResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::PessimisticRollbackResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::BatchRollbackResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::ResolveLockResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::ScanLockResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::TxnHeartBeatResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckTxnStatusResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::CheckSecondaryLocksResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::FlushResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<kvrpcpb::BufferBatchGetResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     if let Some(r) = resp.downcast_ref::<coprocessor::StoreBatchTaskResponse>() {
-        return r.exec_details_v2.clone();
+        return r.exec_details_v2.as_deref().cloned();
     }
     None
 }
@@ -839,7 +839,7 @@ pub(crate) fn snapshot_read_details(resp: &dyn Any) -> Option<(&kvrpcpb::ExecDet
         }
         return get
             .exec_details_v2
-            .as_ref()
+            .as_deref()
             .map(|d| (d, get.value.len() as u64));
     }
     let batch = resp.downcast_ref::<kvrpcpb::BatchGetResponse>()?;
@@ -858,7 +858,7 @@ pub(crate) fn snapshot_read_details(resp: &dyn Any) -> Option<(&kvrpcpb::ExecDet
     }
     batch
         .exec_details_v2
-        .as_ref()
+        .as_deref()
         .map(|d| (d, batch.pairs.len() as u64))
 }
 
@@ -1092,14 +1092,14 @@ mod tests {
         use crate::proto::errorpb;
 
         let make_details = |process_ns: u64| {
-            Some(kvrpcpb::ExecDetailsV2 {
+            Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                     process_wall_time_ns: process_ns,
                     wait_wall_time_ns: process_ns * 2,
                     ..Default::default()
                 }),
                 ..Default::default()
-            })
+            }))
         };
 
         let stats = SnapshotRuntimeStats::new();
@@ -1122,10 +1122,10 @@ mod tests {
 
         // 3. GetResponse with lock KeyError -> recorded (Go merges before GetError check).
         let get_locked = kvrpcpb::GetResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 locked: Some(kvrpcpb::LockInfo::default()),
                 ..Default::default()
-            }),
+            })),
             exec_details_v2: make_details(300),
             ..Default::default()
         };
@@ -1133,7 +1133,7 @@ mod tests {
 
         // 4. GetResponse with region_error -> SKIPPED.
         let get_region_err = kvrpcpb::GetResponse {
-            region_error: Some(errorpb::Error::default()),
+            region_error: Some(Box::new(errorpb::Error::default())),
             exec_details_v2: make_details(9_000),
             ..Default::default()
         };
@@ -1153,10 +1153,10 @@ mod tests {
 
         // 6. BatchGetResponse with response-level lock -> recorded.
         let bg_resp_locked = kvrpcpb::BatchGetResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 locked: Some(kvrpcpb::LockInfo::default()),
                 ..Default::default()
-            }),
+            })),
             exec_details_v2: make_details(500),
             ..Default::default()
         };
@@ -1165,10 +1165,10 @@ mod tests {
         // 7. BatchGetResponse with per-pair lock -> recorded.
         let bg_pair_locked = kvrpcpb::BatchGetResponse {
             pairs: vec![kvrpcpb::KvPair {
-                error: Some(kvrpcpb::KeyError {
+                error: Some(Box::new(kvrpcpb::KeyError {
                     locked: Some(kvrpcpb::LockInfo::default()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }],
             exec_details_v2: make_details(600),
@@ -1178,7 +1178,7 @@ mod tests {
 
         // 8. BatchGetResponse with region_error -> SKIPPED.
         let bg_region_err = kvrpcpb::BatchGetResponse {
-            region_error: Some(errorpb::Error::default()),
+            region_error: Some(Box::new(errorpb::Error::default())),
             exec_details_v2: make_details(9_000),
             ..Default::default()
         };
@@ -1186,10 +1186,10 @@ mod tests {
 
         // 9. BatchGetResponse with response-level non-lock KeyError -> SKIPPED.
         let bg_resp_non_lock_err = kvrpcpb::BatchGetResponse {
-            error: Some(kvrpcpb::KeyError {
+            error: Some(Box::new(kvrpcpb::KeyError {
                 abort: "boom".to_owned(),
                 ..Default::default()
-            }),
+            })),
             exec_details_v2: make_details(9_000),
             ..Default::default()
         };
@@ -1198,10 +1198,10 @@ mod tests {
         // 10. BatchGetResponse with per-pair non-lock KeyError -> SKIPPED.
         let bg_pair_non_lock_err = kvrpcpb::BatchGetResponse {
             pairs: vec![kvrpcpb::KvPair {
-                error: Some(kvrpcpb::KeyError {
+                error: Some(Box::new(kvrpcpb::KeyError {
                     retryable: "retry".to_owned(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }],
             exec_details_v2: make_details(9_000),
@@ -1263,8 +1263,8 @@ mod tests {
             ..Default::default()
         };
         let get_with_region_err = kvrpcpb::GetResponse {
-            region_error: Some(errorpb::Error::default()),
-            exec_details_v2: Some(details.clone()),
+            region_error: Some(Box::new(errorpb::Error::default())),
+            exec_details_v2: Some(Box::new(details.clone())),
             ..Default::default()
         };
         assert_eq!(
@@ -1273,7 +1273,7 @@ mod tests {
         );
 
         let cop_resp = coprocessor::Response {
-            exec_details_v2: Some(details.clone()),
+            exec_details_v2: Some(Box::new(details.clone())),
             ..Default::default()
         };
         assert_eq!(extract_exec_details_v2(&cop_resp), Some(details));
@@ -1325,7 +1325,7 @@ mod tests {
         // ScanDetailV2 accumulation from GetResponse and BatchGetResponse.
         let get_resp = kvrpcpb::GetResponse {
             value: b"hello".to_vec(),
-            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                     processed_versions: 1,
                     processed_versions_size: 41,
@@ -1340,13 +1340,13 @@ mod tests {
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         stats.record_response(&get_resp);
 
         let bg_resp = kvrpcpb::BatchGetResponse {
-            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                     processed_versions: 2,
                     processed_versions_size: 82,
@@ -1356,24 +1356,24 @@ mod tests {
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         stats.record_response(&bg_resp);
 
         // Region error response must NOT touch scan_detail.
         let get_region_err = kvrpcpb::GetResponse {
-            region_error: Some(errorpb::Error {
+            region_error: Some(Box::new(errorpb::Error {
                 not_leader: Some(errorpb::NotLeader::default()),
                 ..Default::default()
-            }),
-            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+            })),
+            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
                     processed_versions: 99,
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         stats.record_response(&get_region_err);

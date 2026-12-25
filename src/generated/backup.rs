@@ -354,7 +354,7 @@ pub mod error {
         #[prost(message, tag = "4")]
         KvError(super::super::kvrpcpb::KeyError),
         #[prost(message, tag = "5")]
-        RegionError(super::super::errorpb::Error),
+        RegionError(::prost::alloc::boxed::Box<super::super::errorpb::Error>),
     }
 }
 #[allow(clippy::derive_partial_eq_without_eq)]

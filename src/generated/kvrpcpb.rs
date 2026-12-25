@@ -19,11 +19,13 @@ pub struct GetRequest {
 pub struct GetResponse {
     /// A region error indicates that the request was sent to the wrong TiKV node
     /// (or other, similar errors).
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     /// A value could not be retrieved due to the state of the database for the requested key.
-    #[prost(message, optional, tag = "2")]
-    pub error: ::core::option::Option<KeyError>,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub error: ::core::option::Option<::prost::alloc::boxed::Box<KeyError>>,
     /// A successful result.
     #[prost(bytes = "vec", tag = "3")]
     pub value: ::prost::alloc::vec::Vec<u8>,
@@ -31,8 +33,10 @@ pub struct GetResponse {
     #[prost(bool, tag = "4")]
     pub not_found: bool,
     /// Time and scan details when processing the request.
-    #[prost(message, optional, tag = "6")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "6")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
     /// The commit timestamp of the key.
     /// If it is zero, it means the commit timestamp is unknown.
     #[prost(uint64, tag = "7")]
@@ -69,16 +73,18 @@ pub struct ScanRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScanResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     /// Each KvPair may contain a key error.
     #[prost(message, repeated, tag = "2")]
     pub pairs: ::prost::alloc::vec::Vec<KvPair>,
     /// This KeyError exists when some key is locked but we cannot check locks of all keys.
     /// In this case, `pairs` should be empty and the client should redo scanning all the keys
     /// after resolving the lock.
-    #[prost(message, optional, tag = "3")]
-    pub error: ::core::option::Option<KeyError>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub error: ::core::option::Option<::prost::alloc::boxed::Box<KeyError>>,
 }
 /// A prewrite is the first phase of writing to TiKV. It contains all data to be written in a transaction.
 /// TiKV will write the data in a preliminary state. Data cannot be read until it has been committed.
@@ -208,8 +214,10 @@ pub mod prewrite_request {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrewriteResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub errors: ::prost::alloc::vec::Vec<KeyError>,
     /// 0 if the min_commit_ts is not ready or any other reason that async
@@ -223,8 +231,10 @@ pub struct PrewriteResponse {
     #[prost(uint64, tag = "4")]
     pub one_pc_commit_ts: u64,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "5")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "5")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Lock a set of keys to prepare to write to them.
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -308,8 +318,10 @@ pub struct PessimisticLockKeyResult {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PessimisticLockResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub errors: ::prost::alloc::vec::Vec<KeyError>,
     /// It carries the latest value and its commit ts if force in PessimisticLockRequest is true.
@@ -331,8 +343,10 @@ pub struct PessimisticLockResponse {
     #[prost(bool, repeated, tag = "6")]
     pub not_founds: ::prost::alloc::vec::Vec<bool>,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "7")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "7")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
     /// Results of the request. Only used when `wake_up_mode` is `WakeUpModeForceLock`.
     #[prost(message, repeated, tag = "8")]
     pub results: ::prost::alloc::vec::Vec<PessimisticLockKeyResult>,
@@ -353,13 +367,17 @@ pub struct PessimisticRollbackRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PessimisticRollbackResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub errors: ::prost::alloc::vec::Vec<KeyError>,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "3")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Used to update the lock_ttl of a psessimistic and/or large transaction to prevent it from been killed.
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -388,16 +406,20 @@ pub struct TxnHeartBeatRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TxnHeartBeatResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// The TTL actually set on the requested lock.
     #[prost(uint64, tag = "3")]
     pub lock_ttl: u64,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "4")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// CheckTxnStatusRequest checks the status of a transaction.
 /// If the transaction is rollbacked/committed, return that result.
@@ -450,8 +472,10 @@ pub struct CheckTxnStatusRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CheckTxnStatusResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// Three kinds of transaction status:
@@ -468,8 +492,10 @@ pub struct CheckTxnStatusResponse {
     #[prost(message, optional, tag = "6")]
     pub lock_info: ::core::option::Option<LockInfo>,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "7")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "7")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Part of the async commit protocol, checks for locks on all supplied keys. If a lock is missing,
 /// does not have a successful status, or belongs to another transaction, TiKV will leave a rollback
@@ -488,8 +514,10 @@ pub struct CheckSecondaryLocksRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CheckSecondaryLocksResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// For each key in `keys` in `CheckSecondaryLocks`, there will be a lock in
@@ -502,8 +530,10 @@ pub struct CheckSecondaryLocksResponse {
     #[prost(uint64, tag = "4")]
     pub commit_ts: u64,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "5")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "5")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// The second phase of writing to TiKV. If there are no errors or conflicts, then this request
 /// commits a transaction so that its data can be read by other transactions.
@@ -539,16 +569,20 @@ pub struct CommitRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommitResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// If the commit ts is derived from min_commit_ts, this field should be set.
     #[prost(uint64, tag = "3")]
     pub commit_version: u64,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "4")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Not yet implemented.
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -562,8 +596,10 @@ pub struct ImportRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ImportResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -587,8 +623,10 @@ pub struct CleanupRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CleanupResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// Set if the key is already committed.
@@ -612,18 +650,22 @@ pub struct BatchGetRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BatchGetResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub pairs: ::prost::alloc::vec::Vec<KvPair>,
     /// Time and scan details when processing the request.
-    #[prost(message, optional, tag = "4")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
     /// This KeyError exists when some key is locked but we cannot check locks of all keys.
     /// In this case, `pairs` should be empty and the client should redo batch get all the keys
     /// after resolving the lock.
-    #[prost(message, optional, tag = "5")]
-    pub error: ::core::option::Option<KeyError>,
+    #[prost(message, optional, boxed, tag = "5")]
+    pub error: ::core::option::Option<::prost::alloc::boxed::Box<KeyError>>,
 }
 /// Rollback a prewritten transaction. This will remove the preliminary data from the database,
 /// unlock locks, and leave a rollback tombstone.
@@ -645,13 +687,17 @@ pub struct BatchRollbackRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BatchRollbackResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "3")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Scan the database for locks. Used at the start of the GC process to find all
 /// old locks.
@@ -676,16 +722,20 @@ pub struct ScanLockRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScanLockResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// Info on all locks found by the scan.
     #[prost(message, repeated, tag = "3")]
     pub locks: ::prost::alloc::vec::Vec<LockInfo>,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "4")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// For all keys locked by the transaction identified by `start_version`, either
 /// commit or rollback the transaction and unlock the key.
@@ -715,13 +765,17 @@ pub struct ResolveLockRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ResolveLockResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     /// Execution details about the request processing.
-    #[prost(message, optional, tag = "3")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Request TiKV to garbage collect all non-current data older than `safe_point`.
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -735,8 +789,10 @@ pub struct GcRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GcResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
 }
@@ -759,8 +815,10 @@ pub struct DeleteRangeRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteRangeResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -787,8 +845,10 @@ pub struct PrepareFlashbackToVersionRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PrepareFlashbackToVersionResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -817,8 +877,10 @@ pub struct FlashbackToVersionRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FlashbackToVersionResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -835,8 +897,10 @@ pub struct RawGetRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawGetResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "3")]
@@ -857,8 +921,10 @@ pub struct RawBatchGetRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawBatchGetResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub pairs: ::prost::alloc::vec::Vec<KvPair>,
 }
@@ -881,8 +947,10 @@ pub struct RawPutRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawPutResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -909,8 +977,10 @@ pub struct RawBatchPutRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawBatchPutResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -929,8 +999,10 @@ pub struct RawDeleteRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawDeleteResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -949,8 +1021,10 @@ pub struct RawBatchDeleteRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawBatchDeleteResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -977,8 +1051,10 @@ pub struct RawScanRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawScanResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub kvs: ::prost::alloc::vec::Vec<KvPair>,
 }
@@ -997,8 +1073,10 @@ pub struct RawDeleteRangeRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawDeleteRangeResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -1023,8 +1101,10 @@ pub struct RawBatchScanRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawBatchScanResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub kvs: ::prost::alloc::vec::Vec<KvPair>,
 }
@@ -1041,8 +1121,10 @@ pub struct UnsafeDestroyRangeRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UnsafeDestroyRangeResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
 }
@@ -1131,8 +1213,10 @@ pub struct SplitRegionRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SplitRegionResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     /// set when there are only 2 result regions.
     #[deprecated]
     #[prost(message, optional, tag = "2")]
@@ -1164,8 +1248,10 @@ pub struct ReadIndexRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadIndexResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(uint64, tag = "2")]
     pub read_index: u64,
     /// If `locked` is set, this read request is blocked by a lock.
@@ -1184,8 +1270,10 @@ pub struct MvccGetByKeyRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MvccGetByKeyResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
@@ -1202,8 +1290,10 @@ pub struct MvccGetByStartTsRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MvccGetByStartTsResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "3")]
@@ -1885,8 +1975,8 @@ pub struct WriteDetail {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KvPair {
-    #[prost(message, optional, tag = "1")]
-    pub error: ::core::option::Option<KeyError>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub error: ::core::option::Option<::prost::alloc::boxed::Box<KeyError>>,
     #[prost(bytes = "vec", tag = "2")]
     pub key: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
@@ -2060,8 +2150,10 @@ pub struct RawGetKeyTtlRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawGetKeyTtlResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(uint64, tag = "3")]
@@ -2093,8 +2185,10 @@ pub struct RawCasRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawCasResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(bool, tag = "3")]
@@ -2116,8 +2210,10 @@ pub struct GetLockWaitInfoRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLockWaitInfoResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
@@ -2134,8 +2230,10 @@ pub struct GetLockWaitHistoryRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLockWaitHistoryResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
@@ -2159,8 +2257,10 @@ pub struct RawCoprocessorRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawCoprocessorResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     /// Error message for cases like if no coprocessor with a matching name is found
     /// or on a version mismatch between plugin_api and the coprocessor.
     #[prost(string, tag = "2")]
@@ -2181,8 +2281,10 @@ pub struct RawChecksumRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RawChecksumResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
     #[prost(uint64, tag = "3")]
@@ -2307,12 +2409,16 @@ pub struct FlushRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FlushResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, repeated, tag = "2")]
     pub errors: ::prost::alloc::vec::Vec<KeyError>,
-    #[prost(message, optional, tag = "3")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// BufferBatchGet is introduced from the pipelined DML protocol.
 /// It is similar to a BatchGet request, except that it can only read the data that has been flushed by itself.
@@ -2329,15 +2435,19 @@ pub struct BufferBatchGetRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BufferBatchGetResponse {
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<KeyError>,
     #[prost(message, repeated, tag = "3")]
     pub pairs: ::prost::alloc::vec::Vec<KvPair>,
     /// Time and scan details when processing the request.
-    #[prost(message, optional, tag = "4")]
-    pub exec_details_v2: ::core::option::Option<ExecDetailsV2>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub exec_details_v2: ::core::option::Option<
+        ::prost::alloc::boxed::Box<ExecDetailsV2>,
+    >,
 }
 /// Actively request TiKV to report health feedback information. TiKV won't omit the health feedback information when sending the
 /// `BatchCommandsResponse` that contains this response.
@@ -2353,8 +2463,10 @@ pub struct GetHealthFeedbackRequest {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetHealthFeedbackResponse {
     /// The error field is added for keeping consistent. This request won't meet any region error as it's store level rather than region level.
-    #[prost(message, optional, tag = "1")]
-    pub region_error: ::core::option::Option<super::errorpb::Error>,
+    #[prost(message, optional, boxed, tag = "1")]
+    pub region_error: ::core::option::Option<
+        ::prost::alloc::boxed::Box<super::errorpb::Error>,
+    >,
     #[prost(message, optional, tag = "2")]
     pub health_feedback: ::core::option::Option<HealthFeedback>,
 }

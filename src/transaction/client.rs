@@ -925,7 +925,7 @@ mod tests {
                 let attempt = calls_hook.fetch_add(1, Ordering::SeqCst);
                 if attempt == 0 {
                     return Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
-                        region_error: Some(errorpb::Error {
+                        region_error: Some(Box::new(errorpb::Error {
                             not_leader: Some(errorpb::NotLeader {
                                 region_id: 1,
                                 leader: Some(crate::proto::metapb::Peer {
@@ -935,7 +935,7 @@ mod tests {
                                 }),
                             }),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
                     }) as Box<dyn Any>);
                 }
@@ -1069,10 +1069,10 @@ mod tests {
             move |req: &dyn Any| {
                 assert!(req.is::<kvrpcpb::MvccGetByKeyRequest>());
                 Ok(Box::new(kvrpcpb::MvccGetByKeyResponse {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         region_not_found: Some(errorpb::RegionNotFound { region_id: 1 }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }) as Box<dyn Any>)
             },
