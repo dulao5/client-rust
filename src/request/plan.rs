@@ -1144,7 +1144,7 @@ enum ShardStep<P, R> {
     Done(Result<R>),
     /// Retry the same region, after any backoff already slept.
     Again {
-        plan: P,
+        plan: Box<P>,
         backoff: Backoff,
         selector: ReplicaSelector,
     },
@@ -1274,7 +1274,8 @@ where
     /// does not need. Errors are handled by the same code; a region error splits again there.
     pub(crate) async fn execute_single_key(self, key: &crate::Key) -> Result<P::Result> {
         let context = self.retry_context();
-        let mut plan = self.inner;
+        // One copy to the heap: the retry code below passes the plan (over 1 KB) from step to step.
+        let mut plan = Box::new(self.inner);
         let mut backoff = self.backoff;
         if backoff.is_unstarted_time_budget() {
             backoff = backoff.start();
@@ -1324,7 +1325,7 @@ where
     /// The first attempt of a plan with one shard, run on the calling task.
     async fn first_shard_attempt(
         context: RetryContext<PdC>,
-        plan: P,
+        plan: Box<P>,
         region: RegionWithLeader,
         backoff: Backoff,
     ) -> Result<<Self as Plan>::Result> {
@@ -1347,7 +1348,7 @@ where
     // go: client-go locate.RegionCache.loadRegion L2
     async fn single_plan_handler(
         context: RetryContext<PdC>,
-        current_plan: P,
+        current_plan: Box<P>,
         mut backoff: Backoff,
         first_attempt: bool,
     ) -> Result<<Self as Plan>::Result> {
@@ -1379,7 +1380,7 @@ where
         // more level of polls on the caller's stack.
         if shards_len == 1 && first_attempt {
             let (shard, region) = shards.into_iter().next().expect("one shard")?;
-            let mut plan = current_plan.clone_then_apply_shard(shard);
+            let mut plan = Box::new(current_plan.clone_then_apply_shard(shard));
             // A single region keeps the budget itself (see below).
             if backoff.is_time_budget() {
                 plan.use_budget(&backoff);
@@ -1398,7 +1399,7 @@ where
                     return Err(e);
                 }
             };
-            let mut clone = current_plan.clone_then_apply_shard(shard);
+            let mut clone = Box::new(current_plan.clone_then_apply_shard(shard));
             if shards_len > 1 {
                 // Multi-region fanout (or re-split into multiple shards): each region shard gets
                 // its own `SendReqCtx`-equivalent `send_seq`.
@@ -2042,7 +2043,7 @@ where
     /// leader backs off as client-go's `BoTiKVServerBusy` (`replicaSelector.onServerIsBusy`,
     /// internal/locate/replica_selector.go:562): 2-10 s, not charged to the budget.
     async fn backoff_same_region(
-        plan: P,
+        plan: Box<P>,
         mut backoff: Backoff,
         selector: ReplicaSelector,
         error: Error,
@@ -2069,7 +2070,7 @@ where
     /// (`single_plan_handler`) already run in tasks of their own.
     async fn single_shard_handler(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         mut selector: ReplicaSelector,
         mut backoff: Backoff,
     ) -> Result<<Self as Plan>::Result> {
@@ -2096,7 +2097,7 @@ where
     #[async_recursion]
     async fn single_shard_attempt(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         mut selector: ReplicaSelector,
         backoff: Backoff,
     ) -> ShardStep<P, <Self as Plan>::Result> {
@@ -2234,7 +2235,7 @@ where
     // go: client-go txnsnapshot.KVSnapshot.handleBatchGetRegionError L2
     async fn handle_candidate_response(
         context: RetryContext<PdC>,
-        plan: P,
+        plan: Box<P>,
         mut backoff: Backoff,
         mut selector: ReplicaSelector,
         response: CandidateResponse<P::Result>,
@@ -2399,7 +2400,7 @@ where
 
     async fn handle_region_response(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         region_ver_id: RegionVerId,
         region_store: RegionStore,
         mut backoff: Backoff,
@@ -2464,7 +2465,7 @@ where
 
     async fn retry_after_routing_error(
         context: RetryContext<PdC>,
-        plan: P,
+        plan: Box<P>,
         region: RegionVerId,
         backoff: Backoff,
         error: Error,
@@ -2476,7 +2477,7 @@ where
 
     async fn retry_after_error(
         context: RetryContext<PdC>,
-        mut plan: P,
+        mut plan: Box<P>,
         mut backoff: Backoff,
         error: Error,
     ) -> Result<<Self as Plan>::Result> {
@@ -2736,7 +2737,7 @@ where
             backoff = backoff.start();
             inner.use_budget(&backoff);
         }
-        Self::single_plan_handler(context, inner, backoff, true).await
+        Self::single_plan_handler(context, Box::new(inner), backoff, true).await
     }
 }
 
