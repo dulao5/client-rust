@@ -256,6 +256,31 @@ pub struct Dispatch<Req: KvRequest> {
     /// Number of Voter + Learner peers in the target region (client-go `req.ReplicaNumber`),
     /// defaulting to `1` when peer metadata is absent.
     pub(crate) replica_number: i64,
+    /// The outcome of an attempt that was already sent for this request, see [`FirstOutcome`].
+    pub(crate) first_outcome: Option<FirstOutcome<Req::Response>>,
+}
+
+/// The outcome of an attempt sent without the retry plan (see
+/// [`PlanBuilder::send_first`](crate::request::PlanBuilder)). The first `execute` of the plan
+/// takes it instead of sending, so whatever TiKV answered is handled by the plan as the answer
+/// to its own first attempt, and nothing is sent twice. Shared by the clones of the plan: only
+/// one of them takes it.
+pub(crate) struct FirstOutcome<T>(Arc<std::sync::Mutex<Option<Result<T>>>>);
+
+impl<T> FirstOutcome<T> {
+    pub(crate) fn new(outcome: Result<T>) -> Self {
+        FirstOutcome(Arc::new(std::sync::Mutex::new(Some(outcome))))
+    }
+
+    fn take(&self) -> Option<Result<T>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl<T> Clone for FirstOutcome<T> {
+    fn clone(&self) -> Self {
+        FirstOutcome(self.0.clone())
+    }
 }
 
 /// Counts Voter + Learner peers of `region` matching client-go
@@ -696,6 +721,16 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     }
 
     async fn execute(&self) -> Result<Self::Result> {
+        if let Some(outcome) = self.first_outcome.as_ref().and_then(FirstOutcome::take) {
+            return outcome;
+        }
+        self.send().await
+    }
+}
+
+impl<Req: KvRequest> Dispatch<Req> {
+    /// Send the request once to the store it is targeted at.
+    pub(crate) async fn send(&self) -> Result<Req::Response> {
         // go: client-go locate.RegionRequestSender.trySend L2
         let _store_token = match &self.store_limiter {
             Some(limiter) if self.target_store_id != 0 => limiter.acquire_if_enabled(
@@ -1272,7 +1307,13 @@ where
     /// the request there, as client-go's `KVSnapshot.get` does (snapshot.go:836-871). It is
     /// [`Plan::execute`] without the copies of the plan and the stream of shards, which one key
     /// does not need. Errors are handled by the same code; a region error splits again there.
-    pub(crate) async fn execute_single_key(self, key: &crate::Key) -> Result<P::Result> {
+    ///
+    /// `region`: the region the first attempt was already sent to, when there was one.
+    pub(crate) async fn execute_single_key(
+        self,
+        key: &crate::Key,
+        region: Option<RegionWithLeader>,
+    ) -> Result<P::Result> {
         let context = self.retry_context();
         // One copy to the heap: the retry code below passes the plan (over 1 KB) from step to step.
         let mut plan = Box::new(self.inner);
@@ -1281,6 +1322,9 @@ where
             backoff = backoff.start();
         }
         let region = loop {
+            if let Some(region) = region {
+                break region;
+            }
             match context.pd_client.region_for_key(key).await {
                 Ok(region) => break region,
                 Err(err) if err.is_pd_rpc_error() => {

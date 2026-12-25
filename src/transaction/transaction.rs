@@ -26,6 +26,7 @@ use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
 use crate::request::DefaultProcessor;
 use crate::request::EncodeKeyspace;
+use crate::request::FirstSend;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::request::Plan;
@@ -1654,6 +1655,40 @@ pub(super) fn apply_read_context(
     }
 }
 
+/// The first attempt of a point get, sent without the retry plan when it goes to the leader and
+/// nothing about it needs the plan (see [`PlanBuilder::send_first`]).
+#[allow(clippy::too_many_arguments)]
+async fn first_point_get<PdC: PdClient>(
+    rpc: &Arc<PdC>,
+    keyspace: Keyspace,
+    key: &Key,
+    timestamp: &Timestamp,
+    hints: &ReadLockHints,
+    read_timeout: Option<Duration>,
+    read_ctx: &OwnedReadContext,
+    runtime_stats: &Option<Arc<crate::SnapshotRuntimeStats>>,
+    rpc_target_observer: &Option<crate::RpcTargetObserver>,
+    rpc_trace_observer: &Option<crate::RpcTraceObserver>,
+    source_stmt: &Option<crate::SourceStmtInfo>,
+) -> FirstSend {
+    if read_ctx.stale_read
+        || read_ctx.replica_read != ReplicaRead::leader()
+        || read_timeout.is_some()
+        || rpc_trace_observer.is_some()
+    {
+        return FirstSend::NotSent;
+    }
+    let mut request = new_get_request(key.clone(), timestamp.clone());
+    apply_read_context(read_ctx, &mut request.context);
+    PlanBuilder::new(rpc.clone(), keyspace, request)
+        .read_lock_hints(hints.clone())
+        .snapshot_runtime_stats(runtime_stats.clone())
+        .rpc_target_observer(rpc_target_observer.clone())
+        .source_stmt(source_stmt.clone())
+        .send_first(key)
+        .await
+}
+
 // go: client-go txnsnapshot.KVSnapshot.get L2
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_point_get<PdC: PdClient>(
@@ -1692,9 +1727,29 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
     let lock_backoff = retry_options
         .lock_backoff
         .with_snapshot_runtime_stats(runtime_stats.clone());
+    let first = first_point_get(
+        &rpc,
+        keyspace,
+        &key,
+        &timestamp,
+        &hints,
+        read_timeout,
+        &read_ctx,
+        &runtime_stats,
+        &rpc_target_observer,
+        &rpc_trace_observer,
+        &source_stmt,
+    )
+    .await;
+    let (region, first_outcome) = match first {
+        FirstSend::Clean(response) => return DefaultProcessor.process(Ok(response)),
+        FirstSend::NeedsPlan(region, outcome) => (Some(region), Some(outcome)),
+        FirstSend::NotSent => (None, None),
+    };
     let mut request = new_get_request(key.clone(), timestamp.clone());
     apply_read_context(&read_ctx, &mut request.context);
     let plan = PlanBuilder::new(rpc, keyspace, request)
+        .first_outcome(first_outcome)
         .read_lock_hints(hints.clone())
         // `tikv_client_read_timeout` (snapshot.go:845).
         .read_timeout(read_timeout, false)
@@ -1713,7 +1768,7 @@ pub(super) async fn execute_point_get<PdC: PdClient>(
         .lock_region_backoff(region_backoff.clone())
         .retry_multi_region(region_backoff)
         .plan();
-    DefaultProcessor.process(plan.execute_single_key(&key).await)
+    DefaultProcessor.process(plan.execute_single_key(&key, region).await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1749,10 +1804,30 @@ async fn get_at_max_ts<PdC: PdClient>(
     loop {
         // go: client-go txnsnapshot.KVSnapshot.get beforeSendPointGet L1
         fail_point!("before-send-point-get");
+        let first = first_point_get(
+            &rpc,
+            keyspace,
+            &key,
+            &Timestamp::from_version(u64::MAX),
+            &hints,
+            read_timeout,
+            &read_ctx,
+            &runtime_stats,
+            &rpc_target_observer,
+            &rpc_trace_observer,
+            &source_stmt,
+        )
+        .await;
+        let (region, first_outcome) = match first {
+            FirstSend::Clean(response) => return DefaultProcessor.process(Ok(response)),
+            FirstSend::NeedsPlan(region, outcome) => (Some(region), Some(outcome)),
+            FirstSend::NotSent => (None, None),
+        };
         let mut request = new_get_request(key.clone(), Timestamp::from_version(u64::MAX));
         apply_read_context(&read_ctx, &mut request.context);
         // A lock fails the plan at once (no lock backoff): it is handled below.
         let plan = PlanBuilder::new(rpc.clone(), keyspace, request)
+            .first_outcome(first_outcome)
             .read_lock_hints(hints.clone())
             .read_timeout(read_timeout.take(), false)
             .replica_read(read_ctx.replica_read.clone())
@@ -1768,7 +1843,7 @@ async fn get_at_max_ts<PdC: PdClient>(
             // The caller's budget, as for `get` (P0-1).
             .retry_multi_region(region_backoff.clone())
             .plan();
-        let mut locks = match plan.execute_single_key(&key).await {
+        let mut locks = match plan.execute_single_key(&key, region).await {
             Err(Error::ResolveLockError(locks)) if !locks.is_empty() => locks,
             other => return DefaultProcessor.process(other),
         };
