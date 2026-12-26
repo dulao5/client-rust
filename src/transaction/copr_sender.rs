@@ -592,6 +592,7 @@ impl<PdC: PdClient> CopSender<PdC> {
             &mut rpc,
             &mut state,
             ver_id,
+            None,
             RegionRequestOptions {
                 match_labels: &replica_read.match_labels,
                 timeout,
@@ -620,7 +621,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 store_id: target.peer.store_id,
                 peer: target.peer,
                 store_estimated_wait_time: Duration::ZERO,
-                addr: target.store_addr,
+                addr: target.store.store_address().to_owned(),
             }),
         })
     }

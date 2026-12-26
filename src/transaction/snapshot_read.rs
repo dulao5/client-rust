@@ -98,15 +98,24 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         loop {
             // go: client-go txnsnapshot.KVSnapshot.get beforeSendPointGet L1
             fail_point!("before-send-point-get");
-            let region = self.rpc.locate_key(&key, &mut bo).await?.ver_id();
+            let region = self.rpc.locate_key(&key, &mut bo).await?;
             let timeout = read_timeout.take().unwrap_or(READ_TIMEOUT_SHORT);
-            let mut response: kvrpcpb::GetResponse = match self
-                .send(&mut bo, &mut request, &mut state, &region, timeout)
-                .await?
-            {
+            let sent = self
+                .send::<kvrpcpb::GetResponse>(
+                    &mut bo,
+                    &mut request,
+                    &mut state,
+                    &region.ver_id(),
+                    Some(region),
+                    timeout,
+                )
+                .await?;
+            let mut response = match sent {
                 Ok(response) => response,
                 Err(region_error) => {
-                    backoff_on_region_error(&mut bo, region_error).await?;
+                    backoff_on_region_error(&mut bo, region_error)
+                        .boxed()
+                        .await?;
                     continue;
                 }
             };
@@ -132,8 +141,9 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
                 Some(_) => {}
             }
             locks
-                .get_or_insert_with(|| LockWaiter::new(self, &bo, true))
+                .get_or_insert_with(|| Box::new(LockWaiter::new(self, &bo, true)))
                 .resolve(vec![lock])
+                .boxed()
                 .await?;
         }
     }
@@ -170,20 +180,16 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             batches.push((region, end - start));
             start = end;
         }
-        if let [(region, _)] = &batches[..] {
-            return self
-                .batch_get_single_region(bo, region.ver_id(), keys)
-                .await;
+        if batches.len() == 1 {
+            let (region, _) = batches.remove(0);
+            return self.batch_get_single_region(bo, region, keys).await;
         }
 
         let mut keys = keys.into_iter();
         let reads = batches.into_iter().map(|(region, count)| {
             let keys = keys.by_ref().take(count).collect();
             let mut bo = bo.fork();
-            async move {
-                self.batch_get_single_region(&mut bo, region.ver_id(), keys)
-                    .await
-            }
+            async move { self.batch_get_single_region(&mut bo, region, keys).await }
         });
         let mut pairs = Vec::new();
         for found in join_all(reads).await {
@@ -205,7 +211,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
     async fn batch_get_single_region(
         &self,
         bo: &mut Backoff,
-        mut region: RegionVerId,
+        region: RegionWithLeader,
         keys: Vec<Vec<u8>>,
     ) -> Result<Vec<KvPair>> {
         // Its keys are those not read yet.
@@ -218,6 +224,8 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         let mut read_timeout = self.read_timeout;
         let mut locks = None;
         let mut found = Vec::new();
+        let mut ver_id = region.ver_id();
+        let mut located = Some(region);
         loop {
             // client-go sends a new request each time and keeps only the read type.
             let mut state = RequestState {
@@ -227,19 +235,27 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             };
             let timeout = read_timeout.take().unwrap_or(READ_TIMEOUT_MEDIUM);
             let sent = self
-                .send(bo, &mut request, &mut state, &region, timeout)
+                .send::<kvrpcpb::BatchGetResponse>(
+                    bo,
+                    &mut request,
+                    &mut state,
+                    &ver_id,
+                    located.take(),
+                    timeout,
+                )
                 .await?;
             source = state.source;
-            let mut response: kvrpcpb::BatchGetResponse = match sent {
+            let mut response = match sent {
                 Ok(response) => response,
                 Err(region_error) => {
                     // go: client-go txnsnapshot.KVSnapshot.handleBatchGetRegionError L2
                     // go: client-go txnsnapshot.batchKeys.relocate L2
-                    backoff_on_region_error(bo, region_error).await?;
+                    backoff_on_region_error(bo, region_error).boxed().await?;
                     let keys = &request.keys;
-                    let now = self.rpc.locate_key((&keys[0]).into(), bo).await?;
+                    let now = self.rpc.locate_key((&keys[0]).into(), bo).boxed().await?;
                     if keys[1..].iter().all(|key| now.contains_bytes(key)) {
-                        region = now.ver_id();
+                        ver_id = now.ver_id();
+                        located = Some(now);
                         continue;
                     }
                     let keys = std::mem::take(&mut request.keys);
@@ -263,8 +279,9 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             // Read from the leader after resolving the lock, if that is how the snapshot reads.
             stale_read = false;
             locks
-                .get_or_insert_with(|| LockWaiter::new(self, bo, false))
+                .get_or_insert_with(|| Box::new(LockWaiter::new(self, bo, false)))
                 .resolve(met)
+                .boxed()
                 .await?;
             // `None`: the error is that of the whole response, which says nothing about the
             // other keys.
@@ -300,15 +317,16 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
     }
 
     // go: client-go txnsnapshot.ClientHelper.SendReqCtx L2
-    /// Sends `request` to `region`. The inner error is a region error the sender gave back.
+    /// Sends `request` to a region, see [`RegionRequestSender::send`]. The inner error is a region error the sender gave back.
     async fn send<Resp: HasRegionError + Any + Send>(
         &self,
         bo: &mut Backoff,
         request: &mut dyn Request,
         state: &mut RequestState,
-        region: &RegionVerId,
+        ver_id: &RegionVerId,
+        located: Option<RegionWithLeader>,
         timeout: Duration,
-    ) -> Result<std::result::Result<Resp, errorpb::Error>> {
+    ) -> Result<std::result::Result<Box<Resp>, Box<errorpb::Error>>> {
         request.set_max_execution_duration(timeout);
         let options = RegionRequestOptions {
             match_labels: &self.read_ctx.replica_read.match_labels,
@@ -318,23 +336,24 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             rpc_trace_observer: self.rpc_trace_observer.as_ref(),
             runtime_stats: self.runtime_stats.as_deref(),
         };
-        let sent =
-            RegionRequestSender::send::<Resp>(&self.rpc, bo, request, state, region, options)
-                .await?;
+        let sent = RegionRequestSender::send::<Resp>(
+            &self.rpc, bo, request, state, ver_id, located, options,
+        )
+        .await?;
         let Some(mut response) = sent.response else {
-            return Ok(Err(errorpb::Error {
+            return Ok(Err(Box::new(errorpb::Error {
                 epoch_not_match: Some(Default::default()),
                 ..Default::default()
-            }));
+            })));
         };
         if let Some(region_error) = response.region_error() {
-            return Ok(Err(region_error));
+            return Ok(Err(Box::new(region_error)));
         }
         metrics::snapshot_read_sli(response.as_ref());
         if let Some(stats) = &self.runtime_stats {
             stats.record_response(response.as_ref());
         }
-        Ok(Ok(*response))
+        Ok(Ok(response))
     }
 }
 
@@ -407,7 +426,7 @@ impl<'a, PdC: PdClient> LockWaiter<'a, PdC> {
 }
 
 /// Waits before the keys are located again, unless TiKV said what the regions are now.
-async fn backoff_on_region_error(bo: &mut Backoff, error: errorpb::Error) -> Result<()> {
+async fn backoff_on_region_error(bo: &mut Backoff, error: Box<errorpb::Error>) -> Result<()> {
     // go: client-go locate.IsFakeRegionError L1
     let regions_known = error
         .epoch_not_match
@@ -416,7 +435,7 @@ async fn backoff_on_region_error(bo: &mut Backoff, error: errorpb::Error) -> Res
     if regions_known {
         return Ok(());
     }
-    bo.backoff(BackoffType::RegionMiss, Error::RegionError(Box::new(error)))
+    bo.backoff(BackoffType::RegionMiss, Error::RegionError(error))
         .await
 }
 
