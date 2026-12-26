@@ -269,8 +269,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             request.set_is_retry_request(self.state.is_retry);
             request.set_target(self.selector.region(), &peer, self.selector.replica_read);
             request.set_stale_read(self.selector.stale_read);
-            request
-                .patch_request_source(&mut self.state.source, self.selector.target_is_leader());
+            request.patch_request_source(&mut self.state.source, self.selector.target_is_leader());
             if let Some((kind, error)) = self.selector.take_pending_backoff(peer.store_id) {
                 bo.backoff(kind, error).await?;
             }

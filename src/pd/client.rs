@@ -16,6 +16,7 @@ use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::compat::stream_fn;
 use crate::internal_err;
 use crate::kv::codec::{self, BytesEncoder};
+use crate::metrics::BackoffType;
 use crate::pd::is_unimplemented_error;
 use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
@@ -765,7 +766,7 @@ where
         match fetch().await {
             Ok(ts) => return Ok(ts),
             Err(err) => {
-                bo.backoff(crate::metrics::BackoffType::PdRpc, err).await?;
+                bo.backoff(BackoffType::PdRpc, err).await?;
             }
         }
     }

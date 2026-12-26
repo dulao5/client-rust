@@ -53,8 +53,8 @@ use crate::request::keyspace::{
     decode_region_error_checked, encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
 };
 use crate::request::region_request::RegionRequestOptions;
-use crate::request::region_request::RequestState;
 use crate::request::region_request::RegionRequestSender;
+use crate::request::region_request::RequestState;
 use crate::request::replica::ReplicaRead;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;

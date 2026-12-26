@@ -37,6 +37,7 @@ pub(crate) use self::request::patch_request_source;
 pub(crate) use self::request::with_deadline;
 pub use self::request::Request;
 pub(crate) use self::request::RequestSourceState;
+pub(crate) use self::request::READ_TIMEOUT_MEDIUM;
 pub(crate) use self::request::READ_TIMEOUT_SHORT;
 use crate::pd::PdClient;
 use crate::proto::kvrpcpb;

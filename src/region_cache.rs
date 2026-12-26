@@ -2167,11 +2167,6 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
     /// Force read through (query from PD) and update cache
     // go: client-go locate.RegionCache.findRegionByKey L2
-    pub async fn read_through_region_by_key(&self, key: Key) -> Result<RegionWithLeader> {
-        let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
-        self.load_region_by_key(key, &mut bo).await
-    }
-
     async fn load_region_by_key(&self, key: Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
         let key_bytes: Vec<u8> = key.into();
         let region = self
@@ -6675,7 +6670,7 @@ mod test {
         cache.shutdown();
 
         let r_key = cache
-            .read_through_region_by_key(Key::from(b"b".to_vec()))
+            .get_region_by_key(&Key::from(b"b".to_vec()))
             .await
             .unwrap();
         assert_eq!(r_key.id(), 7);
@@ -6746,6 +6741,15 @@ mod test {
                 .contains_key(&99),
             "on_my_way_id must be cleaned up after PdRpc backoff exhaustion"
         );
+
+        // A caller with a budget of its own waits no longer than that.
+        let start = tokio::time::Instant::now();
+        let mut budget = Backoff::time_budget(1_000).start();
+        let key = Key::from(b"b".to_vec());
+        let err = cache_down.locate_key(&key, &mut budget).await.unwrap_err();
+        assert!(matches!(err, Error::BackoffExhausted { .. }), "{err:?}");
+        assert!(budget.total_sleep_ms() >= 1_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
 
         let err_store = cache_down.read_through_store_by_id(41).await.unwrap_err();
         assert!(matches!(
