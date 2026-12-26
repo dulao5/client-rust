@@ -4,6 +4,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
+
 use super::plan::{PreserveShard, PrewriteLockMode};
 use super::Keyspace;
 use crate::backoff::Backoff;
@@ -37,6 +39,7 @@ use crate::transaction::HasLocks;
 use crate::transaction::ReadLockHints;
 use crate::transaction::ResolveLocksContext;
 use crate::transaction::ResolveLocksOptions;
+use crate::transaction::BATCH_GET_SIZE;
 use crate::Result;
 use crate::Timestamp;
 
@@ -239,22 +242,9 @@ impl<PdC: PdClient> PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget> {
         let Ok(region) = pd_client.region_for_key(key).await else {
             return FirstSend::NotSent;
         };
-        let Some(leader) = region.leader.clone() else {
-            return FirstSend::NotSent;
-        };
-        if pd_client
-            .store_liveness()
-            .is_some_and(|l| l.get(leader.store_id) != Liveness::Reachable)
-        {
+        if !target_leader(&pd_client, &mut plan, &region).await {
             return FirstSend::NotSent;
         }
-        let Ok(store) = pd_client.map_region_to_store(region.clone()).await else {
-            return FirstSend::NotSent;
-        };
-        if plan.apply_store(&store).is_err() {
-            return FirstSend::NotSent;
-        }
-        plan.set_target(&region, &leader, false);
         match plan.send().await {
             Ok(response) if response.region_error.is_none() && response.error.is_none() => {
                 FirstSend::Clean(response)
@@ -262,10 +252,137 @@ impl<PdC: PdClient> PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget> {
             outcome => FirstSend::NeedsPlan(region, outcome),
         }
     }
+}
 
-    /// Give the plan the outcome of [`send_first`](Self::send_first) as the outcome of its first
+/// Aim `plan` at the leader of `region`. `false`: there is no leader that can be asked now, and
+/// `plan` must not be sent.
+async fn target_leader<PdC: PdClient, Req: KvRequest>(
+    pd_client: &Arc<PdC>,
+    plan: &mut Dispatch<Req>,
+    region: &RegionWithLeader,
+) -> bool
+where
+    Dispatch<Req>: Shardable,
+{
+    let Some(leader) = region.leader.clone() else {
+        return false;
+    };
+    if pd_client
+        .store_liveness()
+        .is_some_and(|l| l.get(leader.store_id) != Liveness::Reachable)
+    {
+        return false;
+    }
+    let Ok(store) = pd_client.clone().map_region_to_store(region.clone()).await else {
+        return false;
+    };
+    if Shardable::apply_store(plan, &store).is_err() {
+        return false;
+    }
+    plan.set_target(region, &leader, false);
+    true
+}
+
+/// The part of a batch get in one region, for the retry plan.
+pub(crate) struct RegionNeedsPlan {
+    pub(crate) region: RegionWithLeader,
+    pub(crate) keys: Vec<Vec<u8>>,
+    /// What the first attempt met; `None`: it was not sent.
+    pub(crate) outcome: Option<Result<kvrpcpb::BatchGetResponse>>,
+    /// Whether it is the only part of the batch get.
+    pub(crate) single: bool,
+}
+
+impl<PdC: PdClient> PlanBuilder<PdC, Dispatch<kvrpcpb::BatchGetRequest>, NoTarget> {
+    // go: client-go txnsnapshot.KVSnapshot.batchGetKeysByRegions L2
+    /// [`send_first`](Self::send_first) for a batch get: ask the leaders of all regions of
+    /// `keys` at the same time, without the retry plan around each of them. A region that does
+    /// not give a clean answer goes to `run_plan` at once, without waiting for the others; that
+    /// runs the plan with [`first_outcome`](Self::first_outcome) and
+    /// [`execute_in_region`](RetryableMultiRegion::execute_in_region).
+    ///
+    /// Returns the pairs of every region, or the keys if a region could not be located; nothing
+    /// was sent then.
+    ///
+    /// The request of `self` has no keys. The conditions of `send_first` apply.
+    pub(crate) async fn send_first_batch<'a>(
+        self,
+        mut keys: Vec<crate::Key>,
+        run_plan: impl Fn(RegionNeedsPlan) -> BoxFuture<'a, Result<Vec<crate::KvPair>>>,
+    ) -> std::result::Result<Result<Vec<crate::KvPair>>, Vec<crate::Key>> {
+        let PlanBuilder {
+            pd_client, plan, ..
+        } = self;
+        debug_assert!(
+            plan.request.keys.is_empty()
+                && plan.stale_read.is_none()
+                && plan.read_timeout.is_none()
+                && plan.rpc_trace_observer.is_none()
+        );
+        // The requests are those of `BatchGetRequest::shards`.
+        keys.sort_unstable();
+        let mut regions: Vec<(RegionWithLeader, usize)> = Vec::new();
+        let mut start = 0;
+        while let Some(key) = keys.get(start) {
+            let Ok(region) = pd_client.region_for_key(key).await else {
+                return Err(keys);
+            };
+            // The region was found by this key: go on even if it does not contain it.
+            let mut end = start + 1;
+            while end < keys.len() && end - start < BATCH_GET_SIZE && region.contains(&keys[end]) {
+                end += 1;
+            }
+            regions.push((region, end - start));
+            start = end;
+        }
+
+        let mut keys = keys.into_iter().map(Vec::from);
+        let single = regions.len() == 1;
+        let mut attempts = Vec::with_capacity(regions.len());
+        for (region, count) in regions {
+            let mut plan = plan.clone();
+            plan.request.keys = keys.by_ref().take(count).collect();
+            let (pd_client, run_plan) = (&pd_client, &run_plan);
+            attempts.push(async move {
+                let outcome = if target_leader(pd_client, &mut plan, &region).await {
+                    Some(plan.send().await)
+                } else {
+                    None
+                };
+                match outcome {
+                    Some(Ok(response)) if is_clean(&response) => {
+                        Ok(response.pairs.into_iter().map(Into::into).collect())
+                    }
+                    outcome => {
+                        run_plan(RegionNeedsPlan {
+                            region,
+                            keys: plan.request.keys,
+                            outcome,
+                            single,
+                        })
+                        .await
+                    }
+                }
+            });
+        }
+        let found: Result<Vec<Vec<_>>> = futures::future::join_all(attempts)
+            .await
+            .into_iter()
+            .collect();
+        Ok(found.map(|regions| regions.into_iter().flatten().collect()))
+    }
+}
+
+fn is_clean(response: &kvrpcpb::BatchGetResponse) -> bool {
+    response.region_error.is_none()
+        && response.error.is_none()
+        && response.pairs.iter().all(|pair| pair.error.is_none())
+}
+
+impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+    /// Give the plan the outcome of an attempt that was already sent as the outcome of its first
     /// attempt.
-    pub(crate) fn first_outcome(mut self, outcome: Option<Result<kvrpcpb::GetResponse>>) -> Self {
+    pub(crate) fn first_outcome(mut self, outcome: Option<Result<Req::Response>>) -> Self {
         self.plan.first_outcome = outcome.map(crate::request::plan::FirstOutcome::new);
         self
     }

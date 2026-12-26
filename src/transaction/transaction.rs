@@ -25,15 +25,22 @@ use crate::request::CollectError;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
 use crate::request::DefaultProcessor;
+use crate::request::Dispatch;
 use crate::request::EncodeKeyspace;
 use crate::request::FirstSend;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
+use crate::request::Merge;
+use crate::request::NoTarget;
 use crate::request::Plan;
 use crate::request::PlanBuilder;
 use crate::request::Process;
+use crate::request::RegionNeedsPlan;
 use crate::request::ReplicaRead;
+use crate::request::ResolveLock;
 use crate::request::RetryOptions;
+use crate::request::RetryableMultiRegion;
+use crate::request::Targetted;
 use crate::request::TruncateKeyspace;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::Buffer;
@@ -413,34 +420,21 @@ impl<PdC: PdClient> Transaction<PdC> {
         // through the snapshot's `ClientHelper`.
         // go: client-go transaction.NewBufferBatchGetter L3
         self.buffer
-            .batch_get_or_else(keys, move |keys| async move {
-                // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
-                let mut request = new_batch_get_request(keys, timestamp.clone());
-                apply_read_context(&read_ctx, &mut request.context);
-                let plan = PlanBuilder::new(rpc, keyspace, request)
-                    .read_lock_hints(hints.clone())
-                    // `tikv_client_read_timeout`, per region (snapshot.go:631).
-                    .read_timeout(read_timeout, true)
-                    .replica_read(read_ctx.replica_read.clone())
-                    // Per region, as client-go's `isStaleness` in `batchGetSingleRegion`.
-                    .stale_read(read_ctx.stale_read, true)
-                    .snapshot_runtime_stats(runtime_stats)
-                    .rpc_target_observer(rpc_target_observer)
-                    .rpc_trace_observer(rpc_trace_observer)
-                    .source_stmt(source_stmt)
-                    // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
-                    .resolve_lock_for_read(
-                        timestamp,
-                        retry_options.lock_backoff,
-                        keyspace,
-                        hints,
-                        false,
-                    )
-                    .lock_region_backoff(retry_options.region_backoff.clone())
-                    .retry_multi_region(retry_options.region_backoff)
-                    .merge(Collect)
-                    .plan();
-                plan.execute().await.map(|r| r.into_iter().collect())
+            .batch_get_or_else(keys, move |keys| {
+                BatchGet {
+                    rpc,
+                    keyspace,
+                    timestamp,
+                    retry_options,
+                    hints,
+                    read_timeout,
+                    read_ctx,
+                    runtime_stats,
+                    rpc_target_observer,
+                    rpc_trace_observer,
+                    source_stmt,
+                }
+                .execute(keys.collect())
             })
             .await
             .map(move |pairs| pairs.map(move |pair| pair.truncate_keyspace(keyspace)))
@@ -1652,6 +1646,109 @@ pub(super) fn apply_read_context(
         if has_override_priority {
             rc.override_priority = read_ctx.override_priority;
         }
+    }
+}
+
+type BatchGetPlan<PdC> =
+    RetryableMultiRegion<ResolveLock<Dispatch<kvrpcpb::BatchGetRequest>, PdC>, PdC>;
+
+/// A batch get of a snapshot: what every request of it needs.
+struct BatchGet<PdC: PdClient> {
+    rpc: Arc<PdC>,
+    keyspace: Keyspace,
+    timestamp: Timestamp,
+    /// For the whole read; every region gets its own copy of what is left.
+    retry_options: RetryOptions,
+    hints: ReadLockHints,
+    read_timeout: Option<Duration>,
+    read_ctx: OwnedReadContext,
+    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
+    rpc_target_observer: Option<crate::RpcTargetObserver>,
+    rpc_trace_observer: Option<crate::RpcTraceObserver>,
+    source_stmt: Option<crate::SourceStmtInfo>,
+}
+
+impl<PdC: PdClient> BatchGet<PdC> {
+    // go: client-go txnsnapshot.KVSnapshot.batchGetKeysByRegions L2
+    async fn execute(self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
+        let keys = if self.starts_at_leader() {
+            let first = self.request(Vec::new());
+            let run_plan = |part| self.execute_in_region(part).boxed();
+            match first.send_first_batch(keys, run_plan).await {
+                Ok(pairs) => return pairs,
+                Err(keys) => keys,
+            }
+        } else {
+            keys
+        };
+        let backoff = self.retry_options.region_backoff.clone();
+        self.plan(keys.into_iter().map(Into::into).collect(), None, backoff)
+            .merge(Collect)
+            .plan()
+            .execute()
+            .await
+    }
+
+    /// Whether the first attempt can be sent without the retry plan, as for a point get.
+    fn starts_at_leader(&self) -> bool {
+        !self.read_ctx.stale_read
+            && self.read_ctx.replica_read == ReplicaRead::leader()
+            && self.read_timeout.is_none()
+            && self.rpc_trace_observer.is_none()
+    }
+
+    /// Run the retry plan for the keys in one region.
+    async fn execute_in_region(&self, part: RegionNeedsPlan) -> Result<Vec<KvPair>> {
+        // client-go's `bo.Fork()` + `Clone()` per batch; a read of one region keeps the budget
+        // itself (snapshot.go:489-503).
+        let backoff = if part.single {
+            self.retry_options.region_backoff.clone()
+        } else {
+            self.retry_options.region_backoff.fork()
+        };
+        let plan = self.plan(part.keys, part.outcome, backoff).plan();
+        Collect.merge(plan.execute_in_region(part.region).await?)
+    }
+
+    fn request(
+        &self,
+        keys: Vec<Vec<u8>>,
+    ) -> PlanBuilder<PdC, Dispatch<kvrpcpb::BatchGetRequest>, NoTarget> {
+        let mut request =
+            crate::transaction::requests::new_batch_get_request(keys, self.timestamp.version());
+        apply_read_context(&self.read_ctx, &mut request.context);
+        PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+            .read_lock_hints(self.hints.clone())
+            .snapshot_runtime_stats(self.runtime_stats.clone())
+            .rpc_target_observer(self.rpc_target_observer.clone())
+            .source_stmt(self.source_stmt.clone())
+    }
+
+    // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
+    fn plan(
+        &self,
+        keys: Vec<Vec<u8>>,
+        first_outcome: Option<Result<kvrpcpb::BatchGetResponse>>,
+        region_backoff: Backoff,
+    ) -> PlanBuilder<PdC, BatchGetPlan<PdC>, Targetted> {
+        self.request(keys)
+            .first_outcome(first_outcome)
+            // `tikv_client_read_timeout`, per region (snapshot.go:631).
+            .read_timeout(self.read_timeout, true)
+            .replica_read(self.read_ctx.replica_read.clone())
+            // Per region, as client-go's `isStaleness` in `batchGetSingleRegion`.
+            .stale_read(self.read_ctx.stale_read, true)
+            .rpc_trace_observer(self.rpc_trace_observer.clone())
+            // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
+            .resolve_lock_for_read(
+                self.timestamp.clone(),
+                self.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.hints.clone(),
+                false,
+            )
+            .lock_region_backoff(region_backoff.clone())
+            .retry_multi_region(region_backoff)
     }
 }
 
@@ -4048,6 +4145,270 @@ mod tests {
         assert_eq!(direct, plan);
         let sent = direct.1.iter().filter(|e| e.starts_with("get")).count();
         assert_eq!(sent, gets, "{:?}", direct.1);
+    }
+
+    /// Like [`point_get_events`], for a batch get of two keys in one region, which answers,
+    /// and `k` and `l` in another one, whose first attempt meets `first`. The pairs are sorted.
+    async fn batch_get_events(first: FirstAttempt, through_plan: bool) -> (String, Vec<String>) {
+        use crate::mock::MockPdClient as Pd;
+
+        fn pair(key: &[u8]) -> kvrpcpb::KvPair {
+            kvrpcpb::KvPair {
+                key: key.to_vec(),
+                value: [b"v", key].concat(),
+                ..Default::default()
+            }
+        }
+        fn error(key: &[u8], error: kvrpcpb::KeyError) -> kvrpcpb::KvPair {
+            kvrpcpb::KvPair {
+                key: key.to_vec(),
+                error: Some(Box::new(error)),
+                ..Default::default()
+            }
+        }
+        let region_error = |error| kvrpcpb::BatchGetResponse {
+            region_error: Some(Box::new(error)),
+            ..Default::default()
+        };
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let client = |store: u64| {
+            let (events, sends) = (events.clone(), sends.clone());
+            MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+                if let Some(req) = req.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    let ctx = req.context.as_ref().unwrap();
+                    events.lock().unwrap().push(format!(
+                        "get {:?} v={} store={store} region={} peer={:?} resolved={:?} retry={}",
+                        req.keys,
+                        req.version,
+                        ctx.region_id,
+                        ctx.peer,
+                        ctx.resolved_locks,
+                        ctx.is_retry_request
+                    ));
+                    let ok = kvrpcpb::BatchGetResponse {
+                        pairs: req.keys.iter().map(|key| pair(key)).collect(),
+                        ..Default::default()
+                    };
+                    if ctx.region_id == 1 || sends.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return Ok(Box::new(ok) as Box<dyn Any>);
+                    }
+                    let resp = match first {
+                        FirstAttempt::NotFound => kvrpcpb::BatchGetResponse::default(),
+                        FirstAttempt::RegionError => region_error(region_not_found()),
+                        FirstAttempt::NotLeader => region_error(crate::proto::errorpb::Error {
+                            not_leader: Some(crate::proto::errorpb::NotLeader {
+                                region_id: 2,
+                                leader: Some(crate::proto::metapb::Peer {
+                                    id: 9,
+                                    store_id: 43,
+                                    ..Default::default()
+                                }),
+                            }),
+                            ..Default::default()
+                        }),
+                        // The other key of the region is not asked again.
+                        FirstAttempt::Lock => kvrpcpb::BatchGetResponse {
+                            pairs: vec![
+                                pair(b"k"),
+                                error(
+                                    b"l",
+                                    kvrpcpb::KeyError {
+                                        locked: Some(kvrpcpb::LockInfo {
+                                            key: b"l".to_vec(),
+                                            primary_lock: b"l".to_vec(),
+                                            lock_version: 50,
+                                            lock_ttl: 3000,
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    },
+                                ),
+                            ],
+                            ..Default::default()
+                        },
+                        FirstAttempt::KeyError => kvrpcpb::BatchGetResponse {
+                            pairs: vec![
+                                pair(b"k"),
+                                error(
+                                    b"l",
+                                    kvrpcpb::KeyError {
+                                        abort: "aborted".to_owned(),
+                                        ..Default::default()
+                                    },
+                                ),
+                            ],
+                            ..Default::default()
+                        },
+                        FirstAttempt::TransportError => {
+                            return Err(crate::Error::GrpcAPI(tonic::Status::unavailable("down")))
+                        }
+                        _ => ok,
+                    };
+                    return Ok(Box::new(resp) as Box<dyn Any>);
+                }
+                if req.is::<kvrpcpb::CheckTxnStatusRequest>() {
+                    events.lock().unwrap().push("check txn".to_owned());
+                    // Committed at 60, before the read: read through it.
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: 60,
+                        action: kvrpcpb::Action::NoAction as i32,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                assert!(req.is::<kvrpcpb::ResolveLockRequest>());
+                Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>)
+            })
+        };
+        // The region cache: the leader the client learned, if any.
+        let leader = Arc::new(Mutex::new(Pd::region2().leader));
+        let (lookups, stores) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let pd = Pd::new(client(42))
+            .with_region_for_key_hook({
+                let leader = leader.clone();
+                move |key| {
+                    if Pd::region1().contains(key) {
+                        return Ok(Pd::region1());
+                    }
+                    if first == FirstAttempt::NoRegion
+                        && lookups.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        return Err(crate::Error::GrpcAPI(tonic::Status::unavailable("no PD")));
+                    }
+                    let mut region = Pd::region2();
+                    region.leader = leader.lock().unwrap().clone();
+                    Ok(region)
+                }
+            })
+            .with_map_region_to_store_hook({
+                let clients = [41, 42, 43].map(|store| (store, client(store)));
+                move |region| {
+                    if first == FirstAttempt::NoStore
+                        && region.id() == 2
+                        && stores.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        return Err(crate::Error::GrpcAPI(tonic::Status::unavailable("no PD")));
+                    }
+                    let id = region.leader.as_ref().unwrap().store_id;
+                    let (_, client) = clients.iter().find(|(s, _)| *s == id).unwrap();
+                    Ok(crate::store::RegionStore::new(
+                        region,
+                        Arc::new(client.clone()),
+                    ))
+                }
+            })
+            .with_update_leader_hook({
+                let events = events.clone();
+                move |_, peer| {
+                    let event = format!("new leader {}", peer.store_id);
+                    events.lock().unwrap().push(event);
+                    *leader.lock().unwrap() = Some(peer);
+                    Ok(())
+                }
+            })
+            .with_invalidate_region_hook({
+                let events = events.clone();
+                move |_| events.lock().unwrap().push("invalidate".to_owned())
+            });
+        let mut txn = Transaction::new(
+            Timestamp::from_version(100),
+            Arc::new(pd),
+            wide_region_budget().read_only(),
+            Keyspace::Disable,
+        );
+        if through_plan {
+            txn.set_rpc_trace_observer(Some(crate::RpcTraceObserver::new(|_| {})));
+        }
+        let keys = [b"l", b"\x01", b"k", b"\x02"].map(|key| key.to_vec());
+        let result = txn.batch_get(keys).await.map(|pairs| {
+            let mut pairs: Vec<crate::KvPair> = pairs.collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs
+        });
+        let result = format!("{result:?}");
+        let events = events.lock().unwrap().clone();
+        (result, events)
+    }
+
+    /// As [`test_first_point_get_attempt_equals_the_plans`], for the regions of a batch get.
+    #[rstest::rstest]
+    #[case(FirstAttempt::Value, 2)]
+    #[case(FirstAttempt::NotFound, 2)]
+    #[case(FirstAttempt::RegionError, 3)]
+    #[case(FirstAttempt::NotLeader, 3)]
+    #[case(FirstAttempt::Lock, 3)]
+    #[case(FirstAttempt::KeyError, 2)]
+    #[case(FirstAttempt::TransportError, 3)]
+    #[case(FirstAttempt::NoRegion, 2)]
+    #[case(FirstAttempt::NoStore, 2)]
+    #[tokio::test(start_paused = true)]
+    async fn test_first_batch_get_attempt_equals_the_plans(
+        #[case] first: FirstAttempt,
+        #[case] gets: usize,
+    ) {
+        let direct = batch_get_events(first, false).await;
+        let mut plan = batch_get_events(first, true).await;
+        if first == FirstAttempt::NoStore {
+            // As for a point get: a store that is found the second time does not cost the
+            // cached region.
+            let invalidate = plan.1.iter().position(|e| e == "invalidate").unwrap();
+            plan.1.remove(invalidate);
+        }
+        assert_eq!(direct, plan);
+        assert_eq!(direct.0.starts_with("Err"), first == FirstAttempt::KeyError);
+        let sent = direct.1.iter().filter(|e| e.starts_with("get")).count();
+        assert_eq!(sent, gets, "{:?}", direct.1);
+    }
+
+    /// A region of a batch get that needs a retry does not wait for the other regions: here
+    /// region 1 answers only when region 2, which first has a region error, was asked again.
+    #[tokio::test(start_paused = true)]
+    async fn test_batch_get_regions_retry_independently() {
+        #[derive(Clone)]
+        struct Client {
+            region2_done: Arc<tokio::sync::Notify>,
+            region2_asked: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::store::KvClient for Client {
+            async fn dispatch(
+                &self,
+                req: &dyn crate::store::Request,
+            ) -> crate::Result<Box<dyn Any>> {
+                let req = req.as_any().downcast_ref::<kvrpcpb::BatchGetRequest>();
+                let mut response = kvrpcpb::BatchGetResponse::default();
+                if req.unwrap().context.as_ref().unwrap().region_id == 1 {
+                    self.region2_done.notified().await;
+                } else if self.region2_asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                    response.region_error = Some(Box::new(region_not_found()));
+                } else {
+                    self.region2_done.notify_one();
+                }
+                Ok(Box::new(response) as Box<dyn Any>)
+            }
+        }
+
+        let client = Client {
+            region2_done: Default::default(),
+            region2_asked: Default::default(),
+        };
+        let pd = MockPdClient::default().with_map_region_to_store_hook(move |region| {
+            Ok(crate::store::RegionStore::new(
+                region,
+                Arc::new(client.clone()),
+            ))
+        });
+        let mut txn = Transaction::new(
+            Timestamp::from_version(100),
+            Arc::new(pd),
+            wide_region_budget().read_only(),
+            Keyspace::Disable,
+        );
+        let read = txn.batch_get([vec![1], vec![20]]);
+        let pairs = tokio::time::timeout(Duration::from_secs(60), read).await;
+        assert_eq!(pairs.expect("no region waits").unwrap().count(), 0);
     }
 
     /// Retries of the same region (here ServerIsBusy) run in a loop on the same task: 400 in a
