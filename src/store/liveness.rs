@@ -496,6 +496,51 @@ mod tests {
         assert!(liveness.inner.lock().is_empty());
     }
 
+    /// Requests ask without taking the lock while no store has an entry. One that asks after a
+    /// change must see it, whatever the other cores do.
+    #[test]
+    fn a_change_is_seen_by_every_thread_once_it_is_made() {
+        const ROUNDS: u64 = 20_000;
+        let liveness = StoreLiveness::new(Arc::new(|_| async { None }.boxed()));
+        // `phase % 4`: 0, the store is reachable; 2, it is not; 1 and 3, it is being changed.
+        let phase = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut last = 0;
+                    while last < ROUNDS * 4 {
+                        last = phase.load(Ordering::SeqCst);
+                        let state = liveness.get(1);
+                        if phase.load(Ordering::SeqCst) == last {
+                            match last % 4 {
+                                0 => assert_eq!(state, Liveness::Reachable),
+                                2 => assert_eq!(state, Liveness::Unreachable),
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..ROUNDS {
+                phase.fetch_add(1, Ordering::SeqCst);
+                let down = Entry {
+                    state: Liveness::Unreachable,
+                    probe: None,
+                };
+                liveness.inner.lock().insert(1, down);
+                phase.fetch_add(1, Ordering::SeqCst);
+                std::thread::yield_now();
+                phase.fetch_add(1, Ordering::SeqCst);
+                liveness.inner.lock().remove(&1);
+                phase.fetch_add(1, Ordering::SeqCst);
+                std::thread::yield_now();
+            }
+        });
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_reachable_probe_changes_nothing() {
         let state = Arc::new(Mutex::new(Liveness::Reachable));
