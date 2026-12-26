@@ -116,6 +116,18 @@ pub trait PdClient: Send + Sync + 'static {
     /// decoded (keys in raw format), covering `(start_key, end_key]`.
     async fn region_for_end_key(&self, end_key: &Key) -> Result<RegionWithLeader>;
 
+    // go: client-go locate.RegionCache.LocateEndKey L2
+    /// [`region_for_end_key`](Self::region_for_end_key), waiting for an unavailable PD on the
+    /// caller's budget `bo`.
+    async fn locate_end_key(&self, end_key: &Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
+        loop {
+            match self.region_for_end_key(end_key).await {
+                Err(err) if err.is_pd_rpc_error() => bo.backoff(BackoffType::PdRpc, err).await?,
+                result => return result,
+            }
+        }
+    }
+
     /// In transactional API, the returned region is decoded (keys in raw format)
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader>;
 
@@ -872,6 +884,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 
     async fn region_for_end_key(&self, end_key: &Key) -> Result<RegionWithLeader> {
         self.region_cache.get_region_by_end_key(end_key).await
+    }
+
+    async fn locate_end_key(&self, end_key: &Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
+        self.region_cache.locate_end_key(end_key, bo).await
     }
 
     async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {

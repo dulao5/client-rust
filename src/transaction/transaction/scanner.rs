@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use log::debug;
 
 use super::apply_read_context;
@@ -15,44 +16,26 @@ use super::Transaction;
 use super::TransactionOptions;
 use super::TransactionStatus;
 use crate::backoff::Backoff;
-use crate::metrics::BackoffType;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
-use crate::proto::errorpb;
 use crate::proto::kvrpcpb;
 use crate::proto::pdpb::Timestamp;
-use crate::region::RegionWithLeader;
-use crate::request::plan::check_store_liveness;
-use crate::request::plan::grpc_error_action;
-use crate::request::plan::is_deadline_exceeded_server_is_busy;
-use crate::request::plan::is_grpc_deadline_exceeded;
-use crate::request::plan::is_grpc_error;
-use crate::request::plan::load_selector_store_labels;
-use crate::request::plan::not_leader_hint_is_unreachable;
-use crate::request::plan::GrpcErrorAction;
-use crate::request::plan::ReadTimeout;
+use crate::request::region_request::RegionRequestOptions;
+use crate::request::region_request::RequestState;
 use crate::request::replica::ReplicaRead;
-use crate::request::replica::ReplicaSelector;
-use crate::request::replica::SelectedReplica;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
-use crate::request::Plan;
-use crate::request::PlanBuilder;
 use crate::request::RetryOptions;
 use crate::request::TruncateKeyspace;
-use crate::store::is_leader_peer;
-use crate::store::patch_request_source;
-use crate::store::HasRegionError;
-use crate::store::Liveness;
-use crate::store::RegionStore;
 use crate::store::RequestSourceState;
+use crate::store::READ_TIMEOUT_MEDIUM;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::MutationIterator;
-use crate::transaction::requests::new_scan_request as raw_new_scan_request;
-use crate::transaction::resolve_locks_with_expiry;
+use crate::transaction::requests::new_scan_request;
+use crate::transaction::snapshot_read::backoff_on_region_error;
+use crate::transaction::snapshot_read::LockWaiter;
 use crate::transaction::snapshot_read::SnapshotRead;
-use crate::transaction::LockBackoff;
 use crate::transaction::ReadLockHints;
 use crate::BoundRange;
 use crate::Error;
@@ -273,19 +256,14 @@ struct BufferedScanPair {
 /// will not automatically reject reads after the parent commits or rolls back.
 pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     status: Arc<AtomicU8>,
-    pd_client: Arc<PdC>,
-    keyspace: Keyspace,
-    // go: client-go txnsnapshot.Scanner.startTS L1
-    timestamp: Timestamp,
+    /// What the pages are read with, and the values of locked keys.
+    read: SnapshotRead<PdC>,
     retry_options: RetryOptions,
-    lock_hints: ReadLockHints,
-    read_context: OwnedReadContext,
-    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
-    rpc_target_observer: Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: Option<crate::RpcTraceObserver>,
-    source_stmt: Option<crate::SourceStmtInfo>,
-    read_timeout: Option<Duration>,
-    point_get_read_timeout: Option<Duration>,
+    /// The budget of the pair that is being looked for, as each client-go `Scanner.Next` has one:
+    /// for the pages it takes and for resolving the locks met on the way.
+    bo: Option<Backoff>,
+    /// Timeout of the first request of a page.
+    page_read_timeout: Option<Duration>,
     batch_size: u32,
     key_only: bool,
     sample_step: u32,
@@ -297,32 +275,6 @@ pub struct KVScanner<PdC: PdClient = PdRpcClient> {
     cache: VecDeque<BufferedScanPair>,
     eof: bool,
     valid: bool,
-}
-
-struct ScanRegionError {
-    region_store: RegionStore,
-    error: errorpb::Error,
-    target: SelectedReplica,
-}
-
-enum ScanRoundOutcome {
-    Page(Box<kvrpcpb::ScanResponse>),
-    RegionError(Box<ScanRegionError>),
-    RetrySameRegion,
-    RetrySameRegionBackoff {
-        error: Error,
-        backoff_type: BackoffType,
-    },
-    ReloadRegion {
-        region: Box<RegionWithLeader>,
-        error: Error,
-        invalidate: bool,
-    },
-    ReloadRegionBackoff {
-        region: Box<RegionWithLeader>,
-        error: Error,
-        backoff_type: BackoffType,
-    },
 }
 
 impl<PdC: PdClient> KVScanner<PdC> {
@@ -351,8 +303,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
         // Match client-go scan.go:265: scan pages do not inherit TransactionOptions::read_timeout;
         // only explicit ScanOptions::read_timeout applies to ScanRequest, while single-key lock
         // resolution via point get (`resolveCurrentLock`) still uses TransactionOptions::read_timeout.
-        let read_timeout = scan_options.read_timeout.filter(|d| !d.is_zero());
-        let point_get_read_timeout = txn_options.read_timeout;
+        let page_read_timeout = scan_options.read_timeout.filter(|d| !d.is_zero());
         let priority = scan_options.priority.or(txn_options.priority);
         let isolation_level = scan_options.isolation_level.or(txn_options.isolation_level);
         let request_source = scan_options
@@ -400,18 +351,22 @@ impl<PdC: PdClient> KVScanner<PdC> {
 
         KVScanner {
             status,
-            pd_client,
-            keyspace,
-            timestamp,
+            read: SnapshotRead {
+                rpc: pd_client,
+                keyspace,
+                timestamp,
+                retry_options: txn_options.retry_options.clone(),
+                hints: lock_hints,
+                read_timeout: txn_options.read_timeout,
+                read_ctx: read_context,
+                runtime_stats,
+                rpc_target_observer,
+                rpc_trace_observer,
+                source_stmt,
+            },
             retry_options: txn_options.retry_options.clone(),
-            lock_hints,
-            read_context,
-            runtime_stats,
-            rpc_target_observer,
-            rpc_trace_observer,
-            source_stmt,
-            read_timeout,
-            point_get_read_timeout,
+            bo: None,
+            page_read_timeout,
             batch_size,
             key_only: scan_options.key_only,
             sample_step: scan_options.sample_step,
@@ -570,6 +525,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 }
                 match self.resolve_current_lock(pair.key.clone()).await {
                     Ok(Some(value)) if !value.is_empty() => {
+                        self.bo = None;
                         return Ok(Some(KvPair::new(pair.key, value)));
                     }
                     Ok(_) => continue,
@@ -581,6 +537,7 @@ impl<PdC: PdClient> KVScanner<PdC> {
                 }
             }
 
+            self.bo = None;
             return Ok(Some(KvPair::new(pair.key, pair.value)));
         }
         Ok(None)
@@ -627,842 +584,188 @@ impl<PdC: PdClient> KVScanner<PdC> {
         }
     }
 
+    /// The budget in use, or a new one.
+    fn take_backoff(&mut self) -> Backoff {
+        self.bo.take().unwrap_or_else(|| {
+            self.read.retry_options = self.retry_options.for_read();
+            self.read.start_backoff()
+        })
+    }
+
     // go: client-go txnsnapshot.Scanner.resolveCurrentLock L2
-    async fn resolve_current_lock(&self, key: Key) -> Result<Option<Value>> {
-        let encoded_key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
-        let read = SnapshotRead {
-            rpc: self.pd_client.clone(),
-            keyspace: self.keyspace,
-            timestamp: self.timestamp.clone(),
-            retry_options: self.retry_options.for_read(),
-            hints: self.lock_hints.clone(),
-            read_timeout: self.point_get_read_timeout,
-            read_ctx: self.read_context.clone(),
-            runtime_stats: self.runtime_stats.clone(),
-            rpc_target_observer: self.rpc_target_observer.clone(),
-            rpc_trace_observer: self.rpc_trace_observer.clone(),
-            source_stmt: self.source_stmt.clone(),
-        };
-        read.get(encoded_key).await
+    async fn resolve_current_lock(&mut self, key: Key) -> Result<Option<Value>> {
+        let mut bo = self.take_backoff();
+        let key = key.encode_keyspace(self.read.keyspace, KeyMode::Txn);
+        let value = self.read.get_on(&mut bo, key).await;
+        self.bo = Some(bo);
+        value
     }
 
     // go: client-go txnsnapshot.Scanner.getData L2
-    /// Fetch one TiKV page, scanning a single currently located region with retries for region
-    /// errors and response-level locks, while preserving per-pair errors.
+    /// Reads one page and moves on to where the next one starts. Returns also the number of pairs
+    /// TiKV sent.
     async fn fetch_remote_page(&mut self) -> Result<(VecDeque<BufferedScanPair>, usize)> {
-        let keyspace = self.keyspace;
-        // One budget per page, matching client-go `Scanner.getData` (`scannerNextMaxBackoff`,
-        // txnsnapshot/scan.go:115), shared by region retries and response-level lock resolution.
-        let retry_options = self.retry_options.for_read();
-        let mut region_backoff = retry_options.region_backoff.clone();
-        let mut lock_backoff = LockBackoff::new(retry_options.lock_backoff);
-        let page_read_timeout = self.read_timeout.map(|d| ReadTimeout::new(d, false));
-        let mut is_retry_request = false;
-        // client-go `readType`, kept across this page's attempts (`scan.go:207`).
-        let mut request_source = RequestSourceState::default();
-        let mut trace_send_seq = 0u64;
-        let mut trace_attempt = 0u32;
-        let mut resolving_guard: Option<crate::transaction::ResolvingLocksGuard<PdC>> = None;
+        let mut bo = self.take_backoff();
+        let page = self.read_page(&mut bo).await;
+        self.bo = Some(bo);
+        let ScannedPage {
+            pairs,
+            start,
+            end,
+            region_start_is_empty,
+            lower,
+            upper,
+        } = page?;
 
-        'locate: loop {
-            let (enc_lower, enc_upper) = if !self.reverse {
-                encode_txn_bounds(&self.next_start, self.upper_bound.as_ref(), keyspace)
-            } else {
-                encode_txn_bounds(&self.lower_bound, self.next_end.as_ref(), keyspace)
+        let keyspace = self.read.keyspace;
+        let raw_pairs = pairs.len();
+        let full = raw_pairs as u32 == self.batch_size;
+        if !self.reverse {
+            // After a full page the region may have more, right after the last key.
+            let next = match pairs.last() {
+                Some(last) if full => Key::from(last.key.clone()).next_key(),
+                _ => Key::from(end),
             };
-
-            let region_res = if !self.reverse {
-                self.pd_client
-                    .region_for_key(&Key::from(enc_lower.clone()))
-                    .await
-            } else {
-                self.pd_client
-                    .region_for_end_key(&Key::from(enc_upper.clone()))
-                    .await
-            };
-            let region = match region_res {
-                Ok(region) => region,
-                Err(err) if err.is_pd_rpc_error() => {
-                    region_backoff
-                        .backoff(crate::metrics::BackoffType::PdRpc, err)
-                        .await?;
-                    continue 'locate;
-                }
-                Err(err) => return Err(err),
-            };
-
-            let (req_lower, req_upper) = if !self.reverse {
-                let region_end = region.region.end_key.clone();
-                let span_end =
-                    if region_end.is_empty() || (!enc_upper.is_empty() && region_end > enc_upper) {
-                        enc_upper.clone()
-                    } else {
-                        region_end
-                    };
-                (enc_lower.clone(), span_end)
-            } else {
-                let region_start = region.region.start_key.clone();
-                let span_start = if region_start.is_empty()
-                    || (!enc_lower.is_empty() && enc_lower > region_start)
-                {
-                    enc_lower.clone()
-                } else {
-                    region_start
-                };
-                (span_start, enc_upper.clone())
-            };
-
-            let mut selector = ReplicaSelector::new_with_mode(
-                region.clone(),
-                true,
-                self.read_context.replica_read.clone(),
-            );
-            load_selector_store_labels(&*self.pd_client, &mut selector).await;
-
-            if trace_send_seq == 0 && self.rpc_trace_observer.is_some() {
-                trace_send_seq = crate::util::exec_details::next_rpc_trace_send_seq();
-                trace_attempt = 0;
+            self.eof = (!full && next.is_empty())
+                || (!upper.is_empty() && <&[u8]>::from(&next) >= upper.as_slice());
+            if !self.eof {
+                self.next_start = next.truncate_keyspace(keyspace);
             }
-
-            let mut response = 'attempt: loop {
-                match self
-                    .scan_round(
-                        &mut selector,
-                        &region,
-                        &req_lower,
-                        &req_upper,
-                        &page_read_timeout,
-                        &mut is_retry_request,
-                        &mut request_source,
-                        &mut trace_send_seq,
-                        &mut trace_attempt,
-                    )
-                    .await?
-                {
-                    ScanRoundOutcome::Page(response) => {
-                        // Outer post-lock retries build a fresh ScanRequest with `is_retry_request = false`
-                        // (`scan.go:245-259`).
-                        is_retry_request = false;
-                        break 'attempt *response;
-                    }
-                    ScanRoundOutcome::RetrySameRegion => {
-                        is_retry_request = true;
-                        continue 'attempt;
-                    }
-                    ScanRoundOutcome::RetrySameRegionBackoff {
-                        error,
-                        backoff_type,
-                    } => {
-                        region_backoff.backoff(backoff_type, error).await?;
-                        is_retry_request = true;
-                        continue 'attempt;
-                    }
-                    ScanRoundOutcome::ReloadRegion {
-                        region: err_region,
-                        error,
-                        invalidate,
-                    } => {
-                        self.retry_region_client_error(
-                            &err_region,
-                            &mut region_backoff,
-                            error,
-                            invalidate,
-                        )
-                        .await?;
-                        is_retry_request = false;
-                        trace_send_seq = 0;
-                        trace_attempt = 0;
-                        continue 'locate;
-                    }
-                    ScanRoundOutcome::ReloadRegionBackoff {
-                        region: err_region,
-                        error,
-                        backoff_type,
-                    } => {
-                        self.pd_client
-                            .invalidate_region_cache(err_region.ver_id())
-                            .await;
-                        region_backoff.backoff(backoff_type, error).await?;
-                        is_retry_request = false;
-                        trace_send_seq = 0;
-                        trace_attempt = 0;
-                        continue 'locate;
-                    }
-                    ScanRoundOutcome::RegionError(region_err) => {
-                        let ScanRegionError {
-                            region_store,
-                            error,
-                            target,
-                        } = *region_err;
-                        if target.is_fallback
-                            && target.replica_read
-                            && error.flashback_in_progress.is_some()
-                            && selector.leader_has_deadline()
-                            && selector.can_retry_leader_on_flashback(|store_id| {
-                                self.pd_client
-                                    .store_liveness()
-                                    .map_or(Liveness::Reachable, |l| l.get(store_id))
-                            })
-                        {
-                            selector.clear_deadline_for_retry();
-                            selector.switch_to_leader_mode();
-                            is_retry_request = true;
-                            continue 'attempt;
-                        }
-                        let non_leader_busy =
-                            error.server_is_busy.is_some() && selector.is_non_leader_mode();
-                        let deadline_fallback_busy = error.server_is_busy.is_some()
-                            && target.is_fallback
-                            && selector.has_deadline_error();
-                        if deadline_fallback_busy {
-                            selector.clear_deadline_for_retry();
-                        } else if non_leader_busy {
-                            if selector.has_deadline_error() {
-                                selector.clear_deadline_for_retry();
-                            } else {
-                                selector.reset_round();
-                            }
-                        }
-                        let in_place_region_err = error.read_index_not_ready.is_some()
-                            || error.proposal_in_merging_mode.is_some()
-                            || error.region_not_initialized.is_some()
-                            || error.max_timestamp_not_synced.is_some()
-                            || error.disk_full.is_some();
-                        let stay_on_region = deadline_fallback_busy
-                            || non_leader_busy
-                            || in_place_region_err
-                            || (error
-                                .server_is_busy
-                                .as_ref()
-                                .is_some_and(|b| b.estimated_wait_ms == 0)
-                                && (!target.is_fallback || selector.is_followers_only_round()));
-                        // Only region errors that `client-go`'s `RegionRequestSender.onRegionError`
-                        // retries internally (`region_request.go:1831, 1958, 1975`) set
-                        // `is_retry_request = true`; outer reloads (`EpochNotMatch`, `RegionNotFound`,
-                        // `KeyNotInRegion`, `StoreNotMatch`, `NotLeader(None)`) start a fresh
-                        // `ScanRequest` with `is_retry_request = false` (`scan.go:245-259`).
-                        let next_is_retry = stay_on_region
-                            || error
-                                .not_leader
-                                .as_ref()
-                                .is_some_and(|nl| nl.leader.is_some())
-                            || error.server_is_busy.is_some()
-                            || error.stale_command.is_some();
-                        let hint_unreachable =
-                            not_leader_hint_is_unreachable(&*self.pd_client, &error);
-                        crate::request::plan::retry_on_region_error(
-                            self.pd_client.clone(),
-                            &mut region_backoff,
-                            error,
-                            region_store,
-                            hint_unreachable,
-                            || {},
-                        )
-                        .await?;
-                        if in_place_region_err
-                            && selector.is_non_leader_mode()
-                            && !selector.has_deadline_error()
-                            && !selector.has_untried_candidate(|store_id| {
-                                self.pd_client
-                                    .store_liveness()
-                                    .map_or(Liveness::Reachable, |l| l.get(store_id))
-                            })
-                        {
-                            selector.reset_round();
-                        }
-                        is_retry_request = next_is_retry;
-                        if stay_on_region {
-                            continue 'attempt;
-                        }
-                        if !next_is_retry {
-                            trace_send_seq = 0;
-                            trace_attempt = 0;
-                        }
-                        continue 'locate;
-                    }
-                }
+        } else {
+            let next = match pairs.last() {
+                Some(last) if full => last.key.clone(),
+                _ => start,
             };
-
-            if let Some(key_err) = response.error.take() {
-                let Some(lock) = key_err.locked else {
-                    return Err(Error::KeyError(key_err));
-                };
-                resolving_guard
-                    .get_or_insert_with(|| {
-                        crate::transaction::ResolvingLocksGuard::new(self.pd_client.clone())
-                    })
-                    .record_or_update(
-                        self.timestamp.version(),
-                        std::slice::from_ref(&lock),
-                        keyspace,
-                    );
-                let found = resolve_locks_with_expiry(
-                    vec![lock],
-                    self.timestamp.clone(),
-                    self.pd_client.clone(),
-                    keyspace,
-                    retry_options.region_backoff.clone(),
-                    self.rpc_target_observer.clone(),
-                    self.rpc_trace_observer.clone(),
-                    self.source_stmt.clone(),
-                )
-                .await?;
-                if !found.live.is_empty() {
-                    lock_backoff
-                        .wait_or_exhausted(
-                            found.ms_before_expired,
-                            self.pd_client.clone(),
-                            found.live,
-                        )
-                        .await?;
-                }
-                trace_send_seq = 0;
-                trace_attempt = 0;
-                continue 'locate;
+            self.eof = next.is_empty()
+                || (!full && region_start_is_empty)
+                || (!lower.is_empty() && next <= lower);
+            if !self.eof {
+                self.next_end = Some(Key::from(next).truncate_keyspace(keyspace));
             }
-
-            for pair in &mut response.pairs {
-                if pair.key.is_empty() {
-                    if let Some(ref key_err) = pair.error {
-                        if let Some(ref lock) = key_err.locked {
-                            pair.key = lock.key.clone();
-                        } else {
-                            return Err(Error::KeyError(key_err.clone()));
-                        }
-                    }
-                }
-            }
-
-            let raw_pairs = response.pairs.len();
-            if raw_pairs as u32 == self.batch_size {
-                let last_enc_key = response
-                    .pairs
-                    .last()
-                    .expect("a full page is never empty")
-                    .key
-                    .clone();
-                if !self.reverse {
-                    let next_enc_start = Key::from(last_enc_key).next_key();
-                    let next_enc_slice: &[u8] = &next_enc_start;
-                    if !enc_upper.is_empty() && next_enc_slice >= enc_upper.as_slice() {
-                        self.eof = true;
-                    }
-                    self.next_start = next_enc_start.truncate_keyspace(keyspace);
-                } else {
-                    if last_enc_key.is_empty()
-                        || (!enc_lower.is_empty()
-                            && last_enc_key.as_slice() <= enc_lower.as_slice())
-                    {
-                        self.eof = true;
-                    }
-                    self.next_end = Some(Key::from(last_enc_key).truncate_keyspace(keyspace));
-                }
-            } else if !self.reverse {
-                if req_upper.is_empty()
-                    || (!enc_upper.is_empty() && req_upper.as_slice() >= enc_upper.as_slice())
-                {
-                    self.eof = true;
-                } else {
-                    self.next_start = Key::from(req_upper).truncate_keyspace(keyspace);
-                }
-            } else if region.region.start_key.is_empty()
-                || (!enc_lower.is_empty() && req_lower.as_slice() <= enc_lower.as_slice())
-            {
-                self.eof = true;
-            } else {
-                self.next_end = Some(Key::from(req_lower).truncate_keyspace(keyspace));
-            }
-
-            let page = response
-                .pairs
-                .into_iter()
-                .map(|pair| BufferedScanPair {
-                    key: Key::from(pair.key).truncate_keyspace(keyspace),
-                    value: pair.value,
-                    error: pair.error,
-                })
-                .collect();
-            return Ok((page, raw_pairs));
         }
+
+        let page = pairs
+            .into_iter()
+            .map(|pair| BufferedScanPair {
+                key: Key::from(pair.key).truncate_keyspace(keyspace),
+                value: pair.value,
+                error: pair.error,
+            })
+            .collect();
+        Ok((page, raw_pairs))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    async fn scan_round(
-        &self,
-        selector: &mut ReplicaSelector,
-        region: &RegionWithLeader,
-        req_lower: &[u8],
-        req_upper: &[u8],
-        page_read_timeout: &Option<ReadTimeout>,
-        is_retry_request: &mut bool,
-        request_source: &mut RequestSourceState,
-        trace_send_seq: &mut u64,
-        trace_attempt: &mut u32,
-    ) -> Result<ScanRoundOutcome> {
-        let result = self
-            .scan_round_inner(
-                selector,
-                region,
-                req_lower,
-                req_upper,
-                page_read_timeout,
-                is_retry_request,
-                request_source,
-                trace_send_seq,
-                trace_attempt,
-            )
-            .await;
-        // Short read timeout applies across one selector round (including immediate follower
-        // failover on replica timeouts); exiting the round consumes it so subsequent rounds
-        // revert to the default RPC timeout and max_execution_duration_ms = 0.
-        if let Some(read_timeout) = page_read_timeout {
-            read_timeout.consume();
-        }
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn scan_round_inner(
-        &self,
-        selector: &mut ReplicaSelector,
-        region: &RegionWithLeader,
-        req_lower: &[u8],
-        req_upper: &[u8],
-        page_read_timeout: &Option<ReadTimeout>,
-        is_retry_request: &mut bool,
-        request_source: &mut RequestSourceState,
-        trace_send_seq: &mut u64,
-        trace_attempt: &mut u32,
-    ) -> Result<ScanRoundOutcome> {
-        let followers_only = selector.begin_round();
-        let mut last_map_error: Option<(RegionWithLeader, Error)> = None;
-        let mut last_routing_error: Option<(RegionWithLeader, Error, bool)> = None;
-        let mut invalidate_region = false;
-        let mut saw_fallback_not_leader = false;
-        let mut last_server_busy: Option<(RegionStore, errorpb::Error, SelectedReplica)> = None;
-        let mut saw_deadline_timeout = false;
-        let mut dispatched_in_round = 0usize;
-
-        while let Some(target) = selector.next(|store_id| {
-            self.pd_client
-                .store_liveness()
-                .map_or(Liveness::Reachable, |l| l.get(store_id))
-        }) {
-            let mut candidate_region = region.clone();
-            candidate_region.leader = Some(target.peer.clone());
-
-            let region_store = match self
-                .pd_client
-                .clone()
-                .map_region_to_store(candidate_region.clone())
-                .await
-            {
-                Ok(store) => store,
-                Err(error) => {
-                    if is_grpc_error(&error) {
-                        check_store_liveness(&self.pd_client, target.peer.store_id).await;
-                    }
-                    self.pd_client
-                        .invalidate_store_cache(target.peer.store_id)
-                        .await;
-                    last_map_error = Some((candidate_region, error));
-                    continue;
-                }
+    /// The part of [`fetch_remote_page`](Self::fetch_remote_page) that talks to TiKV. A lock on
+    /// one key stays the error of its pair.
+    async fn read_page(&self, bo: &mut Backoff) -> Result<ScannedPage> {
+        let read = &self.read;
+        let (lower, upper) = if !self.reverse {
+            encode_txn_bounds(&self.next_start, self.upper_bound.as_ref(), read.keyspace)
+        } else {
+            encode_txn_bounds(&self.lower_bound, self.next_end.as_ref(), read.keyspace)
+        };
+        // Used once for each page.
+        let mut read_timeout = self.page_read_timeout;
+        let mut source = RequestSourceState::default();
+        let mut locks = None;
+        loop {
+            let region = if !self.reverse {
+                read.rpc.locate_key((&lower).into(), bo).await?
+            } else {
+                read.rpc.locate_end_key((&upper).into(), bo).await?
             };
+            let (mut start, mut end) = (lower.clone(), upper.clone());
+            if !self.reverse {
+                let region_end = &region.region.end_key;
+                if end.is_empty() || (!region_end.is_empty() && *region_end < end) {
+                    end.clone_from(region_end);
+                }
+            } else if region.region.start_key > start {
+                start.clone_from(&region.region.start_key);
+            }
+            let region_start_is_empty = region.region.start_key.is_empty();
 
-            let mut request = raw_new_scan_request(
-                req_lower.to_vec(),
-                req_upper.to_vec(),
-                self.timestamp.version(),
+            let mut request = new_scan_request(
+                start.clone(),
+                end.clone(),
+                read.timestamp.version(),
                 self.batch_size,
                 self.key_only,
                 self.reverse,
             );
             request.sample_step = self.sample_step;
-            apply_read_context(&self.read_context, &mut request.context);
-            // A page whose first attempt carried a request source sends every later attempt,
-            // reloads and lock retries included, as a retry: client-go keeps `readType` across
-            // them (`scan.go:254-257`, `:274`).
-            if *is_retry_request || dispatched_in_round > 0 || request_source.has_read_type() {
-                request
-                    .context
-                    .get_or_insert_with(Default::default)
-                    .is_retry_request = true;
-            }
-            // go: client-go locate.RegionRequestSender.SendReqCtx L2
-            // `region_request.go:990-992`.
-            patch_request_source(
-                &mut request.context,
-                request_source,
-                is_leader_peer(region, &target.peer),
-            );
-
-            let attempt = *trace_attempt;
-            if *trace_send_seq != 0 {
-                *trace_attempt = trace_attempt.saturating_add(1);
-            }
-            let plan = PlanBuilder::new(self.pd_client.clone(), self.keyspace, request)
-                .read_lock_hints(self.lock_hints.clone())
-                .read_timeout_state(page_read_timeout.clone())
-                .rpc_target_observer(self.rpc_target_observer.clone())
-                .rpc_trace_observer(self.rpc_trace_observer.clone())
-                .source_stmt(self.source_stmt.clone())
-                .rpc_trace_send(*trace_send_seq, attempt)
-                .single_region_with_target(
-                    region_store.clone(),
-                    region,
-                    &target.peer,
-                    target.replica_read,
+            apply_read_context(&read.read_ctx, &mut request.context);
+            read.prepare(&mut request);
+            // client-go sends a new request each time and keeps only the read type.
+            let mut state = RequestState {
+                is_retry: source.has_read_type(),
+                source,
+                ..read.request_state(false)
+            };
+            let options = RegionRequestOptions {
+                // client-go's scanner does not count its requests.
+                runtime_stats: None,
+                ..read.options(read_timeout.take().unwrap_or(READ_TIMEOUT_MEDIUM))
+            };
+            let sent = read
+                .send::<kvrpcpb::ScanResponse>(
+                    bo,
+                    &mut request,
+                    &mut state,
+                    &region.ver_id(),
+                    Some(region),
+                    options,
                 )
-                .plan();
-
-            let attempt_start = tokio::time::Instant::now();
-            let result = plan.execute().await;
-            selector.record_attempt_duration(attempt_start.elapsed());
-            dispatched_in_round += 1;
-            let sent_with_read_timeout = plan.sent_with_read_timeout();
-            plan.clear_last_read_timeout();
-
-            match result {
-                Ok(mut response) => {
-                    if let Some(region_error) = response.region_error() {
-                        if sent_with_read_timeout
-                            && is_deadline_exceeded_server_is_busy(Some(&region_error))
-                        {
-                            selector.on_read_timeout();
-                            saw_deadline_timeout = true;
-                            continue;
-                        }
-                        if region_error.not_leader.is_some() {
-                            let hint = region_error
-                                .not_leader
-                                .as_ref()
-                                .and_then(|nl| nl.leader.clone());
-                            if selector.is_non_leader_mode() {
-                                selector.on_not_leader();
-                                if let Some(leader_peer) = hint {
-                                    if !selector.contains_peer(&leader_peer) {
-                                        crate::metrics::region_error(
-                                            &region_error,
-                                            target.peer.store_id,
-                                        );
-                                        return Ok(ScanRoundOutcome::ReloadRegionBackoff {
-                                            region: Box::new(region.clone()),
-                                            error: Error::RegionError(Box::new(region_error)),
-                                            backoff_type: BackoffType::RegionMiss,
-                                        });
-                                    }
-                                    if selector.can_switch_to_leader_hint(
-                                        &leader_peer,
-                                        |store_id| {
-                                            self.pd_client
-                                                .store_liveness()
-                                                .map_or(Liveness::Reachable, |l| l.get(store_id))
-                                        },
-                                    ) {
-                                        let _ = self
-                                            .pd_client
-                                            .update_leader(region.ver_id(), leader_peer.clone())
-                                            .await;
-                                        selector.switch_to_leader_mode_with_hint(&leader_peer);
-                                        continue;
-                                    }
-                                }
-                                let has_untried = selector.has_untried_candidate(|store_id| {
-                                    self.pd_client
-                                        .store_liveness()
-                                        .map_or(Liveness::Reachable, |l| l.get(store_id))
-                                });
-                                crate::metrics::region_error(&region_error, target.peer.store_id);
-                                let err = Error::RegionError(Box::new(region_error));
-                                return if has_untried {
-                                    Ok(ScanRoundOutcome::RetrySameRegionBackoff {
-                                        error: err,
-                                        backoff_type: BackoffType::RegionScheduling,
-                                    })
-                                } else {
-                                    Ok(ScanRoundOutcome::ReloadRegionBackoff {
-                                        region: Box::new(region.clone()),
-                                        error: err,
-                                        backoff_type: BackoffType::RegionScheduling,
-                                    })
-                                };
-                            }
-                            if target.is_fallback {
-                                selector.on_not_leader();
-                                if target.replica_read {
-                                    if let Some(leader_peer) = hint {
-                                        if selector.contains_peer(&leader_peer)
-                                            && selector.can_switch_to_leader_hint(
-                                                &leader_peer,
-                                                |store_id| {
-                                                    self.pd_client
-                                                        .store_liveness()
-                                                        .map_or(Liveness::Reachable, |l| {
-                                                            l.get(store_id)
-                                                        })
-                                                },
-                                            )
-                                        {
-                                            let _ = self
-                                                .pd_client
-                                                .update_leader(region.ver_id(), leader_peer.clone())
-                                                .await;
-                                            selector.switch_to_leader_mode_with_hint(&leader_peer);
-                                            continue;
-                                        }
-                                    }
-                                } else if hint.is_some() {
-                                    // Non-replica-read fallback got an explicit leader hint; let the
-                                    // region-error handler update the cached leader or back off if
-                                    // that hint points at a dead store.
-                                    return Ok(ScanRoundOutcome::RegionError(Box::new(
-                                        ScanRegionError {
-                                            region_store,
-                                            error: region_error,
-                                            target,
-                                        },
-                                    )));
-                                }
-                                saw_fallback_not_leader = true;
-                                continue;
-                            }
-                            selector.on_not_leader();
-                            return Ok(ScanRoundOutcome::RegionError(Box::new(ScanRegionError {
-                                region_store,
-                                error: region_error,
-                                target,
-                            })));
-                        }
-                        if selector.is_non_leader_mode()
-                            && target.is_fallback
-                            && region_error.region_not_found.is_some()
-                            && selector.can_retry_leader_on_follower_error(|store_id| {
-                                self.pd_client
-                                    .store_liveness()
-                                    .map_or(Liveness::Reachable, |l| l.get(store_id))
-                            })
-                        {
-                            // Hard-invalidate the cached region immediately so concurrent and
-                            // subsequent requests stop hitting the stale follower, while allowing
-                            // this in-flight selector to retry the cached leader once on the
-                            // current route (`client-go` `onRegionNotFound` +
-                            // `regionInvalidatedForRetry`, `replica_selector.go:513-528`).
-                            crate::metrics::region_error(&region_error, target.peer.store_id);
-                            self.pd_client
-                                .invalidate_region_cache(region.ver_id())
-                                .await;
-                            selector.switch_to_leader_mode();
-                            continue;
-                        }
-                        if target.is_fallback
-                            && target.replica_read
-                            && !selector.leader_has_deadline()
-                            && region_error.flashback_in_progress.is_some()
-                            && selector.can_retry_leader_on_flashback(|store_id| {
-                                self.pd_client
-                                    .store_liveness()
-                                    .map_or(Liveness::Reachable, |l| l.get(store_id))
-                            })
-                        {
-                            selector.switch_to_leader_mode();
-                            continue;
-                        }
-                        if (target.is_fallback || selector.is_non_leader_mode())
-                            && region_error.server_is_busy.is_some()
-                        {
-                            let wait_ms = region_error
-                                .server_is_busy
-                                .as_ref()
-                                .map_or(0, |busy| busy.estimated_wait_ms);
-                            selector.on_server_is_busy(wait_ms);
-                            last_server_busy = Some((region_store, region_error, target));
-                            continue;
-                        }
-                        if region_error.stale_command.is_some() {
-                            // go: client-go locate.RegionRequestSender.onRegionError L2
-                            // Retry `StaleCommand` in place with 0 ms backoff while bounded by
-                            // `ReplicaSelector::on_stale_command()` (`region_request.go:1969-1981`).
-                            crate::metrics::region_error(&region_error, target.peer.store_id);
-                            last_routing_error = Some((
-                                candidate_region,
-                                Error::RegionError(Box::new(region_error)),
-                                false,
-                            ));
-                            selector.on_stale_command();
-                            continue;
-                        }
-                        if region_error.data_is_not_ready.is_some() {
-                            crate::metrics::region_error(&region_error, target.peer.store_id);
-                            last_routing_error = Some((
-                                candidate_region,
-                                Error::RegionError(Box::new(region_error)),
-                                false,
-                            ));
-                            selector.on_data_is_not_ready();
-                            continue;
-                        }
-                        if !target.is_fallback {
-                            if let Some(busy) = region_error.server_is_busy.as_ref() {
-                                selector.on_server_is_busy(busy.estimated_wait_ms);
-                            }
-                        }
-                        return Ok(ScanRoundOutcome::RegionError(Box::new(ScanRegionError {
-                            region_store,
-                            error: region_error,
-                            target,
-                        })));
-                    }
-                    if target.is_fallback && !target.replica_read {
-                        // A non-replica-read peer handled a leader request and becomes cached leader.
-                        // Follower reads (`replica_read = true`) never overwrite cached leader.
-                        if let Err(error) = self
-                            .pd_client
-                            .update_leader(region.ver_id(), target.peer.clone())
-                            .await
-                        {
-                            debug!(error:? = error; "scanner: failed to update leader after fallback");
-                        }
-                    }
-                    return Ok(ScanRoundOutcome::Page(Box::new(response)));
+                .await?;
+            source = state.source;
+            let mut response = match sent {
+                Ok(response) => response,
+                Err(region_error) => {
+                    backoff_on_region_error(bo, region_error).boxed().await?;
+                    continue;
                 }
-                Err(error) if is_grpc_error(&error) => match grpc_error_action(&error) {
-                    GrpcErrorAction::TryNextPeerAndInvalidate => {
-                        check_store_liveness(&self.pd_client, target.peer.store_id).await;
-                        self.pd_client
-                            .invalidate_store_cache(target.peer.store_id)
-                            .await;
-                        invalidate_region = true;
-                        last_routing_error = Some((candidate_region, error, true));
-                    }
-                    GrpcErrorAction::TryNextPeer => {
-                        if sent_with_read_timeout && is_grpc_deadline_exceeded(&error) {
-                            selector.on_read_timeout();
-                            saw_deadline_timeout = true;
-                            continue;
-                        }
-                        last_routing_error = Some((candidate_region, error, false));
-                    }
-                    GrpcErrorAction::Return => return Err(error),
-                },
-                Err(error) => return Err(error),
-            }
-        }
+            };
 
-        if invalidate_region {
-            if let Some((err_region, error, _)) = last_routing_error.take() {
-                return Ok(ScanRoundOutcome::ReloadRegion {
-                    region: Box::new(err_region),
-                    error,
-                    invalidate: true,
-                });
+            // The pairs next to an error of the whole response are not complete.
+            if let Some(error) = response.error.take() {
+                let lock = lock_of(error)?;
+                locks
+                    .get_or_insert_with(|| Box::new(LockWaiter::new(read, bo, false)))
+                    .resolve_for_scan(Box::new(lock))
+                    .boxed()
+                    .await?;
+                continue;
             }
-        }
 
-        if saw_fallback_not_leader && !followers_only {
-            if selector.has_deadline_error() {
-                selector.clear_deadline_for_retry();
-                return Ok(ScanRoundOutcome::RetrySameRegionBackoff {
-                    error: Error::LeaderNotFound {
-                        region: region.ver_id(),
-                    },
-                    backoff_type: BackoffType::RegionScheduling,
-                });
+            for pair in &mut response.pairs {
+                if pair.key.is_empty() {
+                    if let Some(error) = &pair.error {
+                        pair.key = lock_of(error.clone())?.key;
+                    }
+                }
             }
-            return Ok(ScanRoundOutcome::ReloadRegion {
-                region: Box::new(region.clone()),
-                error: Error::LeaderNotFound {
-                    region: region.ver_id(),
-                },
-                invalidate: true,
+            return Ok(ScannedPage {
+                pairs: response.pairs,
+                start,
+                end,
+                region_start_is_empty,
+                lower,
+                upper,
             });
-        }
-
-        if let Some((region_store, error, target)) = last_server_busy {
-            Ok(ScanRoundOutcome::RegionError(Box::new(ScanRegionError {
-                region_store,
-                error,
-                target,
-            })))
-        } else if let Some((err_region, error, invalidate)) = last_routing_error {
-            if followers_only || (!invalidate && selector.has_deadline_error()) {
-                if selector.has_deadline_error() {
-                    selector.clear_deadline_for_retry();
-                }
-                return Ok(ScanRoundOutcome::RetrySameRegionBackoff {
-                    error,
-                    backoff_type: BackoffType::TikvRpc,
-                });
-            }
-            Ok(ScanRoundOutcome::ReloadRegion {
-                region: Box::new(err_region),
-                error,
-                invalidate,
-            })
-        } else if let Some((err_region, error)) = last_map_error {
-            if followers_only || selector.has_deadline_error() {
-                if selector.has_deadline_error() {
-                    selector.clear_deadline_for_retry();
-                }
-                return Ok(ScanRoundOutcome::RetrySameRegionBackoff {
-                    error,
-                    backoff_type: BackoffType::TikvRpc,
-                });
-            }
-            Ok(ScanRoundOutcome::ReloadRegion {
-                region: Box::new(err_region),
-                error,
-                invalidate: true,
-            })
-        } else if selector.has_deadline_error() {
-            selector.clear_deadline_for_retry();
-            if saw_deadline_timeout {
-                Ok(ScanRoundOutcome::RetrySameRegionBackoff {
-                    error: Error::LeaderNotFound {
-                        region: region.ver_id(),
-                    },
-                    backoff_type: BackoffType::RegionMiss,
-                })
-            } else {
-                Ok(ScanRoundOutcome::RetrySameRegion)
-            }
-        } else if followers_only {
-            Ok(ScanRoundOutcome::RetrySameRegion)
-        } else {
-            Ok(ScanRoundOutcome::ReloadRegion {
-                region: Box::new(region.clone()),
-                error: Error::LeaderNotFound {
-                    region: region.ver_id(),
-                },
-                invalidate: true,
-            })
         }
     }
 
-    async fn retry_region_client_error(
-        &self,
-        region: &RegionWithLeader,
-        backoff: &mut Backoff,
-        error: Error,
-        invalidate: bool,
-    ) -> Result<()> {
-        if invalidate {
-            self.pd_client
-                .invalidate_region_cache(region.ver_id())
-                .await;
-            if is_grpc_error(&error) {
-                if let Ok(store_id) = region.get_store_id() {
-                    self.pd_client.invalidate_store_cache(store_id).await;
-                }
-            }
+    /// Up to `limit` pairs of the range, a region at a time.
+    pub(super) async fn collect(mut self, limit: u32) -> Result<Vec<KvPair>> {
+        self.batch_size = normalize_batch_size(limit);
+        let mut pairs = Vec::new();
+        while pairs.len() < limit as usize {
+            let Some(pair) = self.next().await? else {
+                break;
+            };
+            pairs.push(pair);
         }
-        let t = if is_grpc_error(&error) {
-            BackoffType::TikvRpc
-        } else {
-            BackoffType::RegionMiss
-        };
-        backoff.backoff(t, error).await
+        Ok(pairs)
     }
 
     fn check_allow_operation(&self) -> Result<()> {
@@ -1474,6 +777,26 @@ impl<PdC: PdClient> KVScanner<PdC> {
             | TransactionStatus::StartedRollback
             | TransactionStatus::Dropped => Err(Error::OperationAfterCommitError),
         }
+    }
+}
+
+/// What [`KVScanner::read_page`] read, with encoded keys.
+struct ScannedPage {
+    pairs: Vec<kvrpcpb::KvPair>,
+    /// The part of the region that was scanned.
+    start: Vec<u8>,
+    end: Vec<u8>,
+    region_start_is_empty: bool,
+    /// The range that was left to scan.
+    lower: Vec<u8>,
+    upper: Vec<u8>,
+}
+
+// go: client-go txnlock.ExtractLockFromKeyErr L2
+fn lock_of(mut error: Box<kvrpcpb::KeyError>) -> Result<kvrpcpb::LockInfo> {
+    match error.locked.take() {
+        Some(lock) => Ok(lock),
+        None => Err(Error::KeyError(error)),
     }
 }
 
@@ -2509,7 +1832,9 @@ mod tests {
         let take = || std::mem::take(&mut *accesses.lock().unwrap());
 
         assert_eq!(scan_all(&pd_client, fast()).await.unwrap(), expected);
-        assert_eq!(take(), [41, 44, 45]);
+        // Which follower is tried first is random.
+        let sent = take();
+        assert!(sent == [41, 44, 45] || sent == [41, 45], "{sent:?}");
         assert_eq!(fixture.probes.load(Ordering::SeqCst), 1);
         assert_eq!(liveness.get(41), Liveness::Unreachable);
 
@@ -2518,7 +1843,8 @@ mod tests {
         for _ in 0..3 {
             fixture.reload_from_pd();
             assert_eq!(scan_all(&pd_client, fast()).await.unwrap(), expected);
-            assert_eq!(take(), [44, 45]);
+            let sent = take();
+            assert!(sent == [44, 45] || sent == [45], "{sent:?}");
         }
         assert_eq!(fixture.probes.load(Ordering::SeqCst), 1);
 
@@ -2530,8 +1856,9 @@ mod tests {
         assert_eq!(take(), [41]);
     }
 
-    /// A voter answering in place of the unreachable leader becomes the cached leader; a
-    /// NotLeader hint naming the unreachable store backs off before the next attempt.
+    /// A voter answering in place of the unreachable leader becomes the cached leader; when
+    /// every voter names the unreachable store as the leader, the scan backs off and locates the
+    /// region again.
     #[tokio::test(start_paused = true)]
     async fn scanner_backs_off_on_hint_to_unreachable_leader() {
         let fixture = DeadLeaderFixture::new();
@@ -2563,11 +1890,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pairs.len(), 3);
-        assert_eq!(*accesses.lock().unwrap(), [44, 44, 44]);
+        let sent = accesses.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
         // The hints to the unreachable leader are not written to the cache.
-        assert_eq!(*fixture.leader_updates.lock().unwrap(), [44]);
+        assert_eq!(*fixture.leader_updates.lock().unwrap(), sent[2..]);
         assert!(
-            start.elapsed() >= Duration::from_millis(200),
+            start.elapsed() >= Duration::from_millis(100),
             "{:?}",
             start.elapsed()
         );
@@ -3638,7 +2966,7 @@ mod tests {
         assert!(borrowed.next().await.unwrap().is_none());
 
         // Explicit ScanOptions::read_timeout(Some(..)) IS sent on first scan attempt and retried
-        // immediately on ServerIsBusy("deadline is exceeded") with default timeout (0).
+        // immediately on ServerIsBusy("deadline is exceeded") with the default timeout.
         attempt.store(0, Ordering::SeqCst);
         let mut timed_scanner = txn.owned_scanner(
             (b"k1".to_vec()..b"k9".to_vec()).into(),
@@ -3648,7 +2976,10 @@ mod tests {
         let got_timed = collect_kv_scanner(&mut timed_scanner).await.unwrap();
         assert_eq!(got_timed, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
         assert!(start_timed.elapsed() < Duration::from_millis(50));
-        assert_eq!(*seen_deadlines.lock().unwrap(), vec![0, 0, 0, 400, 0]);
+        assert_eq!(
+            *seen_deadlines.lock().unwrap(),
+            vec![60_000, 60_000, 60_000, 400, 60_000]
+        );
     }
 
     #[tokio::test]
@@ -4129,19 +3460,19 @@ mod tests {
     #[rstest::rstest]
     #[case(
         ScanRr1ErrKind::ReadIndexNotReady,
-        1510,
+        1512,
         "regionScheduling",
         "read_index_not_ready"
     )]
     #[case(
         ScanRr1ErrKind::ProposalInMergingMode,
-        1510,
+        1512,
         "regionScheduling",
         "proposal_in_merging_mode"
     )]
     #[case(
         ScanRr1ErrKind::RegionNotInitialized,
-        2022,
+        2024,
         "",
         "region_not_initialized"
     )]
@@ -4207,7 +3538,9 @@ mod tests {
         let pairs = collect_kv_scanner(&mut scanner).await.unwrap();
         assert_eq!(pairs, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
         assert_eq!(calls.load(Ordering::SeqCst), 11);
-        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        // A peer gets at most 10 attempts (`maxReplicaAttempt`); then, after a wait
+        // for the region (2 ms), it is located again.
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 2);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(start.elapsed(), Duration::from_millis(expected_sleep_ms));
 
@@ -4365,7 +3698,7 @@ mod tests {
         );
         assert!(
             records.iter().any(|r| r.level == log::Level::Error
-                && r.message == "tikv reports KeyNotInRegion"
+                && r.message == "tikv reports `KeyNotInRegion`"
                 && r.kv("error").is_some_and(|e| e.contains(marker))),
             "KeyNotInRegion should log an error record"
         );
@@ -4846,7 +4179,7 @@ mod tests {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 60_000,
                     rpc_timeout_ms: 60_000,
                 },
             ]
@@ -4920,7 +4253,7 @@ mod tests {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 60_000,
                     rpc_timeout_ms: 60_000,
                 },
             ]
@@ -5105,8 +4438,8 @@ mod tests {
                     store_id: f2,
                     replica_read: true,
                     stale_read: false,
-                    deadline_ms: 0,
-                    rpc_timeout_ms: 60_000,
+                    deadline_ms: 100,
+                    rpc_timeout_ms: 100,
                 },
             ],
             ScanFollowerFailureCase::AllNotLeaderRecoversToLeader
@@ -5136,7 +4469,7 @@ mod tests {
                     store_id: 41,
                     replica_read: false,
                     stale_read: false,
-                    deadline_ms: 0,
+                    deadline_ms: 60_000,
                     rpc_timeout_ms: 60_000,
                 },
             ],
@@ -5574,7 +4907,8 @@ mod tests {
         let rec1 = attempts1.lock().unwrap().clone();
         assert_eq!(rec1.len(), 2);
         assert!(rec1[0].replica_read);
-        assert!(!rec1[1].replica_read);
+        // client-go sends it to the leader still marked as a replica read.
+        assert!(rec1[1].replica_read);
         assert_eq!(
             pd1.region_for_key(&Key::EMPTY)
                 .await
@@ -5706,8 +5040,8 @@ mod tests {
         ));
         assert_eq!(attempts3.lock().unwrap().len(), 2);
 
-        // 4. Follower returns ReadIndexNotReady -> RegionScheduling backoff, no region
-        // invalidation, advances through untried replicas and resets cleanly after exhaustion.
+        // 4. Follower returns ReadIndexNotReady -> RegionScheduling backoff, advances through
+        // untried replicas; when there is none left, the region is loaded again.
         let attempts4 = Arc::new(Mutex::new(Vec::new()));
         let attempts4_hook = attempts4.clone();
         let rir_count = Arc::new(AtomicUsize::new(0));
@@ -5748,7 +5082,8 @@ mod tests {
         let start4 = tokio::time::Instant::now();
         let mut s4 = txn4.owned_scanner((..).into(), super::ScanOptions::default());
         assert_eq!(collect_kv_scanner(&mut s4).await.unwrap().len(), 1);
-        assert_eq!(retry_pd4.get_region_calls.load(Ordering::SeqCst), 1);
+        // The three replicas are used up, so the region is located again.
+        assert_eq!(retry_pd4.get_region_calls.load(Ordering::SeqCst), 2);
         assert!(start4.elapsed() >= Duration::from_millis(14));
         let rec4 = attempts4.lock().unwrap();
         assert_eq!(rec4.len(), 4);

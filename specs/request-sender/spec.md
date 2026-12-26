@@ -11,7 +11,7 @@ client-rust 里同一段逻辑有**三份**，彼此已经不一致：
 | 副本 | 位置 | 谁在用 |
 |---|---|---|
 | 通用框架 | `request/plan.rs`（`RetryableMultiRegion`） | 点查和批量点查的重试、解锁、全部写请求 |
-| 扫描 | `transaction/transaction/scanner.rs`（`scan_round_inner`） | `Scanner` |
+| 扫描 | `transaction/transaction/scanner.rs`（`scan_round_inner`，C 步已删） | `Scanner` |
 | coprocessor | `transaction/copr_sender.rs`（`CopSender`） | coprocessor |
 
 后果有两个。第一，每修一处都要修三遍，漏一遍就是 bug。第二，通用框架把“发送、重试、拆分、解锁、合并”叠成多层，为每个 region 复制整个请求，错误也在合并时丢过（#164–#167 修了性能，#166 修了漏行）。
@@ -107,7 +107,7 @@ struct Sent<T> { response: T, region_error: Option<errorpb::Error>, target: Opti
 | 2 | 请求超时（默认 30/60 秒） | 不检查机器是否存活 | 检查；连不上就标记，后续请求绕开它 | rs 的 `onSendFailure`；已核对 |
 | 3 | TiKV 或网络层返回 `InvalidArgument`、`ResourceExhausted` 等状态 | 立即报错给用户 | 在预算内重试 | rr:1599；已核对 |
 | 4 | leader 一直忙 | 探测一次 follower，之后只等 leader，不重新加载 region | leader 试 10 次后换其他副本，都不行就重新定位 | rs 的 `onServerIsBusy`、`isLeaderCandidate`；已核对 |
-| 5 | 读请求没有设置超时 | 告诉 TiKV 的执行时限是 0（不限） | 点查 30 秒，批量点查和扫描 60 秒，查事务状态 20 秒 | snap:590、:779；点查和批量点查已核对 |
+| 5 | 读请求没有设置超时 | 告诉 TiKV 的执行时限是 0（不限） | 点查 30 秒，批量点查和扫描 60 秒，查事务状态 20 秒 | snap:590、:779；三种读都已核对 |
 | 6 | 等完锁以后 | 发回原来的副本 | 重新定位、重新选副本 | snap:779；已核对 |
 | 7 | 批量点查遇到锁，重试时又遇到 region 变化 | 丢掉已经读到的，整段重读 | 只重读还没读到的 key | snap:590；已核对 |
 | 8 | 清理 async commit 事务的锁 | 逐个 region 扫描清理 | 按 region 分组、带 key、并发清理 | lr:1026、:1112；已核对 |
@@ -154,7 +154,7 @@ struct Sent<T> { response: T, region_error: Option<errorpb::Error>, target: Opti
 |---|---|---|
 | A | 先做向量的录制器和重放器（§6 第 1 项），再写发送器，让 `CopSender` 用它；删 `copr_sender.rs` 的循环；`handle_region_error` 的第 10 条 | §6 的向量全过；`EXPLAIN ANALYZE` 的执行信息与 Go 相同；**合并前**在真实集群上跑完 §6 第 3 项的故障测试；coprocessor 的 CPU 不变 |
 | B | 点查、批量点查：`src/transaction/snapshot_read.rs`，按 `KVSnapshot.get` 和 `batchGetKeysByRegions` 写 | 同上；点查和批量点查的 CPU 不变 |
-| C | 扫描；`Transaction::scan` 改用 `Scanner` | 同上；删掉扫描自己的循环 |
+| C | 扫描：`KVScanner` 按 `Scanner.getData` 写；`Transaction::scan` 改用它，因此逐个 region 读，不再并发 | 同上；删掉扫描自己的循环 |
 | D | 解锁的五种请求 | 混合集群的真实锁测试通过 |
 | E | 删掉 `plan.rs`、`plan_builder.rs` 里只为读服务的代码 | 写请求的测试不变 |
 
