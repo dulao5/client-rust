@@ -1505,6 +1505,58 @@ mod tests {
         );
     }
 
+    /// Requests read the groups and the RU config without a lock while others change them: no
+    /// change may be lost, and nobody may see half of one.
+    #[tokio::test]
+    async fn concurrent_changes_are_neither_lost_nor_seen_in_part() {
+        const WRITERS: u32 = 4;
+        const CHANGES: u32 = 2_000;
+        let provider = Arc::new(FakeProvider::new(None, vec![make_group("rg", 0)]));
+        let ctrl = ResourceGroupController::load_with_provider(provider)
+            .await
+            .unwrap();
+        let config = |n: u32| RequestUnitConfig {
+            read_base_cost: f64::from(n),
+            write_base_cost: f64::from(n),
+            ..Default::default()
+        };
+        ctrl.set_ru_config(config(0));
+        let priority = || ctrl.get_resource_group_cached("rg").unwrap().priority;
+        let writing = AtomicUsize::new(WRITERS as usize);
+        let start = std::sync::Barrier::new(WRITERS as usize + 3);
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    start.wait();
+                    for n in 0..CHANGES {
+                        ctrl.update_groups(|groups| {
+                            let entry = groups.get_mut("rg").unwrap();
+                            let mut group = entry.meta.as_ref().clone();
+                            group.priority += 1;
+                            entry.meta = Arc::new(group);
+                        });
+                        ctrl.set_ru_config(config(n));
+                    }
+                    writing.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut last = 0;
+                    while writing.load(Ordering::SeqCst) > 0 {
+                        let now = priority();
+                        assert!(now >= last, "{now} after {last}");
+                        last = now;
+                        let config = ctrl.ru_config();
+                        assert_eq!(config.read_base_cost, config.write_base_cost);
+                    }
+                });
+            }
+        });
+        assert_eq!(priority(), WRITERS * CHANGES);
+    }
+
     #[tokio::test]
     async fn controller_loads_hot_reloads_and_enforces_exact_case_group_lookup() {
         let provider = Arc::new(FakeProvider::new(
