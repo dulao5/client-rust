@@ -548,6 +548,16 @@ struct SendLoop {
     cfg: BatchConfig,
 }
 
+/// How often in a row [`SendLoop::fetch_more_pending`] may find the queue empty before a batch of
+/// [`ENOUGH_REQUESTS`] stops waiting. On a busy worker the other tasks run between two looks, so
+/// the time limit comes first. On an idle one nothing runs between them, and the whole wait would
+/// be spent looking.
+const MAX_EMPTY_POLLS: usize = 32;
+
+/// A batch with fewer requests waits the whole time: one more request in it saves TiKV more work
+/// than the wait costs here.
+const ENOUGH_REQUESTS: usize = 8;
+
 static INIT_BATCH_POLICY_WARN: std::sync::Once = std::sync::Once::new();
 
 struct RequestIdsDisplay<'a>(&'a [u64]);
@@ -601,6 +611,7 @@ impl SendLoop {
                         max_batch_size,
                         self.cfg.batch_wait_size,
                         self.cfg.max_batch_wait_time,
+                        false,
                     )
                     .await;
                 } else if !turbo_wait.is_zero()
@@ -609,7 +620,7 @@ impl SendLoop {
                 {
                     let wait_size = trigger
                         .preferred_batch_wait_size(avg_batch_wait_size, self.cfg.batch_wait_size);
-                    self.fetch_more_pending(max_batch_size, wait_size, turbo_wait)
+                    self.fetch_more_pending(max_batch_size, wait_size, turbo_wait, true)
                         .await;
                 }
             }
@@ -647,19 +658,23 @@ impl SendLoop {
     /// for `batch_wait_size` requests, then take what else is queued, yielding once.
     ///
     /// Waits under a millisecond (the `standard` policy waits 100 µs) poll the queue and yield
-    /// between polls: the runtime's timers have a resolution of one millisecond.
+    /// between polls: the runtime's timers have a resolution of one millisecond. With
+    /// `stop_early` and [`ENOUGH_REQUESTS`], they end after [`MAX_EMPTY_POLLS`].
     async fn fetch_more_pending(
         &mut self,
         max_batch_size: usize,
         batch_wait_size: usize,
         max_wait: Duration,
+        stop_early: bool,
     ) {
         let deadline = Instant::now() + max_wait;
         let precise = max_wait < Duration::from_millis(1);
+        let mut empty_polls = 0;
         while self.builder.len() < batch_wait_size {
             match self.rx.try_recv() {
                 Ok(e) => {
                     self.builder.push(e);
+                    empty_polls = 0;
                     continue;
                 }
                 Err(mpsc::error::TryRecvError::Disconnected) => return,
@@ -669,6 +684,13 @@ impl SendLoop {
                 break;
             }
             if precise {
+                if stop_early
+                    && empty_polls >= MAX_EMPTY_POLLS
+                    && self.builder.len() >= ENOUGH_REQUESTS
+                {
+                    break;
+                }
+                empty_polls += 1;
                 yield_once().await;
             } else {
                 match tokio::time::timeout_at(deadline.into(), self.rx.recv()).await {
@@ -1607,6 +1629,63 @@ mod tests {
             .unwrap()
             .iter()
             .all(|p| p == "/tikvpb.Tikv/BatchCommands"));
+    }
+
+    /// With enough requests, a short wait for more ends when the queue stays empty, long before
+    /// its time is up; each request that arrives starts the count again. With fewer, it goes on.
+    #[test]
+    fn a_short_wait_ends_when_the_queue_stays_empty() {
+        let (tx, rx) = mpsc::channel(8);
+        let mut send_loop = SendLoop {
+            rx,
+            clients: Arc::new([]),
+            builder: Builder::new(128),
+            index: 0,
+            load: Arc::default(),
+            metrics: Arc::new(crate::metrics::BatchMetrics::new("test")),
+            cfg: BatchConfig::default(),
+        };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // Polls until the wait ends, with a request before each poll in `arrivals`. The last
+        // poll is the second look for requests beyond the wanted number.
+        let mut polls = |stop_early, queued: usize, arrivals: &[usize]| {
+            send_loop.builder.reset();
+            for _ in 0..queued {
+                send_loop.builder.push(entry(Instant::now()).0);
+            }
+            let max_wait = Duration::from_micros(999);
+            let mut wait = Box::pin(send_loop.fetch_more_pending(128, 100, max_wait, stop_early));
+            let mut polls = 0;
+            loop {
+                if arrivals.contains(&polls) {
+                    tx.try_send(entry(Instant::now()).0).ok().unwrap();
+                }
+                polls += 1;
+                if std::future::Future::poll(wait.as_mut(), &mut cx).is_ready() {
+                    break;
+                }
+            }
+            drop(wait);
+            (polls, send_loop.builder.len())
+        };
+        // Tried again if this thread stopped for so long that the time was up first.
+        let mut check = |arrivals: &[usize], expected| {
+            let expected = (expected, ENOUGH_REQUESTS + arrivals.len());
+            let seen: Vec<_> = (0..20)
+                .map(|_| polls(true, ENOUGH_REQUESTS, arrivals))
+                .collect();
+            assert!(seen.contains(&expected), "{expected:?} not in {seen:?}");
+        };
+        check(&[], MAX_EMPTY_POLLS + 2);
+        check(&[0], MAX_EMPTY_POLLS + 2);
+        check(&[10, 30], 30 + MAX_EMPTY_POLLS + 2);
+
+        // With fewer requests, or when TiKV is overloaded, it waits the whole time.
+        for (stop_early, queued) in [(true, ENOUGH_REQUESTS - 1), (false, ENOUGH_REQUESTS)] {
+            let start = Instant::now();
+            polls(stop_early, queued, &[]);
+            assert!(start.elapsed() >= Duration::from_micros(999));
+        }
     }
 
     /// The two waits of a request share one deadline, and the error tells which one it was. A
