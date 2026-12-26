@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use rand::Rng;
 
+use super::region_request::RequestState;
 use super::replica::is_labels_match;
-use super::replica::ReplicaRead;
 use super::replica::ReplicaReadType;
 use super::replica::MAX_REPLICA_ATTEMPT;
 use super::replica::MAX_REPLICA_ATTEMPT_TIME;
@@ -133,43 +133,50 @@ impl SendSelector {
     // go: client-go locate.buildTiKVReplicas L2
     pub(super) fn new(
         region: RegionWithLeader,
-        replica_read: ReplicaRead,
-        stale_read: bool,
+        request: &RequestState,
+        match_labels: &[metapb::StoreLabel],
         is_read_req: bool,
     ) -> Self {
         let leader_id = region.leader.as_ref().map(|l| l.id);
-        let mut replicas: Vec<Replica> = region
-            .region
-            .peers
-            .iter()
-            .filter(|p| !p.is_witness || Some(p.id) == leader_id)
-            .map(|p| Replica::new(p.clone()))
-            .collect();
+        let peers = &region.region.peers;
+        let mut replicas = Vec::with_capacity(peers.len());
+        replicas.extend(
+            peers
+                .iter()
+                .filter(|p| !p.is_witness || Some(p.id) == leader_id)
+                .map(|p| Replica::new(p.clone())),
+        );
         if let Some(l) = &region.leader {
             if !replicas.iter().any(|r| r.peer.id == l.id) {
                 replicas.push(Replica::new(l.clone()));
             }
         }
-        let kind = replica_read.kind;
         let mut selector = SendSelector {
             leader: 0,
             replicas,
-            kind,
-            request_kind: kind,
-            match_labels: replica_read.match_labels,
-            is_stale_read: stale_read,
+            kind: request.kind,
+            request_kind: request.kind,
+            match_labels: match_labels.to_vec(),
+            is_stale_read: request.stale_read,
             is_read_req,
             target: None,
             attempts: 0,
             labels_loaded: false,
             region_invalidated_for_retry: false,
             pending_backoffs: Vec::new(),
-            replica_read: false,
-            stale_read,
+            replica_read: request.replica_read,
+            stale_read: request.stale_read,
             region,
         };
         selector.leader = selector.cached_leader();
         selector
+    }
+
+    /// client-go's selector changes these fields of the request itself.
+    pub(super) fn save_to(&self, request: &mut RequestState) {
+        request.kind = self.request_kind;
+        request.replica_read = self.replica_read;
+        request.stale_read = self.stale_read;
     }
 
     pub(super) fn region(&self) -> &RegionWithLeader {

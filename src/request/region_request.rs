@@ -20,13 +20,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use log::debug;
 use log::error;
 use log::warn;
 
 use super::plan::is_grpc_deadline_exceeded;
 use super::plan::is_grpc_error;
-use super::replica::ReplicaRead;
+use super::replica::ReplicaReadType;
 use super::send_selector::LeaderHint;
 use super::send_selector::SendSelector;
 use crate::backoff::Backoff;
@@ -36,11 +37,12 @@ use crate::pd::PdClient;
 use crate::proto::errorpb;
 use crate::proto::metapb;
 use crate::region::RegionVerId;
+use crate::region::RegionWithLeader;
 use crate::region::StoreId;
 use crate::region_cache::EpochNotMatchOutcome;
 use crate::stats::tikv_stats;
 use crate::store::Liveness;
-use crate::store::RegionStore;
+use crate::store::PeerStore;
 use crate::store::Request;
 use crate::store::RequestSourceState;
 use crate::store::READ_TIMEOUT_SHORT;
@@ -95,11 +97,51 @@ impl Drop for ShuttingDownInTest {
     }
 }
 
+/// The fields of client-go's `tikvrpc.Request` that a send changes. A caller that sends the same
+/// request again, to where its key is now, passes the same state again.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestState {
+    /// `ReplicaReadType`.
+    pub(crate) kind: ReplicaReadType,
+    /// `Context.replica_read`.
+    pub(crate) replica_read: bool,
+    /// `Context.stale_read`.
+    pub(crate) stale_read: bool,
+    /// `Context.is_retry_request`: once set, it stays.
+    pub(crate) is_retry: bool,
+    /// `InputRequestSource` and `ReadType`.
+    pub(crate) source: RequestSourceState,
+}
+
+impl RequestState {
+    // go: client-go tikvrpc.NewReplicaReadRequest L2
+    // go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L2
+    pub(crate) fn new(kind: ReplicaReadType, stale_read: bool) -> Self {
+        let kind = if stale_read {
+            ReplicaReadType::Mixed
+        } else {
+            kind
+        };
+        RequestState {
+            kind,
+            replica_read: !stale_read && kind != ReplicaReadType::Leader,
+            stale_read,
+            is_retry: false,
+            source: RequestSourceState::default(),
+        }
+    }
+
+    // go: client-go tikvrpc.Request.DisableStaleReadMeetLock L1
+    pub(crate) fn disable_stale_read_meet_lock(&mut self) {
+        self.stale_read = false;
+        self.kind = ReplicaReadType::Leader;
+    }
+}
+
 /// What one [`RegionRequestSender::send`] needs besides the request.
 pub(crate) struct RegionRequestOptions<'a> {
-    pub(crate) replica_read: ReplicaRead,
-    /// `EnableStaleWithMixedReplicaRead`; `replica_read` must be a mixed read then.
-    pub(crate) stale_read: bool,
+    /// Preferred replicas are on stores with these labels.
+    pub(crate) match_labels: &'a [metapb::StoreLabel],
     /// The timeout of one RPC, when the request has no deadline of its own.
     pub(crate) timeout: Duration,
     pub(crate) lock_hints: Option<&'a ReadLockHints>,
@@ -109,10 +151,9 @@ pub(crate) struct RegionRequestOptions<'a> {
 }
 
 /// The replica an attempt went to.
-#[derive(Clone, Debug)]
 pub(crate) struct SendTarget {
     pub(crate) peer: metapb::Peer,
-    pub(crate) store_addr: String,
+    pub(crate) store: PeerStore,
 }
 
 /// How a [`RegionRequestSender::send`] ended.
@@ -142,11 +183,13 @@ enum Next {
 struct Attempt<T> {
     result: Result<Box<T>>,
     /// `None`: there is no connection to the store.
-    store: Option<RegionStore>,
+    store: Option<PeerStore>,
     elapsed: Duration,
 }
 
 // go: client-go locate.RegionRequestSender L2
+/// A read of many regions has as many of these futures at once, and they are moved around before
+/// they run. So what only follows an error is in a `Box`, not in the future.
 pub(crate) struct RegionRequestSender<'a, PdC: PdClient> {
     pd_client: &'a Arc<PdC>,
     ver_id: &'a RegionVerId,
@@ -156,24 +199,34 @@ pub(crate) struct RegionRequestSender<'a, PdC: PdClient> {
     /// replica is tried at once.
     short_timeout: bool,
     send_times: u32,
-    request_source: RequestSourceState,
+    state: &'a mut RequestState,
     trace_send_seq: u64,
 }
 
 impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
     // go: client-go locate.RegionRequestSender.SendReqCtx L2
-    /// Sends `request` to region `ver_id`. The routing fields of its `Context` are overwritten.
+    /// Sends `request` to region `ver_id`. The fields of its `Context` that are in `state`, and
+    /// the routing fields, are overwritten.
+    ///
+    /// `located` is that region if the caller has just got it from the cache, which saves getting
+    /// it a second time.
     pub(crate) async fn send<T: Any + Send>(
         pd_client: &'a Arc<PdC>,
         bo: &mut Backoff,
         request: &mut dyn Request,
+        state: &'a mut RequestState,
         ver_id: &'a RegionVerId,
+        located: Option<RegionWithLeader>,
         options: RegionRequestOptions<'a>,
     ) -> Result<Sent<T>> {
-        // Like client-go's `GetCachedRegionWithRLock`: a region that was merged away is not in PD
-        // either, so there is nothing to ask PD for.
-        let Some(region) = pd_client.cached_region_for_ver_id(ver_id).await? else {
-            return Ok(Sent::NO_CANDIDATE);
+        let region = match located {
+            Some(region) => region,
+            // Like client-go's `GetCachedRegionWithRLock`: a region that was merged away is not in
+            // PD either, so there is nothing to ask PD for.
+            None => match pd_client.cached_region_for_ver_id(ver_id).await? {
+                Some(region) => region,
+                None => return Ok(Sent::NO_CANDIDATE),
+            },
         };
         let is_read_req = request.is_read_req();
         // go: client-go locate.isReadReqConfigurableTimeout L2
@@ -192,16 +245,11 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         let mut sender = RegionRequestSender {
             pd_client,
             ver_id,
-            selector: SendSelector::new(
-                region,
-                options.replica_read.clone(),
-                options.stale_read,
-                is_read_req,
-            ),
+            selector: SendSelector::new(region, state, options.match_labels, is_read_req),
             options,
             short_timeout,
             send_times: 0,
-            request_source: RequestSourceState::default(),
+            state,
             trace_send_seq,
         };
         let result = sender.run(bo, request).await;
@@ -209,6 +257,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         if sender.selector.stale_read {
             metrics::stale_read_result(sender.send_times == 1);
         }
+        sender.selector.save_to(sender.state);
         result
     }
 
@@ -221,19 +270,19 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         loop {
             let Some(peer) = self.next_target().await? else {
                 if let Some((kind, error)) = self.selector.take_any_pending_backoff() {
-                    bo.backoff(kind, error).await?;
+                    bo.backoff(kind, error).boxed().await?;
                 }
                 debug!(region:? = self.ver_id; "no replica is available, locate the region again");
                 return Ok(Sent::NO_CANDIDATE);
             };
 
-            request.set_is_retry_request(self.send_times > 0);
+            self.state.is_retry |= self.send_times > 0;
+            request.set_is_retry_request(self.state.is_retry);
             request.set_target(self.selector.region(), &peer, self.selector.replica_read);
             request.set_stale_read(self.selector.stale_read);
-            request
-                .patch_request_source(&mut self.request_source, self.selector.target_is_leader());
+            request.patch_request_source(&mut self.state.source, self.selector.target_is_leader());
             if let Some((kind, error)) = self.selector.take_pending_backoff(peer.store_id) {
-                bo.backoff(kind, error).await?;
+                bo.backoff(kind, error).boxed().await?;
             }
 
             let attempt = match self.attempt::<T>(request, &peer).await {
@@ -243,25 +292,31 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 Err(e) => return Err(e),
             };
             self.send_times += 1;
-            self.selector.record_attempted_time(attempt.elapsed);
 
             let response = match attempt.result {
                 Ok(response) => response,
                 Err(e) => {
+                    self.selector.record_attempted_time(attempt.elapsed);
                     if let Some(stats) = self.options.runtime_stats {
                         stats.record_rpc_error(&e.to_string());
                     }
                     self.on_send_fail(bo, &peer, attempt.store.as_ref(), e)
+                        .boxed()
                         .await?;
                     continue;
                 }
             };
             let store = attempt.store.expect("a response comes from a store");
-            let store_addr = store.store_address().to_owned();
 
-            let region_error = exec_details::extract_region_error(response.as_ref()).cloned();
+            let region_error =
+                exec_details::extract_region_error(response.as_ref()).map(|e| Box::new(e.clone()));
             if let Some(region_error) = region_error {
-                match self.on_region_error(bo, &peer, region_error).await? {
+                self.selector.record_attempted_time(attempt.elapsed);
+                match self
+                    .on_region_error(bo, &peer, region_error)
+                    .boxed()
+                    .await?
+                {
                     Next::Retry => continue,
                     Next::Return => {}
                 }
@@ -272,12 +327,13 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                     // It answered a read that only the leader answers.
                     self.pd_client
                         .update_leader(self.ver_id.clone(), peer.clone())
+                        .boxed()
                         .await?;
                 }
             }
             return Ok(Sent {
                 response: Some(response),
-                target: Some(SendTarget { peer, store_addr }),
+                target: Some(SendTarget { peer, store }),
             });
         }
     }
@@ -338,7 +394,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         request: &mut dyn Request,
         peer: &metapb::Peer,
     ) -> Result<Attempt<T>> {
-        let mut region = self.selector.region().clone();
+        let region = self.selector.region();
         // client-go: "Count the replica number as the RU cost factor."
         let replica_number = region
             .region
@@ -350,9 +406,8 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             })
             .count()
             .max(1);
-        region.leader = Some(peer.clone());
         let connect_start = tokio::time::Instant::now();
-        let store = match self.pd_client.clone().map_region_to_store(region).await {
+        let store = match self.pd_client.store_of_peer(region, peer).await {
             Ok(store) => store,
             Err(e) if is_grpc_error(&e) => {
                 return Ok(Attempt {
@@ -367,7 +422,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         // go: client-go locate.RegionRequestSender.getStoreToken L2
         let store_token = match self.pd_client.store_limiter() {
             Some(limiter) if peer.store_id != 0 => {
-                limiter.acquire_if_enabled(peer.store_id, store.store_address())?
+                limiter.acquire_if_enabled(peer.store_id, store.address())?
             }
             _ => None,
         };
@@ -399,14 +454,15 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         }
 
         if let Some(observer) = self.options.rpc_target_observer {
-            observer.observe(store.store_address());
+            observer.observe(store.address());
         }
         let stats = tikv_stats(request.label());
         let start = tokio::time::Instant::now();
         let (result, trace) = if self.options.rpc_trace_observer.is_some() {
             let wall_start = std::time::SystemTime::now();
             let dispatch = store.client.dispatch(request);
-            let (result, batch_receive) = exec_details::capture_batch_receive(dispatch).await;
+            let (result, batch_receive) =
+                exec_details::capture_batch_receive(dispatch).boxed().await;
             (result, Some((wall_start, batch_receive)))
         } else {
             (store.client.dispatch(request).await, None)
@@ -439,7 +495,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 send_seq: self.trace_send_seq,
                 attempt: self.send_times,
                 region_id: self.ver_id.id,
-                store_addr: store.store_address().to_owned(),
+                store_addr: store.address().to_owned(),
                 cmd_type: exec_details::cmd_type_from_label(request.label()),
                 start: wall_start,
                 duration: elapsed,
@@ -463,7 +519,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         &mut self,
         bo: &mut Backoff,
         peer: &metapb::Peer,
-        store: Option<&RegionStore>,
+        store: Option<&PeerStore>,
         error: Error,
     ) -> Result<()> {
         debug!(region:? = self.ver_id, store_id = peer.store_id, error:%; "failed to send");
@@ -482,7 +538,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 // Not canceled by us, or this future would be gone: keepalive gave up on the
                 // connection, or TiKV is going down. Following requests need a new connection.
                 warn!(store_id = peer.store_id, error:%; "receive a grpc cancel signal");
-                self.pd_client.close_connection(store).await;
+                self.pd_client.close_connection(peer.store_id, store).await;
             }
         }
         // go: client-go locate.replicaSelector.onSendFailure L2
@@ -506,14 +562,14 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         &mut self,
         bo: &mut Backoff,
         peer: &metapb::Peer,
-        e: errorpb::Error,
+        e: Box<errorpb::Error>,
     ) -> Result<Next> {
         debug!(region:? = self.ver_id, store_id = peer.store_id, error:? = e; "region error");
         metrics::region_error(&e, peer.store_id);
         if let Some(stats) = self.options.runtime_stats {
             stats.record_rpc_error(metrics::region_error_label(&e));
         }
-        let error = || Error::RegionError(Box::new(e.clone()));
+        let error = || Error::RegionError(e.clone());
 
         if let Some(not_leader) = &e.not_leader {
             self.selector.on_not_leader();

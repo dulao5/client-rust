@@ -10,7 +10,6 @@ use std::time::Duration;
 use log::debug;
 
 use super::apply_read_context;
-use super::execute_point_get;
 use super::OwnedReadContext;
 use super::Transaction;
 use super::TransactionOptions;
@@ -52,6 +51,7 @@ use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::MutationIterator;
 use crate::transaction::requests::new_scan_request as raw_new_scan_request;
 use crate::transaction::resolve_locks_with_expiry;
+use crate::transaction::snapshot_read::SnapshotRead;
 use crate::transaction::LockBackoff;
 use crate::transaction::ReadLockHints;
 use crate::BoundRange;
@@ -630,22 +630,20 @@ impl<PdC: PdClient> KVScanner<PdC> {
     // go: client-go txnsnapshot.Scanner.resolveCurrentLock L2
     async fn resolve_current_lock(&self, key: Key) -> Result<Option<Value>> {
         let encoded_key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
-        let retry_options = self.retry_options.for_read();
-        execute_point_get(
-            self.pd_client.clone(),
-            self.keyspace,
-            self.timestamp.clone(),
-            encoded_key,
-            retry_options,
-            self.lock_hints.clone(),
-            self.point_get_read_timeout,
-            self.read_context.clone(),
-            self.runtime_stats.clone(),
-            self.rpc_target_observer.clone(),
-            self.rpc_trace_observer.clone(),
-            self.source_stmt.clone(),
-        )
-        .await
+        let read = SnapshotRead {
+            rpc: self.pd_client.clone(),
+            keyspace: self.keyspace,
+            timestamp: self.timestamp.clone(),
+            retry_options: self.retry_options.for_read(),
+            hints: self.lock_hints.clone(),
+            read_timeout: self.point_get_read_timeout,
+            read_ctx: self.read_context.clone(),
+            runtime_stats: self.runtime_stats.clone(),
+            rpc_target_observer: self.rpc_target_observer.clone(),
+            rpc_trace_observer: self.rpc_trace_observer.clone(),
+            source_stmt: self.source_stmt.clone(),
+        };
+        read.get(encoded_key).await
     }
 
     // go: client-go txnsnapshot.Scanner.getData L2

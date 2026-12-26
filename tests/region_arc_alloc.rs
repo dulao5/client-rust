@@ -474,11 +474,13 @@ async fn warm_point_get_allocations_are_independent_of_region_and_store_metadata
 
     // `heavy` adds 15 extra peers (~360 B), 510 B extra region bounds, 32 store labels (64 heap
     // `String`s), and 5x128 B store strings (~5+ KB and ~70+ heap allocs if cloned once per get).
-    // Allow only minor loopback HTTP/2 buffering noise (<< 1 metadata clone across 32 gets).
+    // Allow only minor loopback HTTP/2 buffering noise (<< 1 metadata clone across 32 gets), and
+    // what a get keeps about each replica it may be sent to, which is one allocation for all.
+    const REPLICA_STATE: usize = 15 * 80;
     let extra_allocs = heavy.allocs.saturating_sub(small.allocs);
     let extra_bytes = heavy.bytes.saturating_sub(small.bytes);
     assert!(
-        extra_allocs <= ITERS && extra_bytes <= 256 * ITERS,
+        extra_allocs <= ITERS && extra_bytes <= (256 + REPLICA_STATE) * ITERS,
         "warm PointGet scaled allocations/bytes with cached Region/Store metadata: small={small:?}, heavy={heavy:?}, extra_allocs={extra_allocs}, extra_bytes={extra_bytes}"
     );
 }

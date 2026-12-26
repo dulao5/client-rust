@@ -95,7 +95,7 @@ struct Sent<T> { response: T, region_error: Option<errorpb::Error>, target: Opti
 | coprocessor | `CopSender` 保留公开接口，内部改为调用发送器 |
 | 解锁 | `getTxnStatus` lr:802、`checkSecondaries` lr:974、`resolveRegionLocks` lr:1112、`resolveLock` lr:1204、`resolvePessimisticLock` lr:1279 |
 
-快速路径（`send_first` 等）的第一次请求如果失败，把结果作为“已经发过一次”交给发送器，由它从 `onSendFail` / `onRegionError` 继续，不重复发送。
+没有单独的快速路径：第一次请求和重试走同一条代码，与 Go 相同（负责人已定，2026-12-26）。原来的 `send_first`、`execute_point_get` 等在 B 步删除。条件是点查和批量点查的 CPU 增加不超过 1%，超过才把快速路径加回来；B 步实测没有超过（§5）。
 
 ## 4. 会改变的行为
 
@@ -153,7 +153,7 @@ struct Sent<T> { response: T, region_error: Option<errorpb::Error>, target: Opti
 | 步 | 内容 | 完成条件 |
 |---|---|---|
 | A | 先做向量的录制器和重放器（§6 第 1 项），再写发送器，让 `CopSender` 用它；删 `copr_sender.rs` 的循环；`handle_region_error` 的第 10 条 | §6 的向量全过；`EXPLAIN ANALYZE` 的执行信息与 Go 相同；**合并前**在真实集群上跑完 §6 第 3 项的故障测试；coprocessor 的 CPU 不变 |
-| B | 点查、批量点查的重试 | 同上；点查和批量点查的 CPU 不变 |
+| B | 点查、批量点查：`src/transaction/snapshot_read.rs`，按 `KVSnapshot.get` 和 `batchGetKeysByRegions` 写 | 同上；点查和批量点查的 CPU 不变 |
 | C | 扫描；`Transaction::scan` 改用 `Scanner` | 同上；删掉扫描自己的循环 |
 | D | 解锁的五种请求 | 混合集群的真实锁测试通过 |
 | E | 删掉 `plan.rs`、`plan_builder.rs` 里只为读服务的代码 | 写请求的测试不变 |

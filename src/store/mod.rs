@@ -37,6 +37,7 @@ pub(crate) use self::request::patch_request_source;
 pub(crate) use self::request::with_deadline;
 pub use self::request::Request;
 pub(crate) use self::request::RequestSourceState;
+pub(crate) use self::request::READ_TIMEOUT_MEDIUM;
 pub(crate) use self::request::READ_TIMEOUT_SHORT;
 use crate::pd::PdClient;
 use crate::proto::kvrpcpb;
@@ -54,6 +55,24 @@ pub struct RegionStore {
     pub store: Option<Arc<metapb::Store>>,
     #[new(default)]
     pub store_address: String,
+}
+
+/// The store of one replica, and a connection to it.
+#[derive(Clone)]
+pub struct PeerStore {
+    pub client: Arc<dyn KvClient + Send + Sync>,
+    /// `None`: only the address is known.
+    pub store: Option<Arc<metapb::Store>>,
+    pub address: String,
+}
+
+impl PeerStore {
+    // go: client-go locate.Store.GetAddr L2
+    pub fn address(&self) -> &str {
+        self.store
+            .as_deref()
+            .map_or(self.address.as_str(), |s| s.address.as_str())
+    }
 }
 
 impl RegionStore {

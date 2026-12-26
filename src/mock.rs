@@ -6,6 +6,7 @@
 //! the system, in particular without requiring a TiKV or PD server, or RPC layer.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -158,6 +159,9 @@ pub struct MockPdClient {
     #[new(default)]
     region_for_key_hook:
         Option<Arc<dyn Fn(&Key) -> Result<RegionWithLeader> + Send + Sync + 'static>>,
+    /// The regions `region_for_key` found, as the region cache keeps them. `None`: invalidated.
+    #[new(default)]
+    located: std::sync::Mutex<HashMap<RegionVerId, Option<RegionWithLeader>>>,
     /// Optional override for `region_for_end_key`.
     #[new(default)]
     region_for_end_key_hook:
@@ -549,19 +553,35 @@ impl PdClient for MockPdClient {
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        if let Some(hook) = &self.region_for_key_hook {
-            return hook(key);
-        }
         let bytes: &[_] = key.into();
-        let region = if bytes.is_empty() || bytes < &[10][..] {
+        let region = if let Some(hook) = &self.region_for_key_hook {
+            hook(key)?
+        } else if bytes.is_empty() || bytes < &[10][..] {
             Self::region1()
         } else if bytes >= &[10][..] && bytes < &[250, 250][..] {
             Self::region2()
         } else {
             Self::region3()
         };
-
+        let mut located = self.located.lock().unwrap();
+        located.insert(region.ver_id(), Some(region.clone()));
         Ok(region)
+    }
+
+    async fn cached_region_for_ver_id(
+        &self,
+        ver_id: &RegionVerId,
+    ) -> Result<Option<RegionWithLeader>> {
+        if self.region_for_id_hook.is_none() {
+            if let Some(region) = self.located.lock().unwrap().get(ver_id) {
+                return Ok(region.clone());
+            }
+        }
+        match self.region_for_id(ver_id.id).await {
+            Ok(region) if region.ver_id() == *ver_id => Ok(Some(region)),
+            Ok(_) | Err(Error::RegionNotFoundInResponse { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     async fn region_for_end_key(&self, end_key: &Key) -> Result<RegionWithLeader> {
@@ -627,6 +647,9 @@ impl PdClient for MockPdClient {
         ver_id: crate::region::RegionVerId,
         leader: metapb::Peer,
     ) -> Result<()> {
+        if let Some(Some(region)) = self.located.lock().unwrap().get_mut(&ver_id) {
+            region.leader = Some(leader.clone());
+        }
         match &self.update_leader_hook {
             Some(hook) => hook(ver_id, leader),
             None => todo!(),
@@ -634,6 +657,9 @@ impl PdClient for MockPdClient {
     }
 
     async fn invalidate_region_cache(&self, ver_id: crate::region::RegionVerId) {
+        if let Some(region) = self.located.lock().unwrap().get_mut(&ver_id) {
+            *region = None;
+        }
         if let Some(hook) = &self.invalidate_region_hook {
             hook(ver_id);
         }

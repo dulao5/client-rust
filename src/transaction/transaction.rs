@@ -24,27 +24,18 @@ use crate::request::Collect;
 use crate::request::CollectError;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
-use crate::request::DefaultProcessor;
-use crate::request::Dispatch;
 use crate::request::EncodeKeyspace;
-use crate::request::FirstSend;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
-use crate::request::Merge;
-use crate::request::NoTarget;
 use crate::request::Plan;
 use crate::request::PlanBuilder;
-use crate::request::Process;
-use crate::request::RegionNeedsPlan;
 use crate::request::ReplicaRead;
-use crate::request::ResolveLock;
 use crate::request::RetryOptions;
-use crate::request::RetryableMultiRegion;
-use crate::request::Targetted;
 use crate::request::TruncateKeyspace;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::Buffer;
 use crate::transaction::lowering::*;
+use crate::transaction::snapshot_read::SnapshotRead;
 use crate::transaction::LostReplies;
 use crate::transaction::ReadLockHints;
 use crate::util::log::GoDuration;
@@ -240,41 +231,29 @@ impl<PdC: PdClient> Transaction<PdC> {
     pub async fn get(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
         trace!("invoking transactional get request");
         self.check_allow_operation().await?;
-        let timestamp = self.timestamp.clone();
-        let rpc = self.rpc.clone();
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
-        // One budget for this read (client-go `NewBackofferWithVars(.., getMaxBackoff, ..)`,
-        // snapshot.go:750).
-        let retry_options = self.options.retry_options.for_read();
-        let keyspace = self.keyspace;
-        let hints = self.lock_hints.clone();
-        let read_timeout = self.options.read_timeout;
-        let read_ctx = OwnedReadContext::from_options(&self.options);
-        let runtime_stats = self.runtime_stats.clone();
-        let rpc_target_observer = self.rpc_target_observer.clone();
-        let rpc_trace_observer = self.rpc_trace_observer.clone();
-        let source_stmt = self.source_stmt.clone();
-
-        // client-go `KVSnapshot.get` (txnsnapshot/snapshot.go:786): ForRead through the
-        // snapshot's `ClientHelper`.
+        let read = self.snapshot_read();
         self.buffer
-            .get_or_else(key, |key| {
-                execute_point_get(
-                    rpc,
-                    keyspace,
-                    timestamp,
-                    key,
-                    retry_options,
-                    hints,
-                    read_timeout,
-                    read_ctx,
-                    runtime_stats,
-                    rpc_target_observer,
-                    rpc_trace_observer,
-                    source_stmt,
-                )
-            })
+            .get_or_else(key, |key| async move { read.get(key).await })
             .await
+    }
+
+    /// What a point get or a batch get needs, with the budget of one read (client-go
+    /// `NewBackofferWithVars(.., getMaxBackoff, ..)`, snapshot.go:750).
+    fn snapshot_read(&self) -> SnapshotRead<PdC> {
+        SnapshotRead {
+            rpc: self.rpc.clone(),
+            keyspace: self.keyspace,
+            timestamp: self.timestamp.clone(),
+            retry_options: self.options.retry_options.for_read(),
+            hints: self.lock_hints.clone(),
+            read_timeout: self.options.read_timeout,
+            read_ctx: OwnedReadContext::from_options(&self.options),
+            runtime_stats: self.runtime_stats.clone(),
+            rpc_target_observer: self.rpc_target_observer.clone(),
+            rpc_trace_observer: self.rpc_trace_observer.clone(),
+            source_stmt: self.source_stmt.clone(),
+        }
     }
 
     /// Create a `get for update` request.
@@ -392,50 +371,17 @@ impl<PdC: PdClient> Transaction<PdC> {
     ) -> Result<impl Iterator<Item = KvPair>> {
         debug!("invoking transactional batch_get request");
         self.check_allow_operation().await?;
-        let timestamp = self.timestamp.clone();
-        let rpc = self.rpc.clone();
         let keyspace = self.keyspace;
         // go: client-go apicodec.codecV2.encodeKeys L2
         let keys = keys
             .into_iter()
             .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
-        // client-go `batchGetMaxBackoff` (snapshot.go:183); regions are forked from it.
-        let mut retry_options = self.options.retry_options.for_read();
-        let hints = self.lock_hints.clone();
-        let read_timeout = self.options.read_timeout;
-        let read_ctx = OwnedReadContext::from_options(&self.options);
-        let runtime_stats = self.runtime_stats.clone();
-        if runtime_stats.is_some() {
-            retry_options.region_backoff = retry_options
-                .region_backoff
-                .with_snapshot_runtime_stats(runtime_stats.clone());
-            retry_options.lock_backoff = retry_options
-                .lock_backoff
-                .with_snapshot_runtime_stats(runtime_stats.clone());
-        }
-        let rpc_target_observer = self.rpc_target_observer.clone();
-        let rpc_trace_observer = self.rpc_trace_observer.clone();
-        let source_stmt = self.source_stmt.clone();
-
-        // client-go `KVSnapshot.batchGetSingleRegion` (txnsnapshot/snapshot.go:591): ForRead
-        // through the snapshot's `ClientHelper`.
+        let read = self.snapshot_read();
         // go: client-go transaction.NewBufferBatchGetter L3
         self.buffer
-            .batch_get_or_else(keys, move |keys| {
-                BatchGet {
-                    rpc,
-                    keyspace,
-                    timestamp,
-                    retry_options,
-                    hints,
-                    read_timeout,
-                    read_ctx,
-                    runtime_stats,
-                    rpc_target_observer,
-                    rpc_trace_observer,
-                    source_stmt,
-                }
-                .execute(keys.collect())
+            .batch_get_or_else(keys, |keys| {
+                let keys = keys.collect();
+                async move { read.batch_get(keys).await }
             })
             .await
             .map(move |pairs| pairs.map(move |pair| pair.truncate_keyspace(keyspace)))
@@ -1646,339 +1592,6 @@ pub(super) fn apply_read_context(
         }
         if has_override_priority {
             rc.override_priority = read_ctx.override_priority;
-        }
-    }
-}
-
-type BatchGetPlan<PdC> =
-    RetryableMultiRegion<ResolveLock<Dispatch<kvrpcpb::BatchGetRequest>, PdC>, PdC>;
-
-/// A batch get of a snapshot: what every request of it needs.
-struct BatchGet<PdC: PdClient> {
-    rpc: Arc<PdC>,
-    keyspace: Keyspace,
-    timestamp: Timestamp,
-    /// For the whole read; every region gets its own copy of what is left.
-    retry_options: RetryOptions,
-    hints: ReadLockHints,
-    read_timeout: Option<Duration>,
-    read_ctx: OwnedReadContext,
-    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
-    rpc_target_observer: Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: Option<crate::RpcTraceObserver>,
-    source_stmt: Option<crate::SourceStmtInfo>,
-}
-
-impl<PdC: PdClient> BatchGet<PdC> {
-    // go: client-go txnsnapshot.KVSnapshot.batchGetKeysByRegions L2
-    async fn execute(self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
-        let keys = if self.starts_at_leader() {
-            let first = self.request(Vec::new());
-            let run_plan = |part| self.execute_in_region(part).boxed();
-            match first.send_first_batch(keys, run_plan).await {
-                Ok(pairs) => return pairs,
-                Err(keys) => keys,
-            }
-        } else {
-            keys
-        };
-        let backoff = self.retry_options.region_backoff.clone();
-        self.plan(keys.into_iter().map(Into::into).collect(), None, backoff)
-            .merge(Collect)
-            .plan()
-            .execute()
-            .await
-    }
-
-    /// Whether the first attempt can be sent without the retry plan, as for a point get.
-    fn starts_at_leader(&self) -> bool {
-        !self.read_ctx.stale_read
-            && self.read_ctx.replica_read == ReplicaRead::leader()
-            && self.read_timeout.is_none()
-            && self.rpc_trace_observer.is_none()
-    }
-
-    /// Run the retry plan for the keys in one region.
-    async fn execute_in_region(&self, part: RegionNeedsPlan) -> Result<Vec<KvPair>> {
-        // client-go's `bo.Fork()` + `Clone()` per batch; a read of one region keeps the budget
-        // itself (snapshot.go:489-503).
-        let backoff = if part.single {
-            self.retry_options.region_backoff.clone()
-        } else {
-            self.retry_options.region_backoff.fork()
-        };
-        let plan = self.plan(part.keys, part.outcome, backoff).plan();
-        Collect.merge(plan.execute_in_region(part.region).await?)
-    }
-
-    fn request(
-        &self,
-        keys: Vec<Vec<u8>>,
-    ) -> PlanBuilder<PdC, Dispatch<kvrpcpb::BatchGetRequest>, NoTarget> {
-        let mut request =
-            crate::transaction::requests::new_batch_get_request(keys, self.timestamp.version());
-        apply_read_context(&self.read_ctx, &mut request.context);
-        PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
-            .read_lock_hints(self.hints.clone())
-            .snapshot_runtime_stats(self.runtime_stats.clone())
-            .rpc_target_observer(self.rpc_target_observer.clone())
-            .source_stmt(self.source_stmt.clone())
-    }
-
-    // go: client-go txnsnapshot.KVSnapshot.batchGetSingleRegion L2
-    fn plan(
-        &self,
-        keys: Vec<Vec<u8>>,
-        first_outcome: Option<Result<kvrpcpb::BatchGetResponse>>,
-        region_backoff: Backoff,
-    ) -> PlanBuilder<PdC, BatchGetPlan<PdC>, Targetted> {
-        self.request(keys)
-            .first_outcome(first_outcome)
-            // `tikv_client_read_timeout`, per region (snapshot.go:631).
-            .read_timeout(self.read_timeout, true)
-            .replica_read(self.read_ctx.replica_read.clone())
-            // Per region, as client-go's `isStaleness` in `batchGetSingleRegion`.
-            .stale_read(self.read_ctx.stale_read, true)
-            .rpc_trace_observer(self.rpc_trace_observer.clone())
-            // `NewClientHelper(.., resolveLite = false)` (snapshot.go:591).
-            .resolve_lock_for_read(
-                self.timestamp.clone(),
-                self.retry_options.lock_backoff.clone(),
-                self.keyspace,
-                self.hints.clone(),
-                false,
-            )
-            .lock_region_backoff(region_backoff.clone())
-            .retry_multi_region(region_backoff)
-    }
-}
-
-/// The first attempt of a point get, sent without the retry plan when it goes to the leader and
-/// nothing about it needs the plan (see [`PlanBuilder::send_first`]).
-#[allow(clippy::too_many_arguments)]
-async fn first_point_get<PdC: PdClient>(
-    rpc: &Arc<PdC>,
-    keyspace: Keyspace,
-    key: &Key,
-    timestamp: &Timestamp,
-    hints: &ReadLockHints,
-    read_timeout: Option<Duration>,
-    read_ctx: &OwnedReadContext,
-    runtime_stats: &Option<Arc<crate::SnapshotRuntimeStats>>,
-    rpc_target_observer: &Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: &Option<crate::RpcTraceObserver>,
-    source_stmt: &Option<crate::SourceStmtInfo>,
-) -> FirstSend {
-    if read_ctx.stale_read
-        || read_ctx.replica_read != ReplicaRead::leader()
-        || read_timeout.is_some()
-        || rpc_trace_observer.is_some()
-    {
-        return FirstSend::NotSent;
-    }
-    let mut request = new_get_request(key.clone(), timestamp.clone());
-    apply_read_context(read_ctx, &mut request.context);
-    PlanBuilder::new(rpc.clone(), keyspace, request)
-        .read_lock_hints(hints.clone())
-        .snapshot_runtime_stats(runtime_stats.clone())
-        .rpc_target_observer(rpc_target_observer.clone())
-        .source_stmt(source_stmt.clone())
-        .send_first(key)
-        .await
-}
-
-// go: client-go txnsnapshot.KVSnapshot.get L2
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_point_get<PdC: PdClient>(
-    rpc: Arc<PdC>,
-    keyspace: Keyspace,
-    timestamp: Timestamp,
-    key: Key,
-    retry_options: RetryOptions,
-    hints: ReadLockHints,
-    read_timeout: Option<Duration>,
-    read_ctx: OwnedReadContext,
-    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
-    rpc_target_observer: Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: Option<crate::RpcTraceObserver>,
-    source_stmt: Option<crate::SourceStmtInfo>,
-) -> Result<Option<Value>> {
-    if timestamp.version() == u64::MAX {
-        return get_at_max_ts(
-            rpc,
-            keyspace,
-            key,
-            retry_options,
-            hints,
-            read_timeout,
-            read_ctx,
-            runtime_stats,
-            rpc_target_observer,
-            rpc_trace_observer,
-            source_stmt,
-        )
-        .await;
-    }
-    let region_backoff = retry_options
-        .region_backoff
-        .with_snapshot_runtime_stats(runtime_stats.clone());
-    let lock_backoff = retry_options
-        .lock_backoff
-        .with_snapshot_runtime_stats(runtime_stats.clone());
-    let first = first_point_get(
-        &rpc,
-        keyspace,
-        &key,
-        &timestamp,
-        &hints,
-        read_timeout,
-        &read_ctx,
-        &runtime_stats,
-        &rpc_target_observer,
-        &rpc_trace_observer,
-        &source_stmt,
-    )
-    .await;
-    let (region, first_outcome) = match first {
-        FirstSend::Clean(response) => return DefaultProcessor.process(Ok(response)),
-        FirstSend::NeedsPlan(region, outcome) => (Some(region), Some(outcome)),
-        FirstSend::NotSent => (None, None),
-    };
-    let mut request = new_get_request(key.clone(), timestamp.clone());
-    apply_read_context(&read_ctx, &mut request.context);
-    let plan = PlanBuilder::new(rpc, keyspace, request)
-        .first_outcome(first_outcome)
-        .read_lock_hints(hints.clone())
-        // `tikv_client_read_timeout` (snapshot.go:845).
-        .read_timeout(read_timeout, false)
-        .replica_read(read_ctx.replica_read)
-        .stale_read(read_ctx.stale_read, false)
-        .snapshot_runtime_stats(runtime_stats)
-        .rpc_target_observer(rpc_target_observer)
-        .rpc_trace_observer(rpc_trace_observer)
-        .source_stmt(source_stmt)
-        // `NewClientHelper(.., resolveLite = true)` (snapshot.go:786).
-        .resolve_lock_for_read(timestamp, lock_backoff, keyspace, hints, true)
-        // client-go: the snapshot's own `Backoffer` (getMaxBackoff 20 s,
-        // snapshot.go:698, used at :750), for the read and its lock
-        // resolution alike, not a fixed budget (tidb-rs
-        // `client-go-parity.md` P0-1).
-        .lock_region_backoff(region_backoff.clone())
-        .retry_multi_region(region_backoff)
-        .plan();
-    DefaultProcessor.process(plan.execute_single_key(&key, region).await)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn get_at_max_ts<PdC: PdClient>(
-    rpc: Arc<PdC>,
-    keyspace: Keyspace,
-    key: Key,
-    retry_options: RetryOptions,
-    hints: ReadLockHints,
-    read_timeout: Option<Duration>,
-    mut read_ctx: OwnedReadContext,
-    runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
-    rpc_target_observer: Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: Option<crate::RpcTraceObserver>,
-    source_stmt: Option<crate::SourceStmtInfo>,
-) -> Result<Option<Value>> {
-    let region_backoff = retry_options
-        .region_backoff
-        .with_snapshot_runtime_stats(runtime_stats.clone());
-    let mut lock_backoff = crate::transaction::LockBackoff::new(
-        retry_options
-            .lock_backoff
-            .with_snapshot_runtime_stats(runtime_stats.clone()),
-    );
-    let mut first_lock: Option<u64> = None;
-    let mut resolving_guard: Option<crate::transaction::ResolvingLocksGuard<PdC>> = None;
-    // client-go uses `tikv_client_read_timeout` for the first attempt of the whole get only
-    // (`useConfigurableKVTimeout`, snapshot.go:845), not again after a lock.
-    let mut read_timeout = read_timeout;
-    if read_ctx.priority.is_none() {
-        read_ctx.priority = Some(kvrpcpb::CommandPri::High);
-    }
-    loop {
-        // go: client-go txnsnapshot.KVSnapshot.get beforeSendPointGet L1
-        fail_point!("before-send-point-get");
-        let first = first_point_get(
-            &rpc,
-            keyspace,
-            &key,
-            &Timestamp::from_version(u64::MAX),
-            &hints,
-            read_timeout,
-            &read_ctx,
-            &runtime_stats,
-            &rpc_target_observer,
-            &rpc_trace_observer,
-            &source_stmt,
-        )
-        .await;
-        let (region, first_outcome) = match first {
-            FirstSend::Clean(response) => return DefaultProcessor.process(Ok(response)),
-            FirstSend::NeedsPlan(region, outcome) => (Some(region), Some(outcome)),
-            FirstSend::NotSent => (None, None),
-        };
-        let mut request = new_get_request(key.clone(), Timestamp::from_version(u64::MAX));
-        apply_read_context(&read_ctx, &mut request.context);
-        // A lock fails the plan at once (no lock backoff): it is handled below.
-        let plan = PlanBuilder::new(rpc.clone(), keyspace, request)
-            .first_outcome(first_outcome)
-            .read_lock_hints(hints.clone())
-            .read_timeout(read_timeout.take(), false)
-            .replica_read(read_ctx.replica_read.clone())
-            .snapshot_runtime_stats(runtime_stats.clone())
-            .rpc_target_observer(rpc_target_observer.clone())
-            .rpc_trace_observer(rpc_trace_observer.clone())
-            .source_stmt(source_stmt.clone())
-            .resolve_lock(
-                Timestamp::from_version(u64::MAX),
-                Backoff::no_backoff(),
-                keyspace,
-            )
-            // The caller's budget, as for `get` (P0-1).
-            .retry_multi_region(region_backoff.clone())
-            .plan();
-        let mut locks = match plan.execute_single_key(&key, region).await {
-            Err(Error::ResolveLockError(locks)) if !locks.is_empty() => locks,
-            other => return DefaultProcessor.process(other),
-        };
-        let lock = locks.swap_remove(0);
-        match first_lock {
-            Some(first) if first != lock.lock_version => {
-                hints.put_resolved([lock.lock_version]);
-                continue;
-            }
-            _ => first_lock = Some(lock.lock_version),
-        }
-        resolving_guard
-            .get_or_insert_with(|| crate::transaction::ResolvingLocksGuard::new(rpc.clone()))
-            .record_or_update(u64::MAX, std::slice::from_ref(&lock), keyspace);
-        let outcome = {
-            let _rl_guard =
-                crate::util::exec_details::ResolveLockStatsGuard::start(runtime_stats.clone());
-            crate::transaction::lock::resolve_locks_for_read(
-                vec![lock],
-                Timestamp::from_version(u64::MAX),
-                rpc.clone(),
-                keyspace,
-                // `KVSnapshot.get`'s helper resolves lite (snapshot.go:786).
-                true,
-                region_backoff.clone(),
-                rpc_target_observer.clone(),
-                rpc_trace_observer.clone(),
-                source_stmt.clone(),
-            )
-            .await?
-        };
-        hints.record(u64::MAX, &outcome);
-        if !outcome.live.is_empty() {
-            // `bo.BackoffWithMaxSleepTxnLockFast(msBeforeExpired)` (snapshot.go:927).
-            lock_backoff
-                .wait_or_exhausted(outcome.ms_before_expired, rpc.clone(), outcome.live)
-                .await?;
         }
     }
 }
@@ -3964,7 +3577,7 @@ mod tests {
         txn.rollback().await.unwrap();
     }
 
-    /// What the first attempt of a point get meets, for the comparison below.
+    /// What the first attempt of a point get meets.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum FirstAttempt {
         Value,
@@ -3980,12 +3593,7 @@ mod tests {
 
     /// Run a point get whose first attempt meets `first`; everything after it succeeds. Returns
     /// the result and, in order, every request sent (kind, store) and every cache update.
-    /// `through_plan`: a trace observer makes the first attempt go through the retry plan.
-    async fn point_get_events(
-        first: FirstAttempt,
-        read_ts: u64,
-        through_plan: bool,
-    ) -> (String, Vec<String>) {
+    async fn point_get_events(first: FirstAttempt, read_ts: u64) -> (String, Vec<String>) {
         use crate::mock::MockPdClient as Pd;
 
         let events = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4120,17 +3728,12 @@ mod tests {
             wide_region_budget().read_only(),
             Keyspace::Disable,
         );
-        if through_plan {
-            txn.set_rpc_trace_observer(Some(crate::RpcTraceObserver::new(|_| {})));
-        }
         let result = format!("{:?}", txn.get(b"k".to_vec()).await);
         let events = events.lock().unwrap().clone();
         (result, events)
     }
 
-    /// The first attempt of a point get is sent without the retry plan. Whatever it meets, the
-    /// result, the requests that TiKV sees, their order and the updates of the region cache are
-    /// those of a read whose first attempt goes through the plan.
+    /// Whatever the first attempt of a read meets, the read goes on as it should.
     #[rstest::rstest]
     #[case(FirstAttempt::Value, 1)]
     #[case(FirstAttempt::NotFound, 1)]
@@ -4142,26 +3745,37 @@ mod tests {
     #[case(FirstAttempt::NoRegion, 1)]
     #[case(FirstAttempt::NoStore, 1)]
     #[tokio::test(start_paused = true)]
-    async fn test_first_point_get_attempt_equals_the_plans(
+    async fn test_point_get_after_its_first_attempt(
         #[case] first: FirstAttempt,
         #[case] gets: usize,
         #[values(100, u64::MAX)] read_ts: u64,
     ) {
-        let direct = point_get_events(first, read_ts, false).await;
-        let mut plan = point_get_events(first, read_ts, true).await;
-        if first == FirstAttempt::NoStore {
-            // Nothing was sent, so the plan starts from the beginning: a store that is found the
-            // second time does not cost the cached region.
-            assert_eq!(plan.1.remove(0), "invalidate");
+        let (result, events) = point_get_events(first, read_ts).await;
+        match first {
+            FirstAttempt::KeyError => {
+                assert!(result.starts_with("Err(MultipleKeyErrors("), "{result}")
+            }
+            FirstAttempt::NotFound => assert_eq!(result, "Ok(None)"),
+            _ => assert_eq!(result, "Ok(Some([118]))"),
         }
-        assert_eq!(direct, plan);
-        let sent = direct.1.iter().filter(|e| e.starts_with("get")).count();
-        assert_eq!(sent, gets, "{:?}", direct.1);
+        check_events(first, gets, &events);
+    }
+
+    /// `gets`: how often a read was sent.
+    fn check_events(first: FirstAttempt, gets: usize, events: &[String]) {
+        let count = |prefix| events.iter().filter(|e| e.starts_with(prefix)).count();
+        assert_eq!(count("get"), gets, "{events:?}");
+        // `NotLeader` names a peer the cached region does not have.
+        let out_of_date = [FirstAttempt::RegionError, FirstAttempt::NotLeader].contains(&first);
+        assert_eq!(count("invalidate"), usize::from(out_of_date), "{events:?}");
+        let locked = first == FirstAttempt::Lock;
+        assert_eq!(count("check txn"), usize::from(locked), "{events:?}");
+        assert_eq!(count("new leader"), 0, "{events:?}");
     }
 
     /// Like [`point_get_events`], for a batch get of two keys in one region, which answers,
     /// and `k` and `l` in another one, whose first attempt meets `first`. The pairs are sorted.
-    async fn batch_get_events(first: FirstAttempt, through_plan: bool) -> (String, Vec<String>) {
+    async fn batch_get_events(first: FirstAttempt) -> (String, Vec<String>) {
         use crate::mock::MockPdClient as Pd;
 
         fn pair(key: &[u8]) -> kvrpcpb::KvPair {
@@ -4329,9 +3943,6 @@ mod tests {
             wide_region_budget().read_only(),
             Keyspace::Disable,
         );
-        if through_plan {
-            txn.set_rpc_trace_observer(Some(crate::RpcTraceObserver::new(|_| {})));
-        }
         let keys = [b"l", b"\x01", b"k", b"\x02"].map(|key| key.to_vec());
         let result = txn.batch_get(keys).await.map(|pairs| {
             let mut pairs: Vec<crate::KvPair> = pairs.collect();
@@ -4343,7 +3954,7 @@ mod tests {
         (result, events)
     }
 
-    /// As [`test_first_point_get_attempt_equals_the_plans`], for the regions of a batch get.
+    /// As [`test_point_get_after_its_first_attempt`], for the regions of a batch get.
     #[rstest::rstest]
     #[case(FirstAttempt::Value, 2)]
     #[case(FirstAttempt::NotFound, 2)]
@@ -4355,22 +3966,19 @@ mod tests {
     #[case(FirstAttempt::NoRegion, 2)]
     #[case(FirstAttempt::NoStore, 2)]
     #[tokio::test(start_paused = true)]
-    async fn test_first_batch_get_attempt_equals_the_plans(
+    async fn test_batch_get_after_its_first_attempt(
         #[case] first: FirstAttempt,
         #[case] gets: usize,
     ) {
-        let direct = batch_get_events(first, false).await;
-        let mut plan = batch_get_events(first, true).await;
-        if first == FirstAttempt::NoStore {
-            // As for a point get: a store that is found the second time does not cost the
-            // cached region.
-            let invalidate = plan.1.iter().position(|e| e == "invalidate").unwrap();
-            plan.1.remove(invalidate);
+        let (result, events) = batch_get_events(first).await;
+        match first {
+            FirstAttempt::KeyError => {
+                assert!(result.starts_with("Err(MultipleKeyErrors("), "{result}")
+            }
+            FirstAttempt::NotFound => assert_eq!(result.matches("KvPair").count(), 2),
+            _ => assert_eq!(result.matches("KvPair").count(), 4),
         }
-        assert_eq!(direct, plan);
-        assert_eq!(direct.0.starts_with("Err"), first == FirstAttempt::KeyError);
-        let sent = direct.1.iter().filter(|e| e.starts_with("get")).count();
-        assert_eq!(sent, gets, "{:?}", direct.1);
+        check_events(first, gets, &events);
     }
 
     /// A region of a batch get that needs a retry does not wait for the other regions: here
@@ -4881,13 +4489,13 @@ mod tests {
             Keyspace::Disable,
         );
         assert_eq!(txn.get(b"k".to_vec()).await.unwrap(), Some(b"v".to_vec()));
-        assert_eq!(*deadlines.lock().unwrap(), [100, 0]);
+        assert_eq!(*deadlines.lock().unwrap(), [100, 30_000]);
         txn.rollback().await.unwrap();
     }
 
-    /// P0-2: a BatchGet's first attempt to *each region* carries the read timeout, also after
-    /// a region error re-splits the keys (client-go `batchGetSingleRegion`,
-    /// txnsnapshot/snapshot.go:631).
+    /// The first request of a batch get to each region carries the read timeout. The next one to
+    /// that region, after a region error, has the default timeout (client-go
+    /// `batchGetSingleRegion`, txnsnapshot/snapshot.go:631).
     #[tokio::test]
     async fn test_read_timeout_applies_per_region_of_a_batch_get() {
         let deadlines = Arc::new(Mutex::new(Vec::new()));
@@ -4942,7 +4550,7 @@ mod tests {
             deadlines,
             [
                 (vec![vec![5u8]], 100),
-                (vec![vec![5u8]], 100),
+                (vec![vec![5u8]], 60_000),
                 (vec![vec![20u8]], 100)
             ]
         );
@@ -4964,8 +4572,8 @@ mod tests {
     /// timeout (`onReadReqConfigurableTimeout`, region_request.go:1941-1946), not after a
     /// 2-10 s serverBusy backoff; without a read timeout the backoff stays.
     #[rstest::rstest]
-    #[case::with_read_timeout(Some(Duration::from_millis(100)), vec![100, 0], false)]
-    #[case::without(None, vec![0, 0], true)]
+    #[case::with_read_timeout(Some(Duration::from_millis(100)), vec![100, 30_000], false)]
+    #[case::without(None, vec![30_000, 30_000], true)]
     #[tokio::test(start_paused = true)]
     async fn test_deadline_exceeded_after_read_timeout_retries_at_once(
         #[case] read_timeout: Option<Duration>,
@@ -8874,6 +8482,21 @@ mod tests {
         let store_seq_hook = Arc::clone(&store_seq);
         let pd = Arc::new(
             MockPdClient::new(client)
+                .with_region_for_key_hook(|key| {
+                    if !MockPdClient::region1().contains(key) {
+                        return Ok(MockPdClient::region2());
+                    }
+                    let region = MockPdClient::region1();
+                    let mut proto = (*region.region).clone();
+                    proto.peers = [(0, 41), (2, 2)]
+                        .map(|(id, store_id)| metapb::Peer {
+                            id,
+                            store_id,
+                            ..Default::default()
+                        })
+                        .to_vec();
+                    Ok(crate::region::RegionWithLeader::new(proto, region.leader))
+                })
                 .with_update_leader_hook(|_, _| Ok(()))
                 .with_map_region_to_store_hook(move |region| {
                     let id = region.id();
