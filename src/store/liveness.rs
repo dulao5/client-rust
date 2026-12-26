@@ -17,6 +17,9 @@
 //! one store share a single probe (client-go's `livenessSf` singleflight).
 
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::ops::DerefMut;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -83,11 +86,7 @@ impl LivenessChecker {
         let Some(inner) = self.0.upgrade() else {
             return Liveness::Reachable;
         };
-        let state = inner
-            .lock()
-            .get(&store_id)
-            .map_or(Liveness::Reachable, |entry| entry.state);
-        state
+        inner.state(store_id)
     }
 }
 
@@ -100,6 +99,37 @@ struct Inner {
     next_generation: AtomicU64,
     /// Only stores that are not reachable or have a probe in flight have an entry.
     stores: Mutex<HashMap<StoreId, Entry>>,
+    /// Whether `stores` had an entry when its lock was last released. Every request asks for the
+    /// state of a store, and nearly always there is no entry at all.
+    has_stores: AtomicBool,
+}
+
+/// The lock of [`Inner::stores`]; keeps [`Inner::has_stores`] up to date.
+struct StoresGuard<'a> {
+    stores: MutexGuard<'a, HashMap<StoreId, Entry>>,
+    has_stores: &'a AtomicBool,
+}
+
+impl Deref for StoresGuard<'_> {
+    type Target = HashMap<StoreId, Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stores
+    }
+}
+
+impl DerefMut for StoresGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.stores
+    }
+}
+
+impl Drop for StoresGuard<'_> {
+    fn drop(&mut self) {
+        // Still under the lock, so in the order of the changes.
+        self.has_stores
+            .store(!self.stores.is_empty(), Ordering::Release);
+    }
 }
 
 struct Entry {
@@ -165,6 +195,7 @@ impl StoreLiveness {
                 shutdown_tx,
                 next_generation: AtomicU64::new(0),
                 stores: Mutex::new(HashMap::new()),
+                has_stores: AtomicBool::new(false),
             }),
         }
     }
@@ -199,10 +230,7 @@ impl StoreLiveness {
     /// The cached state of a store (client-go `getLivenessState`): reachable unless a check
     /// found otherwise and the health-check loop has not seen it come back yet.
     pub fn get(&self, store_id: StoreId) -> Liveness {
-        self.inner
-            .lock()
-            .get(&store_id)
-            .map_or(Liveness::Reachable, |entry| entry.state)
+        self.inner.state(store_id)
     }
 
     // go: client-go locate.Store.requestLivenessAndStartHealthCheckLoopIfNeeded L2
@@ -269,8 +297,20 @@ impl StoreLiveness {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, HashMap<StoreId, Entry>> {
-        self.stores.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> StoresGuard<'_> {
+        StoresGuard {
+            stores: self.stores.lock().unwrap_or_else(|e| e.into_inner()),
+            has_stores: &self.has_stores,
+        }
+    }
+
+    fn state(&self, store_id: StoreId) -> Liveness {
+        if !self.has_stores.load(Ordering::Acquire) {
+            return Liveness::Reachable;
+        }
+        self.lock()
+            .get(&store_id)
+            .map_or(Liveness::Reachable, |entry| entry.state)
     }
 
     // go: client-go locate.requestLiveness L2
