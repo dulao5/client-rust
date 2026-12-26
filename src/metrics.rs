@@ -42,7 +42,7 @@ use prometheus::Opts;
 use crate::proto::errorpb;
 use crate::proto::kvrpcpb;
 
-const ENABLED: bool = cfg!(feature = "client-go-metrics");
+pub(crate) const ENABLED: bool = cfg!(feature = "client-go-metrics");
 
 fn histogram_vec(
     ns: &str,
@@ -283,28 +283,25 @@ impl SourceSummary {
     // go: client-go client.storeMetrics.updateRPCMetrics L3
     fn observe(&self, store_id: u64, source: &str, cmd: CmdType, stale: bool, seconds: f64) {
         let internal = is_internal_request(source);
-        let found = self
-            .children
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&store_id)
-            .and_then(|by_source| by_source.get(source))
-            .cloned();
-        let children = match found {
-            Some(c) => c,
-            None => self
-                .children
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
+        let observe = |children: &SourceChildren| {
+            children[Self::slot(cmd, stale, internal)]
+                .get_or_init(|| SummaryChild::new(cmd, stale, internal))
+                .observe(seconds);
+        };
+        {
+            let children = self.children.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(children) = children.get(&store_id).and_then(|by| by.get(source)) {
+                return observe(children);
+            }
+        }
+        let mut children = self.children.write().unwrap_or_else(|e| e.into_inner());
+        observe(
+            children
                 .entry(store_id)
                 .or_default()
                 .entry(source.to_owned())
-                .or_insert_with(Self::new_source_children)
-                .clone(),
-        };
-        children[Self::slot(cmd, stale, internal)]
-            .get_or_init(|| SummaryChild::new(cmd, stale, internal))
-            .observe(seconds);
+                .or_insert_with(Self::new_source_children),
+        );
     }
 }
 

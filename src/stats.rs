@@ -12,6 +12,19 @@ use prometheus::IntCounterVec;
 
 use crate::Result;
 
+/// The statistics of one request; `None` with the feature `client-go-metrics`, whose
+/// `tidb_tikvclient_request_seconds` counts and times the requests to TiKV already.
+pub struct TikvStats(Option<RequestStats>);
+
+impl TikvStats {
+    pub fn done<R>(&self, r: Result<R>) -> Result<R> {
+        match &self.0 {
+            Some(stats) => stats.done(r),
+            None => r,
+        }
+    }
+}
+
 pub struct RequestStats {
     start: Instant,
     cmd: &'static str,
@@ -53,14 +66,16 @@ impl RequestStats {
     }
 }
 
-pub fn tikv_stats(cmd: &'static str) -> RequestStats {
-    RequestStats::new(
-        cmd,
-        &TIKV_REQUEST_DURATION_HISTOGRAM_VEC,
-        &TIKV_REQUEST_COUNTER_VEC,
-        &TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC,
-        &TIKV_FAILED_REQUEST_COUNTER_VEC,
-    )
+pub fn tikv_stats(cmd: &'static str) -> TikvStats {
+    TikvStats((!crate::metrics::ENABLED).then(|| {
+        RequestStats::new(
+            cmd,
+            &TIKV_REQUEST_DURATION_HISTOGRAM_VEC,
+            &TIKV_REQUEST_COUNTER_VEC,
+            &TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC,
+            &TIKV_FAILED_REQUEST_COUNTER_VEC,
+        )
+    }))
 }
 
 pub fn pd_stats(cmd: &'static str) -> RequestStats {

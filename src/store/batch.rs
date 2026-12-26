@@ -210,6 +210,11 @@ impl Default for BatchConfig {
 // ---------------------------------------------------------------------------------------------
 // The caller's side.
 
+/// How many full batches can wait for the send loop. client-go has room for one
+/// (`batchCommandsCh`); batch gets over many regions often fill that, and here a sender that
+/// has to wait costs two more wake-ups between threads.
+const QUEUED_BATCHES: usize = 8;
+
 /// Result delivered to a waiting `BatchCommands` caller: the command response together with the
 /// enclosing `BatchCommandsResponse`'s total `responses.len()`.
 type BatchSendResult = Result<(BatchRespCmd, usize), Status>;
@@ -245,7 +250,7 @@ impl BatchConn {
     pub(crate) fn start(target: &str, clients: &[BatchGrpc], cfg: BatchConfig) -> Self {
         let (closed_tx, closed_rx) = watch::channel(());
         let max_batch_size = cfg.max_batch_size.max(1);
-        let (tx, rx) = mpsc::channel(max_batch_size);
+        let (tx, rx) = mpsc::channel(max_batch_size * QUEUED_BATCHES);
         let load = Arc::new(AtomicU64::new(0));
         let metrics = Arc::new(crate::metrics::BatchMetrics::new(target));
         let clients: Arc<[Arc<BatchCommandsClient>]> = clients
@@ -294,15 +299,28 @@ impl BatchConn {
         let deadline = tokio::time::Instant::from_std(start + timeout);
         let (res, rx) = oneshot::channel();
         let entry = Entry { cmd, res, start };
-        match tokio::time::timeout_at(deadline, self.tx.send(entry)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(Status::unavailable("batchConn closed")),
-            Err(_) => return Err(Status::deadline_exceeded("wait sendLoop")),
+        // One timer for both waits, as in client-go.
+        let expired = tokio::time::sleep_until(deadline);
+        tokio::pin!(expired);
+        // Usually there is room, and nothing to wait for.
+        let closed = match self.tx.try_send(entry) {
+            Ok(()) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => true,
+            Err(mpsc::error::TrySendError::Full(entry)) => tokio::select! {
+                biased;
+                sent = self.tx.send(entry) => sent.is_err(),
+                () = &mut expired => return Err(Status::deadline_exceeded("wait sendLoop")),
+            },
+        };
+        if closed {
+            return Err(Status::unavailable("batchConn closed"));
         }
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Status::unavailable("batchConn closed")),
-            Err(_) => Err(Status::deadline_exceeded(format!(
+        tokio::select! {
+            biased;
+            result = rx => {
+                result.unwrap_or_else(|_| Err(Status::unavailable("batchConn closed")))
+            }
+            () = &mut expired => Err(Status::deadline_exceeded(format!(
                 "wait recvLoop timeout, timeout:{timeout:?}"
             ))),
         }
@@ -1537,6 +1555,56 @@ mod tests {
             .unwrap()
             .iter()
             .all(|p| p == "/tikvpb.Tikv/BatchCommands"));
+    }
+
+    /// The two waits of a request share one deadline, and the error tells which one it was. A
+    /// connection that is closed fails a request in either of them.
+    #[tokio::test]
+    async fn a_request_waits_for_the_queue_and_for_its_answer_until_one_deadline() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let conn = BatchConn {
+            tx,
+            _closed: watch::channel(()).0,
+        };
+        let conn = Arc::new(conn);
+        let send = |ms| {
+            let conn = conn.clone();
+            let cmd = kvrpcpb::GetRequest::default()
+                .encoded_batch_cmd(Duration::ZERO)
+                .unwrap()
+                .0;
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now();
+                let timeout = Duration::from_millis(ms);
+                let err = conn.send_with_batch_len(cmd, timeout).await.err().unwrap();
+                (err, start.elapsed().as_millis() as u64)
+            })
+        };
+
+        // Nobody takes requests: the first one is in the queue, the second one waits for room.
+        let (first, second) = (send(50), send(70));
+        let (err, ms) = first.await.unwrap();
+        assert!(err.message().contains("wait recvLoop timeout"), "{err}");
+        assert!(ms >= 50, "{ms}");
+        let (err, ms) = second.await.unwrap();
+        assert_eq!(err.message(), "wait sendLoop");
+        assert!(ms >= 70, "{ms}");
+
+        // Waits 500 ms for room, then only the rest of its time for the answer.
+        let late = send(1000);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _taken = (rx.recv().await.unwrap(), rx.recv().await.unwrap());
+        let (err, ms) = late.await.unwrap();
+        assert!(err.message().contains("wait recvLoop timeout"), "{err}");
+        assert!((1000..1450).contains(&ms), "{ms}");
+
+        let (queued, waiting) = (send(10_000), send(10_000));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(rx);
+        for request in [queued, waiting, send(10_000)] {
+            let (err, _) = request.await.unwrap();
+            assert_eq!(err.message(), "batchConn closed");
+        }
     }
 
     /// A request without an answer fails at its deadline (client-go "wait recvLoop timeout"),
