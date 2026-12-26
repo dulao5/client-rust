@@ -623,7 +623,8 @@ impl ResourceGroupProvider for WeakPdProvider {
 
 #[derive(Clone, Debug)]
 struct CachedGroup {
-    meta: resource_manager::ResourceGroup,
+    /// Shared: every request looks at it.
+    meta: Arc<resource_manager::ResourceGroup>,
     tombstone: bool,
 }
 
@@ -708,7 +709,7 @@ impl ResourceGroupController {
                         groups.insert(
                             group.name.clone(),
                             CachedGroup {
-                                meta: group,
+                                meta: Arc::new(group),
                                 tombstone: false,
                             },
                         );
@@ -785,7 +786,7 @@ impl ResourceGroupController {
         guard
             .get(name)
             .filter(|entry| !entry.tombstone)
-            .map(|entry| entry.meta.clone())
+            .map(|entry| entry.meta.as_ref().clone())
     }
 
     /// Looks up a resource group by exact (case-sensitive) name, fetching from PD
@@ -825,7 +826,7 @@ impl ResourceGroupController {
 
         let mut guard = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(name.to_owned()).or_insert_with(|| CachedGroup {
-            meta: group.clone(),
+            meta: Arc::new(group),
             tombstone: false,
         });
         Ok(entry.clone())
@@ -838,7 +839,7 @@ impl ResourceGroupController {
     ) -> Result<resource_manager::ResourceGroup> {
         self.try_get_resource_group_entry(name, use_tombstone)
             .await
-            .map(|e| e.meta)
+            .map(|e| e.meta.as_ref().clone())
     }
 
     async fn check_background_settings(
@@ -1139,7 +1140,7 @@ impl ResourceGroupController {
                     guard.insert(
                         group.name.clone(),
                         CachedGroup {
-                            meta: group,
+                            meta: Arc::new(group),
                             tombstone: false,
                         },
                     );
