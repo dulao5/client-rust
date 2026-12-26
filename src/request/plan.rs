@@ -1483,14 +1483,15 @@ where
             ));
         }
 
-        // Several shards run at the same time in both cases below. The first attempt runs them
-        // on this task: a shard mostly waits for its response, and a task per shard (its
-        // creation, its wake-ups on other threads, its part of a join set) cost more than the
-        // work it did. The responses of one store arrive together, so one wake-up of this task
-        // often serves many shards.
+        // Several shards run at the same time in both cases below. The first attempt of a batch
+        // get runs them on this task: a shard mostly waits for its response, and a task per
+        // shard (its creation, its wake-ups on other threads, its part of a join set) cost more
+        // than the work it did. The responses of one store arrive together, so one wake-up of
+        // this task often serves many shards. Other plans keep a task per shard: the shards of
+        // a large write have real work (encoding, lock resolution) to spread over the cores.
         // client-go has the same choice (`EnableAsyncBatchGet`, off by default).
         // go: client-go txnsnapshot.KVSnapshot.asyncBatchGetByRegions L3
-        let results = if first_attempt {
+        let results = if first_attempt && current_plan.is_batch_get() {
             futures::future::join_all(attempts).await
         } else {
             let exec_details = crate::util::exec_details::current_exec_details();
@@ -9468,7 +9469,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn first_attempt_of_several_regions_runs_on_the_calling_task() {
+    async fn first_attempt_of_a_batch_get_runs_on_the_calling_task() {
         #[derive(Clone)]
         struct ExecDetailsCheckingKvClient {
             seen_scopes: Arc<AtomicUsize>,
@@ -9533,6 +9534,42 @@ mod test {
             "expected >= 8ms total wait across 2 x 5ms shards, got {:?}",
             details.snapshot()
         );
+    }
+
+    /// The regions of a write are worked on by tasks of their own.
+    #[tokio::test]
+    async fn first_attempt_of_a_write_spawns_a_task_per_region() {
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = tasks.clone();
+        let client =
+            crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+                assert!(req.is::<kvrpcpb::CommitRequest>());
+                seen.lock().unwrap().push(tokio::task::try_id());
+                Ok(Box::new(kvrpcpb::CommitResponse::default()) as Box<dyn std::any::Any>)
+            });
+        let pd = PlanCachePdClient::with_kv(
+            vec![
+                multi_peer_region(1, vec![], b"m".to_vec(), 1, &[41]),
+                multi_peer_region(2, b"m".to_vec(), vec![], 1, &[42]),
+            ],
+            client,
+        );
+        let commit = kvrpcpb::CommitRequest {
+            keys: vec![b"a".to_vec(), b"z".to_vec()],
+            start_version: 100,
+            commit_version: 101,
+            ..Default::default()
+        };
+        crate::request::PlanBuilder::new(pd, Keyspace::Disable, commit)
+            .retry_multi_region(Backoff::no_backoff())
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        let tasks = tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(!tasks.contains(&tokio::task::try_id()), "{tasks:?}");
+        assert_ne!(tasks[0], tasks[1]);
     }
 
     /// More regions than `MULTI_REGION_CONCURRENCY`: a batch get asks them all at once.
