@@ -13,7 +13,7 @@ Reference: `client-go` commit `c3b50791b9fb` (`integration_tests/`, `txnkv/txnsn
 - **Failpoint isolation**:
   - Production code uses `fail::fail_point!` (zero runtime cost when `fail/failpoints` is disabled; enabled in `[dev-dependencies]` for test builds).
   - Real-cluster failpoint tests (`tests/failpoint_tests.rs`) run with `#[serial]` and `FailScenario::setup()` / `defer!` failpoint cleanup, using disjoint key bands (`band_bounds(BAND_*)`, `NUM_KEY_BANDS = 10`) so residual async-commit locks from an earlier case cannot perturb lock counts in later cases.
-  - Unit failpoint tests in `src/` scope failpoint payloads by unique `store_id` (`safe-ts-store-error`, `safe-ts-override`) or ephemeral server `target` (`batch-commands-open-error`, `batch-commands-recv-error`) so parallel `cargo test --lib` tests never interfere with each other.
+  - Unit failpoint tests in `src/` are scoped by unique `store_id` in the payload (`safe-ts-store-error`, `safe-ts-override`) or by the server's address in the name (`batch-commands-open-error@<addr>`, `batch-commands-recv-error@<addr>`; a count such as `1*return` would otherwise be used up by the connections of other tests), so parallel `cargo test --lib` tests never interfere with each other.
 
 ---
 
@@ -37,8 +37,8 @@ Reference: `client-go` commit `c3b50791b9fb` (`integration_tests/`, `txnkv/txnsn
 ### 2.3 `BatchCommands` Stream Loss (`src/store/batch.rs`, `tests/failpoint_tests.rs`)
 
 - **Failpoints**:
-  - `batch-commands-open-error`: injects `Status::unavailable` before opening the `BatchCommands` bidi stream globally (`return`) or for a specific store target (`return(<addr>)`).
-  - `batch-commands-recv-error`: injects `Status::unavailable` mid-flight on receiving a `BatchCommandsResponse` (while requests are still pending in `self.batched`) globally or for a specific store target, triggering `fail_pending_requests` and stream recreation.
+  - `batch-commands-open-error`: injects `Status::unavailable` before opening the `BatchCommands` bidi stream for all stores, or for one as `batch-commands-open-error@<addr>`.
+  - `batch-commands-recv-error`: injects `Status::unavailable` mid-flight on receiving a `BatchCommandsResponse` (while requests are still pending in `self.batched`) for all stores, or for one as `batch-commands-recv-error@<addr>`, triggering `fail_pending_requests` and stream recreation.
 - **Coverage**:
   - Unit (`batch_commands_failpoints_exercise_stream_loss_and_reopen_recovery`) and real-cluster (`txn_batch_commands_stream_loss_recovery`): pins `grpc_connection_count = 1` with `max_batch_size = 128`, drops the active stream mid-flight during concurrent `get`, `batch_get`, `scan`, and `MaxTS` point get, and also drops the stream with consecutive stream-open failures (`BoTiKVRPC` backoff), verifying transparent caller retry and clean stream recreation.
 
