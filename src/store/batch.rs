@@ -1031,6 +1031,18 @@ impl BatchCommandsClient {
         }
     }
 
+    // glue: the failpoints of run_stream
+    /// The error a test asks for at `point`: for every store with the failpoint `<point>`, for
+    /// this one with `<point>@<target>`. The address is in the name and not in the value, so
+    /// that the connections of other tests do not use up a count (`1*return`).
+    fn injected_error(&self, point: &'static str) -> Option<Status> {
+        let injected = |_: Option<String>| Some(Status::unavailable(format!("failpoint: {point}")));
+        fail_point!(point, injected);
+        fail_point!(&format!("{point}@{}", self.target), injected);
+        let _ = injected;
+        None
+    }
+
     /// Run one stream until it fails; `None` once the store's [`BatchConn`] is dropped.
     // go: client-go client.batchCommandsClient.batchRecvLoop L2
     async fn run_stream(
@@ -1039,21 +1051,7 @@ impl BatchCommandsClient {
         healthy: &mut bool,
     ) -> Option<Status> {
         let mut closed = self.closed.clone();
-        let injected_open_err = || -> Option<Status> {
-            fail_point!("batch-commands-open-error", |val| {
-                let matched = match val.as_deref() {
-                    None | Some("") => true,
-                    Some(want) => want == self.target,
-                };
-                if matched {
-                    Some(Status::unavailable("failpoint: batch-commands-open-error"))
-                } else {
-                    None
-                }
-            });
-            None
-        };
-        if let Some(status) = injected_open_err() {
+        if let Some(status) = self.injected_error("batch-commands-open-error") {
             return Some(status);
         }
         // go: client-go client.batchCommandsClient.recreateStreamingClientOnce L2
@@ -1077,21 +1075,7 @@ impl BatchCommandsClient {
             };
             match msg {
                 Ok(Some(resp)) => {
-                    let injected_recv_err = || -> Option<Status> {
-                        fail_point!("batch-commands-recv-error", |val| {
-                            let matched = match val.as_deref() {
-                                None | Some("") => true,
-                                Some(want) => want == self.target,
-                            };
-                            if matched {
-                                Some(Status::unavailable("failpoint: batch-commands-recv-error"))
-                            } else {
-                                None
-                            }
-                        });
-                        None
-                    };
-                    if let Some(status) = injected_recv_err() {
+                    if let Some(status) = self.injected_error("batch-commands-recv-error") {
                         return Some(status);
                     }
                     *healthy = true;
@@ -2187,17 +2171,10 @@ mod tests {
     #[serial_test::serial]
     async fn batch_commands_failpoints_exercise_stream_loss_and_reopen_recovery() {
         let scenario = fail::FailScenario::setup();
-        struct FailReset;
-        impl Drop for FailReset {
-            fn drop(&mut self) {
-                let _ = fail::cfg("batch-commands-open-error", "off");
-                let _ = fail::cfg("batch-commands-recv-error", "off");
-            }
-        }
-        let _reset = FailReset;
-
         let fake = FakeTikv::default();
         let addr = start_fake(fake.clone()).await;
+        let open_error = format!("batch-commands-open-error@{addr}");
+        let recv_error = format!("batch-commands-recv-error@{addr}");
         let client = connect(&addr, usize::MAX).await;
 
         // Warm up the first BatchCommands stream.
@@ -2205,7 +2182,7 @@ mod tests {
         assert_eq!(fake.streams.load(Ordering::SeqCst), 1);
 
         // 1. Mid-flight recv error fails pending request with Unavailable and recreates stream.
-        fail::cfg("batch-commands-recv-error", &format!("1*return({addr})")).unwrap();
+        fail::cfg(&recv_error, "1*return").unwrap();
         let err = value_of(&client, &get("drop-once")).await.unwrap_err();
         assert_eq!(grpc_code(&err), Code::Unavailable, "{err:?}");
         assert!(format!("{err:?}").contains("batch-commands-recv-error"));
@@ -2219,8 +2196,8 @@ mod tests {
 
         // 2. Drop stream and fail the next 2 open attempts (exercising recreate backoff),
         // then verify subsequent request succeeds once the 3rd open attempt passes.
-        fail::cfg("batch-commands-open-error", &format!("2*return({addr})")).unwrap();
-        fail::cfg("batch-commands-recv-error", &format!("1*return({addr})")).unwrap();
+        fail::cfg(&open_error, "2*return").unwrap();
+        fail::cfg(&recv_error, "1*return").unwrap();
         let err = value_of(&client, &get("drop-and-reopen"))
             .await
             .unwrap_err();
@@ -2242,7 +2219,6 @@ mod tests {
         );
         assert_eq!(fake.streams.load(Ordering::SeqCst), 3);
 
-        drop(_reset);
         scenario.teardown();
     }
 
