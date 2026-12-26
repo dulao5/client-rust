@@ -196,6 +196,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             let mut bo = bo.fork();
             async move { self.batch_get_single_region(&mut bo, region, keys).await }
         });
+        // go: client-go txnsnapshot.KVSnapshot.asyncBatchGetByRegions L3
         let mut pairs = Vec::new();
         for found in join_all(reads).await {
             pairs.append(&mut found?);

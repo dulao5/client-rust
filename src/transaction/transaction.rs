@@ -4184,44 +4184,6 @@ mod tests {
         txn.rollback().await.unwrap();
     }
 
-    /// Lucky's note on client-rust#12: a read's lock resolution must draw from the read's
-    /// started budget; handing it the unstarted template is caught in debug builds.
-    #[cfg(debug_assertions)]
-    #[tokio::test]
-    #[should_panic(expected = "unstarted time budget")]
-    async fn test_read_lock_resolution_requires_a_started_budget() {
-        use crate::request::Plan;
-        use crate::request::PlanBuilder;
-        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-            move |_: &dyn Any| Ok(Box::<kvrpcpb::GetResponse>::default() as Box<dyn Any>),
-        )));
-        let hints = crate::transaction::ReadLockHints::new(100);
-        let request = crate::transaction::lowering::new_get_request(
-            b"k".to_vec().into(),
-            Timestamp::from_version(100),
-        );
-        // As the scanner does: one region, no `RetryableMultiRegion` to start the budget.
-        let region_store = pd_client
-            .clone()
-            .map_region_to_store(MockPdClient::region1())
-            .await
-            .unwrap();
-        let plan = PlanBuilder::new(pd_client, Keyspace::Disable, request)
-            .read_lock_hints(hints.clone())
-            .single_region_with_store(region_store)
-            .await
-            .unwrap()
-            .resolve_lock_for_read(
-                Timestamp::from_version(100),
-                crate::Backoff::time_budget(20_000),
-                Keyspace::Disable,
-                hints,
-                true,
-            )
-            .plan();
-        let _ = plan.execute().await;
-    }
-
     /// #13 review: an async-commit prewrite whose time budget runs out on gRPC errors still
     /// reports the outcome as unknown. The budget wraps the gRPC error in
     /// `BackoffExhausted { kind: TikvRpc, .. }`, and `is_commit_outcome_unknown` looks

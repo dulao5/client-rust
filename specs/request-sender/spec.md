@@ -10,7 +10,7 @@ client-rust 里同一段逻辑有**三份**，彼此已经不一致：
 
 | 副本 | 位置 | 谁在用 |
 |---|---|---|
-| 通用框架 | `request/plan.rs`（`RetryableMultiRegion`） | 点查和批量点查的重试、解锁（B、D 步已迁走）、全部写请求 |
+| 通用框架 | `request/plan.rs`（`RetryableMultiRegion`） | 点查和批量点查的重试、解锁（B、D 步已迁走，E 步已删）、全部写请求 |
 | 扫描 | `transaction/transaction/scanner.rs`（`scan_round_inner`，C 步已删） | `Scanner` |
 | coprocessor | `transaction/copr_sender.rs`（`CopSender`） | coprocessor |
 
@@ -156,7 +156,7 @@ struct Sent<T> { response: T, region_error: Option<errorpb::Error>, target: Opti
 | B | 点查、批量点查：`src/transaction/snapshot_read.rs`，按 `KVSnapshot.get` 和 `batchGetKeysByRegions` 写 | 同上；点查和批量点查的 CPU 不变 |
 | C | 扫描：`KVScanner` 按 `Scanner.getData` 写；`Transaction::scan` 改用它，因此逐个 region 读，不再并发 | 同上；删掉扫描自己的循环 |
 | D | 解锁的五种请求 | 混合集群的真实锁测试通过 |
-| E | 删掉 `plan.rs`、`plan_builder.rs` 里只为读服务的代码 | 写请求的测试不变 |
+| E | 删掉 `plan.rs`、`plan_builder.rs`、`replica.rs` 里只为读服务的代码；`replica_selector.jsonl` 改由 `SendSelector` 重放 | 写请求的测试不变 |
 
 A 先做，因为它的约定与 Go 最接近，改动最小，又能先把第 1、2、4 条改对。B 依赖 A。C、D 都只依赖 A，可以并行。
 

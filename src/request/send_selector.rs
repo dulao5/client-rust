@@ -4,8 +4,8 @@
 //! (`internal/locate/replica_selector.go`), used by [`RegionRequestSender`].
 //!
 //! One selector lives as long as one `send`. It has no rounds: each attempt asks for the next
-//! replica, given what the earlier attempts met. (`super::replica::ReplicaSelector` is the older,
-//! round-based one that the generic request plans still use.)
+//! replica, given what the earlier attempts met. (`super::replica::ReplicaSelector` is the
+//! round-based one of the generic request plans, which want the leader.)
 //!
 //! Not ported, because nothing uses them yet: forwarding through a proxy store
 //! (`enableForwarding`), the load-based choice (`busyThreshold`), learner reads and the
@@ -42,6 +42,9 @@ const LABEL_MATCHES: u8 = 1 << 3;
 const NOT_SLOW: u8 = 1 << 4;
 
 // go: client-go locate.replica L2
+// go: client-go locate.replica.addFlag L3
+// go: client-go locate.replica.deleteFlag L3
+// go: client-go locate.replica.hasFlag L3
 #[derive(Debug)]
 struct Replica {
     peer: metapb::Peer,
@@ -100,6 +103,8 @@ pub(super) enum LeaderHint {
 }
 
 // go: client-go locate.replicaSelector L2
+// go: client-go locate.baseReplicaSelector.String L3
+// go: client-go locate.replicaSelector.String L3
 #[derive(Debug)]
 pub(super) struct SendSelector {
     region: RegionWithLeader,
@@ -260,6 +265,7 @@ impl SendSelector {
     }
 
     // go: client-go locate.replicaSelector.next L2
+    // go: client-go locate.baseReplicaSelector.buildRPCContext L2
     /// Chooses the replica of the next attempt and its read flags, and counts the attempt.
     /// `None`: no replica is left.
     pub(super) fn next(&mut self, liveness: impl Fn(StoreId) -> Liveness) -> Option<&metapb::Peer> {
@@ -320,6 +326,8 @@ impl SendSelector {
     }
 
     // go: client-go locate.ReplicaSelectMixedStrategy.next L2
+    // go: client-go locate.Region.FollowerStorePeer L2
+    // go: client-go locate.regionStore.follower L2
     /// One of the replicas with the highest score, at random.
     fn best_replica(
         &self,
@@ -543,3 +551,6 @@ impl Replica {
         self.peer.role == metapb::PeerRole::Learner as i32
     }
 }
+
+#[cfg(test)]
+mod tests;

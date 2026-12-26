@@ -1894,9 +1894,6 @@ pub trait HasLocks {
     ) -> (Vec<kvrpcpb::LockInfo>, Option<PartialBatchGet>) {
         (self.take_locks(), None)
     }
-
-    /// Prepend previously collected unlocked pairs onto a final `BatchGetResponse`.
-    fn prepend_batch_get_pairs(&mut self, _pairs: Vec<kvrpcpb::KvPair>) {}
 }
 
 // Return duration in milliseconds until lock expired.
@@ -4656,9 +4653,8 @@ mod tests {
             "dropping ResolvingLocksGuard must clear resolving entries"
         );
 
-        // Snapshot Get through ResolveLock::execute with read_hints: Some records during
-        // CheckTxnStatus + backoff sleep and clears on completion; write path (read_hints: None)
-        // must NOT record.
+        // A snapshot's Get records during CheckTxnStatus + backoff sleep and clears on completion;
+        // a request plan (`ResolveLock::execute`) must NOT record.
         for is_read in [true, false] {
             let observed_during_resolve =
                 Arc::new(std::sync::Mutex::new(Vec::<ResolvingLock>::new()));
@@ -4714,23 +4710,19 @@ mod tests {
             pd_cell.set(pd.clone()).ok().unwrap();
 
             let ts = Timestamp::from_version(999);
-            let req = new_get_request(b"rk".to_vec(), 999);
-            let resp = if is_read {
-                PlanBuilder::new(pd.clone(), Keyspace::Disable, req)
-                    .resolve_lock_for_read(
-                        ts,
-                        Backoff::no_jitter_backoff(1, 1, 3),
-                        Keyspace::Disable,
-                        ReadLockHints::new(999),
-                        false,
-                    )
-                    .retry_multi_region(Backoff::no_backoff())
-                    .merge(CollectSingle)
-                    .plan()
-                    .execute()
-                    .await
-                    .unwrap()
+            let value = if is_read {
+                crate::Transaction::new(
+                    ts,
+                    pd.clone(),
+                    crate::TransactionOptions::new_optimistic().read_only(),
+                    Keyspace::Disable,
+                )
+                .get(b"rk".to_vec())
+                .await
+                .unwrap()
+                .unwrap()
             } else {
+                let req = new_get_request(b"rk".to_vec(), 999);
                 PlanBuilder::new(pd.clone(), Keyspace::Disable, req)
                     .resolve_lock(ts, Backoff::no_jitter_backoff(1, 1, 3), Keyspace::Disable)
                     .retry_multi_region(Backoff::no_backoff())
@@ -4739,8 +4731,9 @@ mod tests {
                     .execute()
                     .await
                     .unwrap()
+                    .value
             };
-            assert_eq!(resp.value, b"val");
+            assert_eq!(value, b"val");
 
             let seen = observed_during_resolve.lock().unwrap().clone();
             if is_read {
@@ -4757,7 +4750,7 @@ mod tests {
             } else {
                 assert!(
                     seen.is_empty(),
-                    "non-read path (read_hints = None) must not record resolving lock"
+                    "a request plan must not record resolving lock"
                 );
             }
             assert!(

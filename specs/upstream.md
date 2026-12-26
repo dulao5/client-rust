@@ -49,7 +49,7 @@ vectors, specs and provenance markers. Every suggested upstream PR below is a **
   - `check_all_secondaries` is not gated on `use_async_commit` (`lock.rs:531-538`).
 - Suggested PR: split into (a) the BatchGet error/lock extraction fix, small, ~50 lines plus tests; (b) the Action unwrap, tiny;
   (c) cleanup_locks pessimistic routing, small to medium; (d) chunking plus partial-lock key narrowing, medium. The narrowing
-  (`Plan::narrow_batch_get_keys`) touches the fork's `ResolveLock` plan, so adapt it rather than copy it.
+  is part of the fork's `SnapshotRead` (`src/transaction/snapshot_read.rs`), which upstream does not have, so adapt it rather than copy it.
 - Risk: (a) and (b) are low. (d) changes retry semantics.
 
 ### A3. Optimistic `Insert`+`Delete` → `CheckNotExists` is still primary/committed; rollback not primary-first (fork #116)
