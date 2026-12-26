@@ -55,6 +55,7 @@ mod diag;
 pub use diag::DiagClient;
 pub use diag::DEFAULT_GRPC_CONNECT_TIMEOUT;
 mod lock;
+mod lock_requests;
 mod lost_replies;
 pub(crate) use lost_replies::LostReplies;
 pub mod lowering;

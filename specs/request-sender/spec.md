@@ -10,7 +10,7 @@ client-rust 里同一段逻辑有**三份**，彼此已经不一致：
 
 | 副本 | 位置 | 谁在用 |
 |---|---|---|
-| 通用框架 | `request/plan.rs`（`RetryableMultiRegion`） | 点查和批量点查的重试、解锁、全部写请求 |
+| 通用框架 | `request/plan.rs`（`RetryableMultiRegion`） | 点查和批量点查的重试、解锁（B、D 步已迁走）、全部写请求 |
 | 扫描 | `transaction/transaction/scanner.rs`（`scan_round_inner`，C 步已删） | `Scanner` |
 | coprocessor | `transaction/copr_sender.rs`（`CopSender`） | coprocessor |
 

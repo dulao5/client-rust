@@ -4247,8 +4247,7 @@ mod test {
     /// Note the shape. `RetryableMultiRegion` consumes region errors itself — it retries
     /// them and, once the backoff is spent, returns a bare `Error::RegionError`. So
     /// `ExtractError` only ever sees a region error for a plan with no retry layer above
-    /// it, which is exactly `resolve_lock_with_retry`'s shape: it drives the backoff
-    /// itself and needs the error handed back rather than retried underneath it.
+    /// it, as `LockResolver::batch_resolve_locks` builds it.
     #[tokio::test]
     async fn region_errors_surface_as_multiple_region_errors() {
         let plan = ExtractError {
