@@ -15,51 +15,9 @@ use serde_json::Value;
 use super::*;
 use crate::SnapshotRuntimeStats;
 
-/// How often a case with several correct traces runs: enough to see each of them (a trace that
-/// comes up a quarter of the time is missed once in 10^12 runs).
+/// How often a case runs: enough to see each of its traces (one that comes up a quarter of the
+/// time is missed once in 10^12 runs), and to see a choice at random where client-go makes none.
 const SAMPLES: usize = 100;
-
-/// The cases in which `CopSender` does not do what client-go does. The request sender that
-/// replaces its retry loop must empty this list (`specs/request-sender/spec.md`).
-const KNOWN_DIFFERENT: &[&str] = &[
-    "leader_connection_error_store_alive",
-    "leader_connection_errors_store_alive_until_followers",
-    "leader_connection_error_store_down",
-    "leader_connection_error_liveness_unknown",
-    "all_stores_down",
-    "leader_timeout_store_alive",
-    "leader_timeout_store_down",
-    "leader_invalid_argument",
-    "leader_resource_exhausted",
-    "leader_grpc_canceled",
-    "leader_down_then_follower_not_leader",
-    "leader_down_then_follower_becomes_leader",
-    "leader_down_then_hint_names_it_again",
-    "leader_change_then_connection_error",
-    "leader_change_then_new_leader_down",
-    "leader_change_and_back",
-    "election_no_leader_anywhere",
-    "leader_hint_unknown_peer",
-    "leader_busy_until_followers",
-    "leader_busy_all_replicas",
-    "leader_busy_then_connection_error_then_leader_change",
-    "leader_stale_command_until_followers",
-    "leader_stale_command_all_replicas",
-    "leader_connection_error_then_epoch_not_match",
-    "leader_connection_error_then_region_not_found",
-    "short_timeout_then_connection_error",
-    "follower_connection_error_store_alive",
-    "follower_connection_error_store_down",
-    "follower_connection_errors_all_replicas",
-    "follower_busy_all_replicas",
-    "follower_busy_then_not_leader_hint",
-    "follower_region_not_found_then_leader_connection_error",
-    "mixed_connection_error_store_alive",
-    "mixed_busy_then_connection_error",
-    "prefer_leader_connection_error_store_alive",
-    "stale_read_not_ready_then_leader_connection_error",
-    "stale_read_connection_error_store_down",
-];
 
 fn reply(name: &str) -> Result<Box<dyn Any>> {
     let status = |code, message: &str| Err(Error::GrpcAPI(tonic::Status::new(code, message)));
@@ -339,9 +297,8 @@ async fn govec_replay_send_sequence_vectors() {
         let v: Value = serde_json::from_str(line).unwrap();
         count += 1;
         let want: BTreeSet<String> = v["traces"].as_array().unwrap().iter().map(show).collect();
-        let samples = if want.len() > 1 { SAMPLES } else { 1 };
         let mut got = BTreeSet::new();
-        for _ in 0..samples {
+        for _ in 0..SAMPLES {
             got.insert(show(&run(&v).await));
         }
         if got != want {
@@ -351,8 +308,9 @@ async fn govec_replay_send_sequence_vectors() {
         }
     }
     assert_eq!(count, 53, "vectors in send_sequence.jsonl");
-    assert_eq!(
-        different, KNOWN_DIFFERENT,
-        "the cases that differ from client-go changed:\n{report}"
+    assert!(
+        different.is_empty(),
+        "{} cases differ from client-go:\n{report}",
+        different.len()
     );
 }

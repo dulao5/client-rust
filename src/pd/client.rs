@@ -564,6 +564,13 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn invalidate_store_cache(&self, store_id: StoreId);
 
+    // go: client-go client.RPCClient.CloseAddrVer L2
+    /// Drops the connection that `store` was sent over, so that the next request opens a new one.
+    /// A connection that replaced it in the meantime stays.
+    async fn close_connection(&self, store: &RegionStore) {
+        self.invalidate_store_cache(store.store_id()).await;
+    }
+
     /// Handle an `EpochNotMatch` error using TiKV's `current_regions` payload.
     ///
     /// Cache-backed clients update their local [`RegionCache`] directly without a PD round-trip
@@ -1171,6 +1178,11 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         }
     }
 
+    async fn close_connection(&self, store: &RegionStore) {
+        self.close_kv_client(store.store_address(), &store.client)
+            .await;
+    }
+
     // go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
     async fn on_region_epoch_not_match(
         &self,
@@ -1427,6 +1439,17 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
 
     async fn invalidate_kv_client_cache(&self, address: &str) {
         self.kv_client_cache.write().await.remove(address);
+    }
+
+    /// Drops `client` from the cache, unless another connection to `address` has replaced it.
+    async fn close_kv_client(&self, address: &str, client: &Arc<dyn KvClient + Send + Sync>) {
+        let mut cache = self.kv_client_cache.write().await;
+        let still_cached = cache.get(address).is_some_and(|cached| {
+            Arc::as_ptr(cached).cast::<()>() == Arc::as_ptr(client).cast::<()>()
+        });
+        if still_cached {
+            cache.remove(address);
+        }
     }
 }
 
@@ -1878,6 +1901,16 @@ pub mod test {
         assert_eq!(kv1.addr, "foo");
         assert_eq!(kv2.addr, "foo");
         assert_eq!(connects.load(Ordering::SeqCst), 2);
+
+        // `close_kv_client` takes the connection that failed, not the one that replaced it.
+        let failed: Arc<dyn KvClient + Send + Sync> = kv1;
+        client.close_kv_client("foo", &failed).await;
+        let kv3 = client.kv_client("foo").await.unwrap();
+        assert!(Arc::ptr_eq(&kv2, &kv3));
+        let failed: Arc<dyn KvClient + Send + Sync> = kv2;
+        client.close_kv_client("foo", &failed).await;
+        client.kv_client("foo").await.unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
     }
 
     #[test]

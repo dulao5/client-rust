@@ -263,11 +263,25 @@ This document records the behavior of `client-go` (`internal/locate/`), the corr
 - `src/request/replica.rs` (`ReplicaSelector`, `calculate_score`, `is_labels_match`, `on_not_leader`, `on_read_timeout`, `on_data_is_not_ready`, `on_stale_command`, `switch_to_leader_mode*`):
   - Verified by **26 differential vectors** in `tests/vectors/client_go_v2/replica_selector.jsonl` (`govec_replay_replica_selector_vectors`: 17 initial selection/label-scoring cases + 9 error failover sequences), plus 8 stale-read sequences (§12).
   - `on_data_is_not_ready` mirrors `client-go`'s `maxAttempt = 2` for non-leader followers (`data_is_not_ready` flag) so a uniquely label-matched follower gets one retry before cascading to other followers and the leader, while remaining strictly bounded.
-- **Known differences**:
+- **Coprocessor requests no longer use `ReplicaSelector`**: they go through `RegionRequestSender` (`src/request/region_request.rs`, `src/request/send_selector.rs`), which has none of differences 1 and 2 below; all 53 sequences of `tests/vectors/client_go_v2/send_sequence.jsonl` match client-go. Its own differences: a store that failed or was busy is remembered by this request only (client-go also bumps the store's epoch and slow score, which other requests see), and proxy forwarding, busy threshold and learner reads are not ported.
+- **Known differences** (point get, batch get, scan, lock resolution, writes):
   1. **Non-sticky `replica_read` after follower `NotLeader` hint**: In `client-go`, when a follower read receives `NotLeader(leader)` and `onNotLeader` switches to `ReplicaReadLeader`, `nextForReplicaReadLeader` does not reset `req.ReplicaRead` back to `false` (leaving `replica_read = true` on the leader retry). `client-rust` freshly computes `replica_read = false` when retrying the hinted leader.
   2. **Deterministic voter order on Leader-mode `NotLeader(nil)` fallback**: Outside short read-timeout deadline failover, `client-rust` (`select_next_idx_leader`) walks remaining voters deterministically in region peer order (`replica_read = false`) rather than selecting randomly among tied followers as `client-go`'s `ReplicaSelectMixedStrategy` does.
   3. **Slow-store EWMA scoring (`FLAG_NOT_SLOW`)**: `client-rust` sets `FLAG_NOT_SLOW` unconditionally because per-store `healthStatus.IsSlow()` is not yet tracked.
   4. **Learner peers**: `client-rust` excludes learner peers from `for_each_selectable_peer` (and omits `ReplicaReadType::Learner`), whereas `client-go` supports `ReplicaReadLearner`. Stale reads (§12) do select learners, as client-go does.
+
+### 8.3 While reads and writes behave differently
+
+Coprocessor requests follow client-go's `RegionRequestSender`; the others still use the older retry code and move over one by one (`specs/request-sender/spec.md` §5). They share the region cache, the store cache and the liveness state:
+
+| Shared state | What the older code does | Effect on a request that uses the new sender |
+|---|---|---|
+| Liveness of a store | runs the same check when a connection fails; it only turns "reachable" into "unreachable" | none: only the health check loop turns it back |
+| Leader in the region cache | writes a `NotLeader` hint only if the hinted store is reachable, as client-go; after an ignored hint a write waits and asks the cached leader again (client-go's selector tries another replica) | none |
+| Region cache | drops the region on any connection error | the next read loads the region from PD |
+| Store cache and connection | drops the connection on any connection error | the next read connects again; requests in flight keep the old connection |
+
+Remove this table when writes have moved.
 
 ---
 

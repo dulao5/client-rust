@@ -10,30 +10,16 @@
 //! - the region is addressed by its [`RegionVerId`]; when the cache no longer has that epoch,
 //!   the caller gets a response carrying an `EpochNotMatch` region error, as client-go's
 //!   `genRegionErrorResp` when `GetTiKVRPCContext` returns nil;
-//! - target peer selection uses [`ReplicaSelector`] (supporting `Leader`, `Follower`, `Mixed`,
-//!   and `PreferLeader` via [`ReplicaRead`], optional store-label matching, and live
-//!   [`StoreLiveness`](crate::store::StoreLiveness) checks), setting `Context.replica_read` and
-//!   explicitly clearing `Context.stale_read = false`; follower reads (`replica_read = true`)
-//!   never overwrite the cached region leader;
-//! - configurable short read timeouts (`< READ_TIMEOUT_SHORT`, i.e. `tikv_client_read_timeout`)
-//!   immediately fail over to untried replicas (with `replica_read = true` in `Leader` mode) on
-//!   both `ServerIsBusy("deadline is exceeded")` and gRPC `DeadlineExceeded` with zero sleep and
-//!   zero cache invalidation; when all replicas time out in the round, a pseudo `EpochNotMatch`
-//!   is returned without invalidating the region cache so the outer caller backs off
-//!   `BoRegionMiss` once and retries with the default timeout;
-//! - gRPC errors and region errors client-go retries in place (`NotLeader`, `ServerIsBusy`,
-//!   `ReadIndexNotReady`, `ProposalInMergingMode`, `RegionNotInitialized`, `StaleCommand`,
-//!   TiKV-behind `EpochNotMatch`, follower `RegionNotFound`, follower `FlashbackInProgress`) are
-//!   retried via [`ReplicaSelector`] (with `StaleCommand` retrying the leader up to 10 attempts or
-//!   stepping across candidates in non-Leader mode with zero backoff and zero cache invalidation,
-//!   only invalidating + returning fake `EpochNotMatch` if all candidates exhaust); charged waits
-//!   draw from the caller's [`Backoff`];
-//! - the region errors client-go hands back (TiKV-ahead or empty `EpochNotMatch`, leader
-//!   `RegionNotFound`, `KeyNotInRegion`, `StoreNotMatch`, out-of-region `NotLeader` hints, unknown
-//!   ones) update the cache (including inserting `EpochNotMatch.current_regions` without a PD
-//!   round-trip) and are returned in the response without sleeping here, so the caller backs off
-//!   `BoRegionMiss` once and re-splits its ranges; terminal ones (`RaftEntryTooLarge`,
-//!   `MaxTimestampNotSynced`, leader `FlashbackInProgress`, `FlashbackNotPrepared`) return `Err`;
+//! - choosing a replica, waiting and retrying are the shared request sender's
+//!   (`request/region_request.rs`), step by step as client-go: a choice of replicas
+//!   ([`ReplicaRead`], with optional store labels) that avoids stores known to be down, waits
+//!   charged to the caller's [`Backoff`], and a short read timeout
+//!   (`tikv_client_read_timeout`) that moves to the next replica without waiting;
+//! - a region error comes back in the response when the caller has to locate its ranges again:
+//!   the region changed, or no replica is left (a pseudo `EpochNotMatch`). The caller backs off
+//!   `BoRegionMiss` and splits its ranges again. Errors that another try cannot fix
+//!   (`RaftEntryTooLarge`, `FlashbackNotPrepared`, `FlashbackInProgress` from the leader) and
+//!   an exhausted backoff return `Err`;
 //! - the request's lock hints ([`ReadLockHints`]) are attached to every RPC, as
 //!   `NewClientHelper(store, &resolvedLocks, &committedLocks, false)` does.
 //!
@@ -46,19 +32,15 @@
 //! Stale reads are opt-in per request ([`CopSender::send_with_stale_read`], [`CopStaleRead`]);
 //! [`CopSender::send`] and [`CopSender::send_with_options`] never send one.
 //!
-//! Differences kept (spec §3.1.4): no learner replica read or TiFlash batch cop, and the
-//! store's estimated wait time is always zero (no load-based selection).
+//! Differences kept: no learner replica read or TiFlash batch cop, and the store's estimated
+//! wait time is always zero (no load-based selection).
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use log::debug;
-
 use super::coprocessor::CoprocessorRpc;
 use crate::backoff::Backoff;
-use crate::metrics;
-use crate::metrics::BackoffType;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::proto::coprocessor;
@@ -66,39 +48,20 @@ use crate::proto::errorpb;
 use crate::proto::kvrpcpb;
 use crate::proto::metapb;
 use crate::region::RegionVerId;
-use crate::region::StoreId;
-use crate::region_cache::EpochNotMatchOutcome;
 use crate::request::keyspace::{
     decode_bucket_keys, decode_cop_range, decode_lock_info_checked, decode_range_checked,
     decode_region_error_checked, encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
 };
-use crate::request::plan::check_store_liveness;
-use crate::request::plan::grpc_error_action;
-use crate::request::plan::handle_region_error;
-use crate::request::plan::is_deadline_exceeded_server_is_busy;
-use crate::request::plan::is_grpc_deadline_exceeded;
-use crate::request::plan::is_grpc_error;
-use crate::request::plan::load_selector_store_labels;
-use crate::request::plan::on_region_epoch_not_match;
-use crate::request::plan::GrpcErrorAction;
+use crate::request::region_request::RegionRequestOptions;
+use crate::request::region_request::RegionRequestSender;
 use crate::request::replica::ReplicaRead;
-use crate::request::replica::ReplicaSelector;
-use crate::request::replica::SelectedReplica;
-use crate::request::replica::StaleSelect;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
-use crate::stats::tikv_stats;
-use crate::store::is_leader_peer;
-use crate::store::Liveness;
-use crate::store::RegionStore;
-use crate::store::Request;
-use crate::store::RequestSourceState;
 use crate::transaction::expand_shared_lock;
 use crate::transaction::resolve_locks_for_read;
 use crate::transaction::LockBackoff;
 use crate::transaction::ReadLockHints;
-use crate::Error;
 use crate::Result;
 use crate::Timestamp;
 use crate::TimestampExt;
@@ -140,7 +103,7 @@ pub struct CopSendResult {
 }
 
 /// Per-request options for [`CopSender::send_with_options`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct CopSendOptions {
     /// Optional override for replica-read routing (falls back to [`CopSender::replica_read`] when `None`).
     pub replica_read: Option<ReplicaRead>,
@@ -153,7 +116,27 @@ pub struct CopSendOptions {
     /// Optional per-request override for [`SourceStmtInfo`](crate::SourceStmtInfo)
     /// (falls back to [`CopSender::source_stmt`] when `None`).
     pub source_stmt: Option<crate::SourceStmtInfo>,
+    /// Counts the RPCs of this request, their time, and their errors (client-go
+    /// `RegionRequestSender.Stats`, which TiDB prints in `EXPLAIN ANALYZE` and the slow log).
+    pub runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
 }
+
+impl PartialEq for CopSendOptions {
+    fn eq(&self, other: &Self) -> bool {
+        let same_stats = match (&self.runtime_stats, &other.runtime_stats) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_stats
+            && self.replica_read == other.replica_read
+            && self.rpc_target_observer == other.rpc_target_observer
+            && self.rpc_trace_observer == other.rpc_trace_observer
+            && self.source_stmt == other.source_stmt
+    }
+}
+
+impl Eq for CopSendOptions {}
 
 impl CopSendOptions {
     /// Create a default [`CopSendOptions`] (`replica_read = None`, inheriting the sender's policy).
@@ -188,6 +171,13 @@ impl CopSendOptions {
     #[must_use]
     pub fn source_stmt(mut self, info: Option<crate::SourceStmtInfo>) -> Self {
         self.source_stmt = info;
+        self
+    }
+
+    /// Record the RPCs of this request in `stats`.
+    #[must_use]
+    pub fn runtime_stats(mut self, stats: Option<Arc<crate::SnapshotRuntimeStats>>) -> Self {
+        self.runtime_stats = stats;
         self
     }
 }
@@ -274,26 +264,6 @@ fn decode_cop_response(resp: &mut coprocessor::Response, keyspace: Keyspace) -> 
         decode_cop_range(range, keyspace, KeyMode::Txn)?;
     }
     Ok(())
-}
-
-enum RoundOutcome {
-    RetryNextRound,
-    Done(Box<CopSendResult>),
-}
-
-enum RegionErrOutcome {
-    ContinueRound,
-    RetryNextRound,
-    Done(Box<CopSendResult>),
-}
-
-struct ExhaustedRoundState {
-    followers_only: bool,
-    last_map_error: Option<Error>,
-    last_routing_error: Option<Error>,
-    invalidate_region: bool,
-    saw_fallback_not_leader: bool,
-    last_server_busy: Option<(Box<errorpb::Error>, SelectedReplica)>,
 }
 
 impl<PdC: PdClient> CopSender<PdC> {
@@ -525,17 +495,6 @@ impl<PdC: PdClient> CopSender<PdC> {
         }))
     }
 
-    /// Backs off `t` on `bo`, or returns `error` wrapped as the budget's exhaustion.
-    async fn backoff(bo: &mut Backoff, t: BackoffType, error: Error) -> Result<()> {
-        bo.backoff(t, error).await
-    }
-
-    fn liveness(&self, store_id: StoreId) -> Liveness {
-        self.pd_client
-            .store_liveness()
-            .map_or(Liveness::Reachable, |l| l.get(store_id))
-    }
-
     /// One coprocessor request to region `ver_id` with `SendReqCtx` semantics (module docs).
     /// `req.context` may carry the caller's fields (isolation level, priority, ...); the
     /// region, epoch, peer, `replica_read`, `stale_read = false`, and lock hints are set per
@@ -614,772 +573,55 @@ impl<PdC: PdClient> CopSender<PdC> {
         if stale_read == CopStaleRead::MeetLockFallback {
             replica_read.kind = crate::request::replica::ReplicaReadType::Leader;
         }
-        let initial_ctx_deadline_ms = req
-            .context
-            .as_ref()
-            .map_or(0, |ctx| ctx.max_execution_duration_ms);
-        let effective_timeout = if initial_ctx_deadline_ms > 0 {
-            Duration::from_millis(initial_ctx_deadline_ms)
-        } else {
-            timeout
-        };
-        let short_read_timeout =
-            !effective_timeout.is_zero() && effective_timeout < crate::store::READ_TIMEOUT_SHORT;
-
-        // Mirrors client-go `newReplicaSelector` -> `GetCachedRegionWithRLock`
-        // (`internal/locate/replica_selector.go:44-50`): never query PD by region ID on a
-        // cache miss (a merged-away region no longer exists in PD). Return a pseudo
-        // `EpochNotMatch` so the caller re-locates by key range and retries.
-        let Some(region) = self.pd_client.cached_region_for_ver_id(ver_id).await? else {
-            return Ok(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            });
-        };
-        let mut selector = ReplicaSelector::new_with_stale_read(
-            region,
-            true,
-            replica_read.clone(),
+        let stale_read = stale_read == CopStaleRead::StaleWithMixed;
+        if stale_read {
             // TiDB builds a new `req` per cop task attempt (`handleTaskOnce`,
             // pkg/store/copr/coprocessor.go:1375-1379): a re-split task is a stale read again
-            // unless it met a lock, so the stale mode comes from the caller, not from an earlier
-            // `send_with_stale_read`.
-            if stale_read == CopStaleRead::StaleWithMixed {
-                StaleSelect::Stale
-            } else {
-                StaleSelect::Off
-            },
-        );
-        load_selector_store_labels(&*self.pd_client, &mut selector).await;
-        let mut send_times = 0usize;
-        let mut request_source = RequestSourceState::default();
-        // Every attempt starts from the caller's context; the rest of `req` (the ranges, often
-        // thousands) moves into each attempt's RPC and back instead of being copied.
-        let base_ctx = req.context.clone();
+            // unless it met a lock, so this comes from the caller, not from an earlier send.
+            replica_read.kind = crate::request::replica::ReplicaReadType::Mixed;
+        }
 
-        let rpc_target_observer = options
-            .rpc_target_observer
-            .as_ref()
-            .or(self.rpc_target_observer.as_ref());
-        let rpc_trace_observer = options
-            .rpc_trace_observer
-            .as_ref()
-            .or(self.rpc_trace_observer.as_ref());
-        let trace_send_seq = if rpc_trace_observer.is_some() {
-            crate::util::exec_details::next_rpc_trace_send_seq()
-        } else {
-            0
+        let mut rpc = CoprocessorRpc {
+            inner: req,
+            timeout,
         };
-
-        loop {
-            match self
-                .execute_round(
-                    bo,
-                    ver_id,
-                    &mut req,
-                    &base_ctx,
-                    timeout,
-                    short_read_timeout,
-                    &replica_read,
-                    &mut selector,
-                    &mut send_times,
-                    &mut request_source,
-                    rpc_target_observer,
-                    rpc_trace_observer,
-                    trace_send_seq,
-                )
-                .await?
-            {
-                RoundOutcome::Done(mut result) => {
-                    decode_cop_response(&mut result.resp, self.keyspace)?;
-                    return Ok(*result);
-                }
-                RoundOutcome::RetryNextRound => {}
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_round(
-        &self,
-        bo: &mut Backoff,
-        ver_id: &RegionVerId,
-        req: &mut coprocessor::Request,
-        base_ctx: &Option<kvrpcpb::Context>,
-        timeout: Duration,
-        short_read_timeout: bool,
-        replica_read: &ReplicaRead,
-        selector: &mut ReplicaSelector,
-        send_times: &mut usize,
-        request_source: &mut RequestSourceState,
-        rpc_target_observer: Option<&crate::RpcTargetObserver>,
-        rpc_trace_observer: Option<&crate::RpcTraceObserver>,
-        trace_send_seq: u64,
-    ) -> Result<RoundOutcome> {
-        let region = selector.region().clone();
-        let followers_only = selector.begin_round();
-        let mut last_map_error: Option<Error> = None;
-        let mut last_routing_error: Option<Error> = None;
-        let mut invalidate_region = false;
-        let mut saw_fallback_not_leader = false;
-        let mut last_server_busy: Option<(Box<errorpb::Error>, SelectedReplica)> = None;
-
-        while let Some(target) = selector.next(|store_id| self.liveness(store_id)) {
-            assert!(
-                !target.replica_read || selector.is_read_req(),
-                "replica_read must only be enabled for coprocessor reads"
-            );
-            let mut candidate_region = region.clone();
-            candidate_region.leader = Some(target.peer.clone());
-
-            let region_store = match self
-                .pd_client
-                .clone()
-                .map_region_to_store(candidate_region)
-                .await
-            {
-                Ok(rs) => rs,
-                Err(e) => {
-                    if is_grpc_error(&e) {
-                        check_store_liveness(&self.pd_client, target.peer.store_id).await;
-                    }
-                    self.pd_client
-                        .invalidate_store_cache(target.peer.store_id)
-                        .await;
-                    last_map_error = Some(e);
-                    continue;
-                }
-            };
-
-            let rpc_ctx = Some(CopRpcContext {
-                ver_id: ver_id.clone(),
-                store_id: target.peer.store_id,
-                peer: target.peer.clone(),
-                store_estimated_wait_time: Duration::ZERO,
-                // go: client-go locate.RegionRequestSender.GetStoreAddr L3
-                addr: region_store.store_address().to_owned(),
-            });
-
-            // go: client-go locate.RegionRequestSender.trySend L2
-            let _store_token = match self.pd_client.store_limiter() {
-                Some(limiter) if target.peer.store_id != 0 => limiter
-                    .acquire_if_enabled(target.peer.store_id, region_store.store_address())?,
-                _ => None,
-            };
-
-            // Same request as a fresh copy of the caller's: the context is the only part an
-            // attempt changes.
-            let mut rpc = CoprocessorRpc {
-                inner: std::mem::take(req),
-                timeout,
-            };
-            rpc.inner.context.clone_from(base_ctx);
-            rpc.set_target(&region, &target.peer, target.replica_read);
-            if target.stale_read {
-                rpc.set_stale_read(true);
-            }
-            selector.record_sent();
-            if *send_times > 0 {
-                // go: client-go locate.RegionRequestSender.SendReqCtx L2
-                // Mirrors `internal/locate/region_request.go:937-939` (`sendTimes > 0`).
-                rpc.set_is_retry_request(true);
-            }
-            *send_times += 1;
-            // go: client-go locate.RegionRequestSender.SendReqCtx L2
-            // `region_request.go:990-992`.
-            rpc.patch_request_source(request_source, is_leader_peer(&region, &target.peer));
-            if let Some((resolved, committed)) = self.lock_hints.get_all() {
-                rpc.set_lock_hints(resolved, committed);
-            }
-            let mut rc_active: Option<Arc<crate::ResourceGroupController>> = None;
-            let mut ru_details: Option<Arc<crate::RuDetails>> = None;
-            if let Some(controller) = self.pd_client.resource_control() {
-                let (rg_name, req_source) = {
-                    let ctx = rpc.kvrpc_context();
-                    (
-                        ctx.and_then(|c| c.resource_control_context.as_ref())
-                            .map_or("", |rc| rc.resource_group_name.as_str())
-                            .to_owned(),
-                        ctx.map_or("", |c| c.request_source.as_str()).to_owned(),
-                    )
-                };
-                match controller
-                    .on_request(&rg_name, &req_source, false, 0, 1)
-                    .await
-                {
-                    Ok(Some((consumption, priority))) => {
-                        rpc.set_override_priority_if_unset(u64::from(priority));
-                        let details = crate::resource_control::current_ru_details();
-                        if let Some(d) = &details {
-                            d.update(&consumption, Duration::ZERO);
-                        }
-                        ru_details = details;
-                        rc_active = Some(controller);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        *req = rpc.inner;
-                        return Err(err);
-                    }
-                }
-            }
-            if let Some(observer) = rpc_target_observer {
-                observer.observe(region_store.store_address());
-            }
-            let stats = tikv_stats(rpc.label());
-            let attempt_start = tokio::time::Instant::now();
-            let (dispatched, trace_timing) = if rpc_trace_observer.is_some() {
-                let wall_start = std::time::SystemTime::now();
-                let (res, batch_receive) = crate::util::exec_details::capture_batch_receive(
-                    region_store.client.dispatch(&rpc),
-                )
-                .await;
-                (
-                    res,
-                    Some((wall_start, attempt_start.elapsed(), batch_receive)),
-                )
-            } else {
-                (region_store.client.dispatch(&rpc).await, None)
-            };
-            drop(_store_token);
-            *req = rpc.inner;
-            let result: Result<coprocessor::Response> = stats.done(dispatched).map(|resp| {
-                *resp
-                    .downcast()
-                    .expect("Downcast failed: request and response type mismatch")
-            });
-            if let (Some(controller), Ok(resp)) = (rc_active, &result) {
-                let (read_bytes, kv_cpu) = crate::resource_control::extract_response_info(resp);
-                let consumption = controller.on_response(false, read_bytes, kv_cpu);
-                if let Some(d) = &ru_details {
-                    d.update(&consumption, Duration::ZERO);
-                }
-            }
-            selector.record_attempt_duration(attempt_start.elapsed());
-            if let (Some(observer), Some((start, duration, batch_receive))) =
-                (rpc_trace_observer, trace_timing)
-            {
-                let event = crate::RpcTraceEvent {
-                    send_seq: trace_send_seq,
-                    attempt: send_times.saturating_sub(1) as u32,
-                    region_id: ver_id.id,
-                    store_addr: region_store.store_address().to_owned(),
-                    cmd_type: "Cop",
-                    start,
-                    duration,
-                    exec_details_v2: result
-                        .as_ref()
-                        .ok()
-                        .and_then(|resp| resp.exec_details_v2.as_deref().cloned()),
-                    batch_receive,
-                };
-                observer.observe(&event);
-            }
-
-            let mut resp = match result {
-                Ok(resp) => resp,
-                Err(e) if is_grpc_error(&e) => {
-                    debug!(region:? = ver_id, error:? = e; "cop send: grpc error");
-                    match grpc_error_action(&e) {
-                        GrpcErrorAction::TryNextPeerAndInvalidate => {
-                            check_store_liveness(&self.pd_client, target.peer.store_id).await;
-                            self.pd_client
-                                .invalidate_store_cache(target.peer.store_id)
-                                .await;
-                            invalidate_region = true;
-                            last_routing_error = Some(e);
-                        }
-                        GrpcErrorAction::TryNextPeer => {
-                            if short_read_timeout && is_grpc_deadline_exceeded(&e) {
-                                selector.on_read_timeout();
-                                continue;
-                            }
-                            last_routing_error = Some(e);
-                        }
-                        GrpcErrorAction::Return => return Err(e),
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-
-            if let Some(region_error) = resp.region_error.take() {
-                debug!(region:? = ver_id, error:? = region_error; "cop send: region error");
-                if short_read_timeout && is_deadline_exceeded_server_is_busy(Some(&region_error)) {
-                    metrics::region_error(&region_error, target.peer.store_id);
-                    selector.on_read_timeout();
-                    continue;
-                }
-                match self
-                    .handle_cop_region_error(
-                        bo,
-                        ver_id,
-                        followers_only,
-                        replica_read,
-                        selector,
-                        target,
-                        region_store,
-                        resp,
-                        rpc_ctx,
-                        region_error,
-                        &mut saw_fallback_not_leader,
-                        &mut last_server_busy,
-                    )
-                    .await?
-                {
-                    RegionErrOutcome::ContinueRound => continue,
-                    RegionErrOutcome::RetryNextRound => return Ok(RoundOutcome::RetryNextRound),
-                    RegionErrOutcome::Done(res) => return Ok(RoundOutcome::Done(res)),
-                }
-            }
-
-            if target.is_fallback && !target.replica_read && !target.stale_read {
-                // Only non-replica-read responses prove the peer took a leader request
-                // (`onSendSuccess`); follower reads (`replica_read = true`) never overwrite the
-                // cached region leader.
-                let _ = self
-                    .pd_client
-                    .update_leader(ver_id.clone(), target.peer.clone())
-                    .await;
-            }
-            return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                resp,
-                rpc_ctx,
-            })));
-        }
-
-        self.finish_exhausted_round(
+        let sent = RegionRequestSender::send::<coprocessor::Response>(
+            &self.pd_client,
             bo,
+            &mut rpc,
             ver_id,
-            selector,
-            ExhaustedRoundState {
-                followers_only,
-                last_map_error,
-                last_routing_error,
-                invalidate_region,
-                saw_fallback_not_leader,
-                last_server_busy,
+            RegionRequestOptions {
+                replica_read,
+                stale_read,
+                timeout,
+                lock_hints: Some(&self.lock_hints),
+                rpc_target_observer: options
+                    .rpc_target_observer
+                    .as_ref()
+                    .or(self.rpc_target_observer.as_ref()),
+                rpc_trace_observer: options
+                    .rpc_trace_observer
+                    .as_ref()
+                    .or(self.rpc_trace_observer.as_ref()),
+                runtime_stats: options.runtime_stats.as_deref(),
             },
         )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    // go: client-go locate.RegionRequestSender.onRegionError L2
-    async fn handle_cop_region_error(
-        &self,
-        bo: &mut Backoff,
-        ver_id: &RegionVerId,
-        followers_only: bool,
-        replica_read: &ReplicaRead,
-        selector: &mut ReplicaSelector,
-        target: SelectedReplica,
-        region_store: RegionStore,
-        mut resp: coprocessor::Response,
-        rpc_ctx: Option<CopRpcContext>,
-        region_error: Box<errorpb::Error>,
-        saw_fallback_not_leader: &mut bool,
-        last_server_busy: &mut Option<(Box<errorpb::Error>, SelectedReplica)>,
-    ) -> Result<RegionErrOutcome> {
-        if let Some(not_leader) = region_error.not_leader.as_ref() {
-            let hint = not_leader.leader.clone();
-            selector.on_not_leader();
-
-            if selector.is_non_leader_mode() {
-                if let Some(leader_peer) = hint {
-                    if !selector.contains_peer(&leader_peer) {
-                        metrics::region_error(&region_error, target.peer.store_id);
-                        self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-                        resp.region_error = Some(region_error);
-                        return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                            resp,
-                            rpc_ctx,
-                        })));
-                    }
-                    if selector.can_switch_to_leader_hint(&leader_peer, |s| self.liveness(s)) {
-                        let _ = self
-                            .pd_client
-                            .update_leader(ver_id.clone(), leader_peer.clone())
-                            .await;
-                        selector.switch_to_leader_mode_with_hint(&leader_peer);
-                        return Ok(RegionErrOutcome::ContinueRound);
-                    }
-                }
-                metrics::region_error(&region_error, target.peer.store_id);
-                if selector.has_untried_candidate(|s| self.liveness(s)) {
-                    Self::backoff(
-                        bo,
-                        BackoffType::RegionScheduling,
-                        Error::RegionError(region_error),
-                    )
-                    .await?;
-                    return Ok(RegionErrOutcome::ContinueRound);
-                }
-                if !selector.has_deadline_error() {
-                    self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-                }
-                return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                    resp: epoch_not_match_resp(),
-                    rpc_ctx: None,
-                })));
-            }
-
-            if target.is_fallback {
-                if !followers_only && target.replica_read {
-                    if let Some(leader_peer) = hint {
-                        if !selector.contains_peer(&leader_peer) {
-                            metrics::region_error(&region_error, target.peer.store_id);
-                            self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-                            resp.region_error = Some(region_error);
-                            return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                                resp,
-                                rpc_ctx,
-                            })));
-                        }
-                        if selector.can_switch_to_leader_hint(&leader_peer, |s| self.liveness(s)) {
-                            let _ = self
-                                .pd_client
-                                .update_leader(ver_id.clone(), leader_peer.clone())
-                                .await;
-                            selector.switch_to_leader_mode_with_hint(&leader_peer);
-                            return Ok(RegionErrOutcome::ContinueRound);
-                        }
-                    }
-                }
-                *saw_fallback_not_leader = true;
-                return Ok(RegionErrOutcome::ContinueRound);
-            }
-
-            // Leader itself answered NotLeader.
-            if let Some(leader_peer) = hint {
-                if !selector.contains_peer(&leader_peer) {
-                    metrics::region_error(&region_error, target.peer.store_id);
-                    self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-                    resp.region_error = Some(region_error);
-                    return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                        resp,
-                        rpc_ctx,
-                    })));
-                }
-                if selector.can_switch_to_leader_hint(&leader_peer, |s| self.liveness(s)) {
-                    let _ = self
-                        .pd_client
-                        .update_leader(ver_id.clone(), leader_peer.clone())
-                        .await;
-                    selector.switch_to_leader_mode_with_hint(&leader_peer);
-                    return Ok(RegionErrOutcome::ContinueRound);
-                }
-            }
-            metrics::region_error(&region_error, target.peer.store_id);
-            if selector.has_untried_candidate(|s| self.liveness(s)) {
-                Self::backoff(
-                    bo,
-                    BackoffType::RegionScheduling,
-                    Error::RegionError(region_error),
-                )
-                .await?;
-                return Ok(RegionErrOutcome::ContinueRound);
-            }
-            self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-            return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            })));
-        }
-
-        if selector.is_non_leader_mode()
-            && target.is_fallback
-            && region_error.region_not_found.is_some()
-            && selector.can_retry_leader_on_follower_error(|s| self.liveness(s))
-        {
-            // Follower has not created the region yet (e.g. after split): hard-invalidate
-            // immediately so concurrent and subsequent requests stop targeting it, while retrying
-            // the cached leader once on the existing route with `replica_read = false` and 0 sleeps.
-            metrics::region_error(&region_error, target.peer.store_id);
-            self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-            selector.switch_to_leader_mode();
-            return Ok(RegionErrOutcome::ContinueRound);
-        }
-
-        if target.is_fallback
-            && target.replica_read
-            && !selector.leader_has_deadline()
-            && region_error.flashback_in_progress.is_some()
-            && selector.can_retry_leader_on_flashback(|s| self.liveness(s))
-        {
-            metrics::region_error(&region_error, target.peer.store_id);
-            selector.switch_to_leader_mode();
-            return Ok(RegionErrOutcome::ContinueRound);
-        }
-
-        if let Some(server_is_busy) = region_error.server_is_busy.as_ref() {
-            let wait_ms = server_is_busy.estimated_wait_ms;
-            selector.on_server_is_busy(wait_ms);
-            if target.is_fallback || selector.is_non_leader_mode() {
-                *last_server_busy = Some((region_error, target));
-                return Ok(RegionErrOutcome::ContinueRound);
-            }
-            metrics::region_error(&region_error, target.peer.store_id);
-            Self::backoff(
-                bo,
-                BackoffType::ServerBusy,
-                Error::RegionError(region_error),
-            )
-            .await?;
-            if wait_ms > 0 {
-                let Some(fresh_region) = self.pd_client.cached_region_for_ver_id(ver_id).await?
-                else {
-                    return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                        resp: epoch_not_match_resp(),
-                        rpc_ctx: None,
-                    })));
-                };
-                if fresh_region.leader != selector.region().leader {
-                    // Keeps the stale-read progress: client-go keeps one selector per
-                    // `SendReqCtx` (internal/locate/region_request.go:833-838), so this is
-                    // not a new first (stale) attempt.
-                    selector.rebuild_for_region(fresh_region, replica_read.clone());
-                    load_selector_store_labels(&*self.pd_client, selector).await;
-                }
-            }
-            return Ok(RegionErrOutcome::RetryNextRound);
-        }
-
-        if let Some(epoch_not_match) = region_error.epoch_not_match.as_ref() {
-            metrics::region_error(&region_error, target.peer.store_id);
-            match on_region_epoch_not_match(
-                self.pd_client.clone(),
-                region_store,
-                epoch_not_match.clone(),
-            )
-            .await?
-            {
-                EpochNotMatchOutcome::TikvBehind => {
-                    Self::backoff(
-                        bo,
-                        BackoffType::RegionMiss,
-                        Error::RegionError(region_error),
-                    )
-                    .await?;
-                    return Ok(self.next_round_after_in_place_backoff(selector));
-                }
-                EpochNotMatchOutcome::Updated | EpochNotMatchOutcome::Invalidated => {
-                    resp.region_error = Some(region_error);
-                    return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                        resp,
-                        rpc_ctx,
-                    })));
-                }
-            }
-        }
-
-        if region_error.read_index_not_ready.is_some()
-            || region_error.proposal_in_merging_mode.is_some()
-            || region_error.region_not_initialized.is_some()
-            || region_error.max_timestamp_not_synced.is_some()
-            || region_error.disk_full.is_some()
-        {
-            let t = metrics::backoff_type_for_region_error(&region_error);
-            let _ =
-                handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
-            Self::backoff(bo, t, Error::RegionError(region_error)).await?;
-            return Ok(self.next_round_after_in_place_backoff(selector));
-        }
-
-        if region_error.stale_command.is_some() {
-            // client-go `region_request.go:1969-1981`: with a replica selector active,
-            // `StaleCommand` neither sleeps nor invalidates the cached region; retry in place via
-            // `ReplicaSelector` (leader up to `MAX_REPLICA_ATTEMPT = 10` then voters in Leader
-            // mode, or next untried peer in non-Leader modes), invalidating only if all
-            // candidates exhaust in `finish_exhausted_round`.
-            metrics::region_error(&region_error, target.peer.store_id);
-            debug!(
-                region:? = ver_id,
-                store_id = target.peer.store_id;
-                "tikv reports `StaleCommand`"
-            );
-            selector.on_stale_command();
-            return Ok(RegionErrOutcome::ContinueRound);
-        }
-
-        if region_error.data_is_not_ready.is_some() {
-            // client-go `region_request.go:2056-2070` & `replica_selector.go:326-335, 507-511`:
-            // retry in-round with 0 ms backoff while bounded by `ReplicaSelector`, returning
-            // pseudo `EpochNotMatch` via `finish_exhausted_round` if `DataIsNotReady` persists.
-            metrics::region_error(&region_error, target.peer.store_id);
-            debug!(
-                region:? = ver_id,
-                store_id = target.peer.store_id;
-                "tikv reports `DataIsNotReady`"
-            );
-            selector.on_data_is_not_ready();
-            return Ok(RegionErrOutcome::ContinueRound);
-        }
-
-        if region_error.recovery_in_progress.is_some() || region_error.is_witness.is_some() {
-            // client-go `region_request.go:1848-1865`: invalidate region cache and back off
-            // (`BoRegionRecoveryInProgress` / `BoIsWitness`) before returning `region_error`.
-            let t = metrics::backoff_type_for_region_error(&region_error);
-            let _ =
-                handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
-            Self::backoff(bo, t, Error::RegionError(region_error.clone())).await?;
-            resp.region_error = Some(region_error);
-            return Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
-                resp,
-                rpc_ctx,
-            })));
-        }
-
-        let _ = handle_region_error(self.pd_client.clone(), &region_error, region_store).await?;
-        resp.region_error = Some(region_error);
-        Ok(RegionErrOutcome::Done(Box::new(CopSendResult {
+        .await?;
+        let mut resp = match sent.response {
+            Some(resp) => *resp,
+            None => epoch_not_match_resp(),
+        };
+        decode_cop_response(&mut resp, self.keyspace)?;
+        Ok(CopSendResult {
             resp,
-            rpc_ctx,
-        })))
-    }
-
-    fn next_round_after_in_place_backoff(
-        &self,
-        selector: &mut ReplicaSelector,
-    ) -> RegionErrOutcome {
-        if selector.is_non_leader_mode()
-            && !selector.has_deadline_error()
-            && !selector.has_untried_candidate(|s| self.liveness(s))
-        {
-            selector.reset_round();
-        }
-        if selector.has_deadline_error() && !selector.has_untried_candidate(|s| self.liveness(s)) {
-            return RegionErrOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            }));
-        }
-        RegionErrOutcome::RetryNextRound
-    }
-
-    async fn finish_exhausted_round(
-        &self,
-        bo: &mut Backoff,
-        ver_id: &RegionVerId,
-        selector: &mut ReplicaSelector,
-        state: ExhaustedRoundState,
-    ) -> Result<RoundOutcome> {
-        let ExhaustedRoundState {
-            followers_only,
-            last_map_error,
-            mut last_routing_error,
-            invalidate_region,
-            saw_fallback_not_leader,
-            last_server_busy,
-        } = state;
-
-        debug!(
-            region:? = ver_id,
-            selector:% = selector;
-            "cop replica selector exhausted candidates in round"
-        );
-
-        if invalidate_region {
-            if let Some(error) = last_routing_error.take() {
-                if followers_only {
-                    Self::backoff(bo, BackoffType::TikvRpc, error).await?;
-                    return Ok(RoundOutcome::RetryNextRound);
-                }
-                self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-                Self::backoff(bo, BackoffType::TikvRpc, error).await?;
-                return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                    resp: epoch_not_match_resp(),
-                    rpc_ctx: None,
-                })));
-            }
-        }
-
-        if saw_fallback_not_leader && !followers_only {
-            if !selector.has_deadline_error() {
-                self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-            }
-            return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            })));
-        }
-
-        if let Some((region_error, target)) = last_server_busy {
-            metrics::region_error(&region_error, target.peer.store_id);
-            if selector.has_deadline_error() {
-                Self::backoff(
-                    bo,
-                    BackoffType::ServerBusy,
-                    Error::RegionError(region_error),
-                )
-                .await?;
-                return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                    resp: epoch_not_match_resp(),
-                    rpc_ctx: None,
-                })));
-            }
-            if selector.is_non_leader_mode() {
-                selector.reset_round();
-            }
-            Self::backoff(
-                bo,
-                BackoffType::ServerBusy,
-                Error::RegionError(region_error),
-            )
-            .await?;
-            return Ok(RoundOutcome::RetryNextRound);
-        }
-
-        if let Some(error) = last_routing_error {
-            Self::backoff(bo, BackoffType::TikvRpc, error).await?;
-            if followers_only {
-                return Ok(RoundOutcome::RetryNextRound);
-            }
-            return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            })));
-        }
-
-        if let Some(error) = last_map_error {
-            if followers_only {
-                Self::backoff(bo, BackoffType::TikvRpc, error).await?;
-                return Ok(RoundOutcome::RetryNextRound);
-            }
-            if !selector.has_deadline_error() {
-                self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-            }
-            let t = if is_grpc_error(&error) {
-                BackoffType::TikvRpc
-            } else {
-                BackoffType::RegionMiss
-            };
-            Self::backoff(bo, t, error).await?;
-            return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            })));
-        }
-
-        if selector.has_deadline_error() {
-            // Preserve the region cache and return a pseudo EpochNotMatch without sleeping here
-            // (`hasDeadlineExceededError` / `IsFakeRegionError`), so the outer caller backs off
-            // `BoRegionMiss` once and retries on the default timeout.
-            return Ok(RoundOutcome::Done(Box::new(CopSendResult {
-                resp: epoch_not_match_resp(),
-                rpc_ctx: None,
-            })));
-        }
-
-        if followers_only {
-            return Ok(RoundOutcome::RetryNextRound);
-        }
-
-        self.pd_client.invalidate_region_cache(ver_id.clone()).await;
-        Ok(RoundOutcome::Done(Box::new(CopSendResult {
-            resp: epoch_not_match_resp(),
-            rpc_ctx: None,
-        })))
+            rpc_ctx: sent.target.map(|target| CopRpcContext {
+                ver_id: ver_id.clone(),
+                store_id: target.peer.store_id,
+                peer: target.peer,
+                store_estimated_wait_time: Duration::ZERO,
+                addr: target.store_addr,
+            }),
+        })
     }
 
     /// TiDB `copIteratorWorker.handleLockErr` minus the event callback: resolves `lock` for
@@ -1415,6 +657,10 @@ impl<PdC: PdClient> CopSender<PdC> {
 
 #[cfg(test)]
 mod tests {
+    use crate::metrics::BackoffType;
+    use crate::region_cache::EpochNotMatchOutcome;
+    use crate::request::plan::handle_region_error;
+    mod request_sender;
     mod send_sequence;
 
     use std::any::Any;
@@ -1426,6 +672,9 @@ mod tests {
     use crate::mock::DeadLeaderFixture;
     use crate::mock::MockKvClient;
     use crate::mock::MockPdClient;
+    use crate::region::StoreId;
+    use crate::store::Liveness;
+    use crate::Error;
     use crate::Key;
 
     fn sender(pd: MockPdClient) -> CopSender<MockPdClient> {
@@ -1802,12 +1051,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.resp.data, b"fallback");
-        assert_eq!(*seen_stores.lock().unwrap(), vec![41, 44]);
         let ctx = res.rpc_ctx.unwrap();
+        // Either follower, at random.
+        assert!([44, 45].contains(&ctx.store_id));
+        assert_eq!(*seen_stores.lock().unwrap(), vec![41, ctx.store_id]);
         assert_eq!(ctx.ver_id, ver_id);
-        assert_eq!(ctx.store_id, 44);
-        assert_eq!(ctx.peer.store_id, 44);
-        assert_eq!(ctx.addr, "10.0.0.44:20160");
+        assert_eq!(ctx.peer.store_id, ctx.store_id);
+        assert_eq!(ctx.addr, format!("10.0.0.{}:20160", ctx.store_id));
     }
 
     /// Real `RegionCache`-backed `PdClient` for testing merged-region cache misses without
@@ -2516,19 +1766,19 @@ mod tests {
     #[rstest::rstest]
     #[case(
         CopRr1ErrKind::ReadIndexNotReady,
-        1510,
+        1010,
         "regionScheduling",
         "read_index_not_ready"
     )]
     #[case(
         CopRr1ErrKind::ProposalInMergingMode,
-        1510,
+        1010,
         "regionScheduling",
         "proposal_in_merging_mode"
     )]
     #[case(
         CopRr1ErrKind::RegionNotInitialized,
-        2022,
+        1022,
         "",
         "region_not_initialized"
     )]
@@ -2546,7 +1796,8 @@ mod tests {
         let marker = format!("cop-rr1-in-place-{kind:?}");
         let marker_hook = marker.clone();
         let kv = MockKvClient::with_dispatch_hook(move |_req: &dyn Any| {
-            if kv_calls_hook.fetch_add(1, Ordering::SeqCst) < 10 {
+            // The leader is tried 10 times at most (`maxReplicaAttempt`).
+            if kv_calls_hook.fetch_add(1, Ordering::SeqCst) < 9 {
                 region_err(kind.to_errorpb(&marker_hook))
             } else {
                 ok("cop-ok")
@@ -2568,7 +1819,7 @@ mod tests {
 
         #[cfg(feature = "client-go-metrics")]
         let (bo_before, err_before) = {
-            metrics::register();
+            crate::metrics::register();
             (
                 cop_backoff_metric_samples(_metric_bo_label),
                 cop_region_err_metric_count(_metric_err_label, "41"),
@@ -2588,7 +1839,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.resp.data, b"cop-ok");
         assert!(res.resp.region_error.is_none());
-        assert_eq!(kv_calls.load(Ordering::SeqCst), 11);
+        assert_eq!(kv_calls.load(Ordering::SeqCst), 10);
         assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mock_pd.get_region_by_id_calls.load(Ordering::SeqCst), 0);
@@ -2604,15 +1855,15 @@ mod tests {
                     && r.kv("error").is_some_and(|e| e.contains(&marker))
             })
             .collect();
-        assert_eq!(retry_logs.len(), 10);
+        assert_eq!(retry_logs.len(), 9);
         assert!(retry_logs
             .iter()
             .all(|r| r.kv("type") == Some(kind.expected_backoff_type().go_config())));
 
         #[cfg(feature = "client-go-metrics")]
         {
-            assert!(cop_backoff_metric_samples(_metric_bo_label) >= bo_before + 10);
-            assert!(cop_region_err_metric_count(_metric_err_label, "41") >= err_before + 10);
+            assert!(cop_backoff_metric_samples(_metric_bo_label) >= bo_before + 9);
+            assert!(cop_region_err_metric_count(_metric_err_label, "41") >= err_before + 9);
         }
     }
 
@@ -2707,7 +1958,7 @@ mod tests {
 
         #[cfg(feature = "client-go-metrics")]
         let (bo_before, err_before) = {
-            metrics::register();
+            crate::metrics::register();
             (
                 cop_backoff_metric_samples("regionMiss"),
                 cop_region_err_metric_count("key_not_in_region", "41"),
@@ -2754,13 +2005,10 @@ mod tests {
         assert!(!resolved, "KeyNotInRegion must return Ok(false)");
 
         // Outer caller (`handleCopResponse`) sleeps `RegionMiss` before re-locating and resending.
-        CopSender::<RegionCachePdClient>::backoff(
-            &mut backoff,
-            BackoffType::RegionMiss,
-            Error::RegionError(region_err),
-        )
-        .await
-        .unwrap();
+        backoff
+            .backoff(BackoffType::RegionMiss, Error::RegionError(region_err))
+            .await
+            .unwrap();
         assert_eq!(backoff.total_sleep_ms(), 2);
         assert_eq!(start.elapsed(), Duration::from_millis(2));
         assert!(start.elapsed() > Duration::ZERO);
@@ -2799,7 +2047,7 @@ mod tests {
         );
         assert!(
             records.iter().any(|r| r.level == log::Level::Error
-                && r.message == "tikv reports KeyNotInRegion"
+                && r.message == "tikv reports `KeyNotInRegion`"
                 && r.kv("error").is_some_and(|e| e.contains(marker))),
             "KeyNotInRegion should log an error record"
         );
@@ -3071,8 +2319,6 @@ mod tests {
         let region = make_multi_region(11, vec![], vec![20], 1, &[41, 42, 43], 41);
         let phase = Arc::new(AtomicUsize::new(0));
         let phase_hook = phase.clone();
-        let seen_in_phase3 = Arc::new(AtomicUsize::new(0));
-        let seen_in_phase3_hook = seen_in_phase3.clone();
         let (_mock_pd, pd_client, base_sender, recorded) = setup_cached_sender(
             vec![region.clone()],
             Default::default(),
@@ -3089,16 +2335,10 @@ mod tests {
                         })
                     }
                 }
-                _ => {
-                    if seen_in_phase3_hook.fetch_add(1, Ordering::SeqCst) < 3 {
-                        region_err(errorpb::Error {
-                            server_is_busy: Some(Default::default()),
-                            ..Default::default()
-                        })
-                    } else {
-                        ok("round2-ok")
-                    }
-                }
+                _ => region_err(errorpb::Error {
+                    server_is_busy: Some(Default::default()),
+                    ..Default::default()
+                }),
             },
         );
         let sender = base_sender.with_replica_read(ReplicaRead::follower());
@@ -3157,7 +2397,8 @@ mod tests {
         assert!(phase1_attempts[1].replica_read && phase1_attempts[1].store_id != 41);
         assert!(!phase1_attempts[2].replica_read && phase1_attempts[2].store_id == 41);
 
-        // Phase 2: all 3 replicas return ServerIsBusy once -> ServerBusy backoff once, resets round.
+        // Phase 2: every replica is busy -> one ServerBusy wait, then the caller locates the
+        // region again.
         recorded.lock().unwrap().clear();
         phase.store(2, Ordering::SeqCst);
         let res = sender
@@ -3169,9 +2410,15 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.resp.data, b"round2-ok");
+        assert!(res.resp.region_error.unwrap().epoch_not_match.is_some());
+        assert!(res.rpc_ctx.is_none());
         assert!(backoff.total_sleep_ms() > sleep_before);
-        assert_eq!(recorded.lock().unwrap().len(), 4);
+        assert_eq!(recorded.lock().unwrap().len(), 3);
+        assert!(pd_client
+            .cached_region_for_ver_id(&region.ver_id())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// SR0: `CopStaleRead` as TiDB's `copIteratorWorker` sets it (coprocessor.go:1375-1379).
@@ -3682,13 +2929,10 @@ mod tests {
         assert_eq!(followers, std::collections::HashSet::from([42, 43]));
 
         // Outer caller (`handle_cop_response`) sleeps BoRegionMiss once and retries with default timeout.
-        CopSender::<RegionCachePdClient>::backoff(
-            &mut backoff,
-            BackoffType::RegionMiss,
-            Error::RegionError(region_err),
-        )
-        .await
-        .unwrap();
+        backoff
+            .backoff(BackoffType::RegionMiss, Error::RegionError(region_err))
+            .await
+            .unwrap();
         let locs = sender
             .locate_key_ranges(&mut backoff, &[(vec![1], vec![5])])
             .await
@@ -3769,7 +3013,7 @@ mod tests {
         ]);
         let (_mock_pd, pd_client, base_sender, recorded) =
             setup_cached_sender(vec![region.clone()], labels, None, move |attempt, _| {
-                if attempt.store_id == 43 && !attempt.replica_read {
+                if attempt.store_id == 43 {
                     ok("new-leader-43")
                 } else {
                     region_err(errorpb::Error {
@@ -3815,12 +3059,12 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert!(attempts[0].replica_read);
         assert_eq!(attempts[1].store_id, 43);
-        assert!(!attempts[1].replica_read);
+        // As in client-go, the retry keeps the flag; a leader answers a replica read too.
+        assert!(attempts[1].replica_read);
     }
 
     #[tokio::test]
-    async fn test_not_leader_on_follower_out_of_region_hint_invalidates_region_and_returns_without_sleep(
-    ) {
+    async fn test_not_leader_on_follower_out_of_region_hint_invalidates_region_without_sleep() {
         let region = make_multi_region(19, vec![], vec![20], 1, &[41, 42, 43], 41);
         let (_mock_pd, pd_client, base_sender, recorded) = setup_cached_sender(
             vec![region.clone()],
@@ -3860,7 +3104,7 @@ mod tests {
             .resp
             .region_error
             .as_ref()
-            .and_then(|e| e.not_leader.as_ref())
+            .and_then(|e| e.epoch_not_match.as_ref())
             .is_some());
         assert_eq!(backoff.total_sleep_ms(), 0);
         assert!(pd_client
@@ -4085,23 +3329,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_read_index_not_ready_on_follower_backs_off_without_invalidating_and_advances() {
+    async fn test_read_index_not_ready_on_follower_tries_every_replica_once() {
         let region = make_multi_region(23, vec![], vec![20], 1, &[41, 42, 43], 41);
-        let fail_count = Arc::new(AtomicUsize::new(0));
-        let fail_count_hook = fail_count.clone();
         let (mock_pd, pd_client, base_sender, recorded) = setup_cached_sender(
             vec![region.clone()],
             Default::default(),
             None,
             move |_, _| {
-                if fail_count_hook.fetch_add(1, Ordering::SeqCst) < 3 {
-                    region_err(errorpb::Error {
-                        read_index_not_ready: Some(Default::default()),
-                        ..Default::default()
-                    })
-                } else {
-                    ok("after-split-ok")
-                }
+                region_err(errorpb::Error {
+                    read_index_not_ready: Some(Default::default()),
+                    ..Default::default()
+                })
             },
         );
         let sender = base_sender.with_replica_read(ReplicaRead::follower());
@@ -4111,8 +3349,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Fails once on each of the 3 replicas (`42`/`43` -> `41`), keeping the region cache
-        // intact, then resets the round and succeeds on attempt 4.
+        // Fails once on each of the 3 replicas (`42`/`43` -> `41`), with a wait each time; then no
+        // replica is left and the caller locates the region again.
         let res = sender
             .send(
                 &mut backoff,
@@ -4122,24 +3360,24 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.resp.data, b"after-split-ok");
+        assert!(res.resp.region_error.unwrap().epoch_not_match.is_some());
         assert!(backoff.total_sleep_ms() > 0);
         assert!(pd_client
             .cached_region_for_ver_id(&region.ver_id())
             .await
             .unwrap()
-            .is_some());
+            .is_none());
         assert_eq!(mock_pd.get_region_by_key_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mock_pd.batch_scan_regions_calls.load(Ordering::SeqCst), 1);
 
         let attempts = recorded.lock().unwrap();
-        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts.len(), 3);
         let first_round_stores: std::collections::HashSet<u64> =
-            attempts[..3].iter().map(|a| a.store_id).collect();
+            attempts.iter().map(|a| a.store_id).collect();
         assert_eq!(
             first_round_stores.len(),
             3,
-            "first 3 attempts must walk all 3 untried replicas: {attempts:?}"
+            "the attempts must walk all 3 untried replicas: {attempts:?}"
         );
     }
 
@@ -4679,7 +3917,7 @@ mod tests {
         );
         assert_eq!(recorded.lock().unwrap().len(), 4);
 
-        // 2. Leader mode fallback after 10 leader attempts on StaleCommand: steps to voter 42
+        // 2. Leader mode fallback after 10 leader attempts on StaleCommand: steps to a follower
         // (`replica_read = false`) and updates leader without invalidation or backoff.
         let r481 = make_multi_region(481, vec![], vec![20], 1, &[41, 42, 43], 41);
         let (mock_pd2, pd_client2, sender2, recorded2) = setup_cached_sender(
@@ -4713,7 +3951,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.resp.data, b"follower-became-leader");
-        assert_eq!(res2.rpc_ctx.unwrap().store_id, 42);
+        let new_leader = res2.rpc_ctx.unwrap().store_id;
+        assert!([42, 43].contains(&new_leader));
         assert_eq!(start2.elapsed(), Duration::ZERO);
         assert_eq!(backoff2.total_sleep_ms(), 0);
         assert_eq!(mock_pd2.get_region_by_key_calls.load(Ordering::SeqCst), 0);
@@ -4724,7 +3963,7 @@ mod tests {
             assert!(attempts2[..10]
                 .iter()
                 .all(|a| a.store_id == 41 && !a.replica_read));
-            assert_eq!(attempts2[10].store_id, 42);
+            assert_eq!(attempts2[10].store_id, new_leader);
             assert!(!attempts2[10].replica_read);
         }
         assert_eq!(
@@ -4736,7 +3975,7 @@ mod tests {
                 .leader
                 .unwrap()
                 .store_id,
-            42
+            new_leader
         );
 
         // 3. Follower mode: first follower returns StaleCommand -> immediately steps to next peer
