@@ -3460,19 +3460,19 @@ mod tests {
     #[rstest::rstest]
     #[case(
         ScanRr1ErrKind::ReadIndexNotReady,
-        1010,
+        1512,
         "regionScheduling",
         "read_index_not_ready"
     )]
     #[case(
         ScanRr1ErrKind::ProposalInMergingMode,
-        1010,
+        1512,
         "regionScheduling",
         "proposal_in_merging_mode"
     )]
     #[case(
         ScanRr1ErrKind::RegionNotInitialized,
-        1022,
+        2024,
         "",
         "region_not_initialized"
     )]
@@ -3493,8 +3493,7 @@ mod tests {
 
         let kv = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
             let scan = req.downcast_ref::<kvrpcpb::ScanRequest>().unwrap();
-            // A peer gets at most 10 attempts (`maxReplicaAttempt`).
-            if calls_hook.fetch_add(1, Ordering::SeqCst) < 9 {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) < 10 {
                 Ok(Box::new(kvrpcpb::ScanResponse {
                     region_error: Some(Box::new(kind.to_errorpb(&marker_hook))),
                     ..Default::default()
@@ -3538,8 +3537,10 @@ mod tests {
 
         let pairs = collect_kv_scanner(&mut scanner).await.unwrap();
         assert_eq!(pairs, vec![KvPair::new(b"k1".to_vec(), b"v1".to_vec())]);
-        assert_eq!(calls.load(Ordering::SeqCst), 10);
-        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 11);
+        // A peer gets at most 10 attempts (`maxReplicaAttempt`); then, after a wait
+        // for the region (2 ms), it is located again.
+        assert_eq!(retry_pd.get_region_calls.load(Ordering::SeqCst), 2);
         assert_eq!(retry_pd.get_store_calls.load(Ordering::SeqCst), 1);
         assert_eq!(start.elapsed(), Duration::from_millis(expected_sleep_ms));
 
@@ -3551,15 +3552,15 @@ mod tests {
                     && r.kv("error").is_some_and(|e| e.contains(&marker))
             })
             .collect();
-        assert_eq!(retry_logs.len(), 9);
+        assert_eq!(retry_logs.len(), 10);
         assert!(retry_logs
             .iter()
             .all(|r| r.kv("type") == Some(kind.expected_backoff_type().go_config())));
 
         #[cfg(feature = "client-go-metrics")]
         {
-            assert!(scan_backoff_metric_samples(_metric_bo_label) >= bo_before + 9);
-            assert!(scan_region_err_metric_count(_metric_err_label, "101") >= err_before + 9);
+            assert!(scan_backoff_metric_samples(_metric_bo_label) >= bo_before + 10);
+            assert!(scan_region_err_metric_count(_metric_err_label, "101") >= err_before + 10);
         }
     }
 
