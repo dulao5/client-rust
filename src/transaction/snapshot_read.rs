@@ -224,6 +224,8 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         let mut read_timeout = self.read_timeout;
         let mut locks = None;
         let mut found = Vec::new();
+        // The first and the last key of the batch, once some of its keys are read.
+        let mut batch_ends: Option<(Vec<u8>, Vec<u8>)> = None;
         let mut ver_id = region.ver_id();
         let mut located = Some(region);
         loop {
@@ -251,9 +253,13 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
                     // go: client-go txnsnapshot.KVSnapshot.handleBatchGetRegionError L2
                     // go: client-go txnsnapshot.batchKeys.relocate L2
                     backoff_on_region_error(bo, region_error).boxed().await?;
-                    let keys = &request.keys;
-                    let now = self.rpc.locate_key((&keys[0]).into(), bo).boxed().await?;
-                    if keys[1..].iter().all(|key| now.contains_bytes(key)) {
+                    // All keys of the batch count, also those already read. They are sorted.
+                    let (first, last) = match &batch_ends {
+                        Some((first, last)) => (first, last),
+                        None => (&request.keys[0], &request.keys[request.keys.len() - 1]),
+                    };
+                    let now = self.rpc.locate_key(first.into(), bo).boxed().await?;
+                    if first == last || now.contains_bytes(last) {
                         ver_id = now.ver_id();
                         located = Some(now);
                         continue;
@@ -287,7 +293,12 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             // other keys.
             if let Some(partial) = partial {
                 found.extend(partial.kept_pairs.into_iter().map(KvPair::from));
-                request.keys = partial.locked_keys;
+                let mut keys = std::mem::replace(&mut request.keys, partial.locked_keys);
+                if batch_ends.is_none() {
+                    let last = keys.pop().unwrap_or_default();
+                    let first = keys.into_iter().next().unwrap_or_else(|| last.clone());
+                    batch_ends = Some((first, last));
+                }
             }
         }
     }

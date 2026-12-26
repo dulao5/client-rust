@@ -173,9 +173,19 @@ impl Cluster {
 
     /// Reads `keys` on a budget of 20 s, as TiDB does. All of them exist.
     async fn read(&self, read: Read, keys: &[&str]) -> Result<()> {
+        self.read_with_timeout(read, keys, None).await
+    }
+
+    async fn read_with_timeout(
+        &self,
+        read: Read,
+        keys: &[&str],
+        read_timeout: Option<Duration>,
+    ) -> Result<()> {
         let budget = Backoff::time_budget(20_000);
         let options = TransactionOptions::new_optimistic()
             .retry_options(RetryOptions::new(budget.clone(), budget))
+            .read_timeout(read_timeout)
             .read_only();
         let timestamp = Timestamp::from_version(100);
         let mut txn = Transaction::new(timestamp, self.pd.clone(), options, Keyspace::Disable);
@@ -364,6 +374,35 @@ async fn a_batch_get_reads_only_what_is_missing_after_a_lock_and_a_split() {
     // The leader has not been told of the split, the region is gone: no other peer is asked.
     assert_eq!(keys_of(2), (3, 42, bytes(&["c"])));
     assert_eq!(sent.len(), 3);
+}
+
+/// After a lock and a region change, the read goes on with what it had as long as all keys of the
+/// batch are in one region, also those already read. Otherwise the missing keys are a new batch,
+/// whose first request has the configured timeout again.
+#[rstest]
+#[case::still_together("e", 60_000)]
+#[case::apart("b", 3_000)]
+#[tokio::test(start_paused = true)]
+async fn a_batch_get_starts_anew_when_its_keys_part(
+    #[case] split: &'static str,
+    #[case] timeout_ms: u64,
+) {
+    let cluster = Cluster::new(move |n, _, regions| match n {
+        0 => Reply::Locked("c"),
+        1 => {
+            *regions.lock().unwrap() = vec![region(2, "", split, 43), region(3, split, "", 42)];
+            region_not_found()
+        }
+        _ => Reply::Values,
+    });
+    let timeout = Some(Duration::from_secs(3));
+    let keys = ["a", "b", "c", "d"];
+    let read = cluster.read_with_timeout(Read::BatchGet, &keys, timeout);
+    read.await.unwrap();
+    let sent = cluster.sent();
+    let timeouts: Vec<_> = sent.iter().map(|s| s.timeout_ms).collect();
+    assert_eq!(timeouts, [3_000, 60_000, timeout_ms]);
+    assert_eq!(sent[2].keys, bytes(&["c"]));
 }
 
 /// The keys of a region that was split are grouped again, those of other regions are not read
