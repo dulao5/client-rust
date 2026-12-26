@@ -2,7 +2,6 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::plan::{PreserveShard, PrewriteLockMode};
 use super::Keyspace;
@@ -20,7 +19,6 @@ use crate::request::NextBatch;
 use crate::request::Plan;
 use crate::request::Process;
 use crate::request::ProcessResponse;
-use crate::request::ReplicaRead;
 use crate::request::ResolveLock;
 use crate::request::RetryableMultiRegion;
 use crate::request::Shardable;
@@ -31,7 +29,6 @@ use crate::store::HasRegionErrors;
 use crate::store::RegionStore;
 use crate::transaction::HasLocks;
 use crate::transaction::LostReplies;
-use crate::transaction::ReadLockHints;
 use crate::transaction::ResolveLocksContext;
 use crate::transaction::ResolveLocksOptions;
 use crate::Result;
@@ -71,10 +68,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             plan: Dispatch {
                 request,
                 kv_client: None,
-                lock_hints: None,
-                read_timeout: None,
-                replica_read: ReplicaRead::leader(),
-                snapshot_runtime_stats: None,
                 rpc_target_observer: None,
                 rpc_trace_observer: None,
                 source_stmt: None,
@@ -83,8 +76,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 target_store_id: 0,
                 trace_send_seq: 0,
                 trace_attempt: 0,
-                request_source: Default::default(),
-                stale_read: None,
                 resource_control,
                 store_limiter,
                 replica_number: 1,
@@ -92,17 +83,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             },
             phantom: PhantomData,
         }
-    }
-
-    /// Attach a per-snapshot opt-in [`SnapshotRuntimeStats`](crate::SnapshotRuntimeStats)
-    /// accumulator (`client-go` `KVSnapshot.SetRuntimeStats`). When `None`, responses record
-    /// nothing.
-    pub fn snapshot_runtime_stats(
-        mut self,
-        stats: Option<Arc<crate::SnapshotRuntimeStats>>,
-    ) -> Self {
-        self.plan.snapshot_runtime_stats = stats;
-        self
     }
 
     /// Attach an opt-in per-attempt [`RpcTargetObserver`](crate::RpcTargetObserver) invoked
@@ -135,56 +115,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 .set_source_stmt(info.connection_id, &info.session_alias);
         }
         self.plan.source_stmt = info;
-        self
-    }
-
-    /// Configure replica-read routing (`Leader`, `Follower`, `Mixed`, `PreferLeader`, and
-    /// optional store label filters) for this request.
-    ///
-    /// Defense-in-depth: non-read requests (`!request.is_read_req()`) always remain in
-    /// [`ReplicaRead::leader()`].
-    #[must_use]
-    pub fn replica_read(mut self, replica_read: ReplicaRead) -> Self {
-        if self.plan.request.is_read_req() {
-            self.plan.replica_read = replica_read;
-        }
-        self
-    }
-
-    // go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L2
-    /// Send this read as a stale read (client-go `KVSnapshot.SetIsStalenessReadOnly`, which a
-    /// snapshot `Get` / `BatchGet` turns into `req.EnableStaleWithMixedReplicaRead()`). With
-    /// `false`, or for a request that is not a read, nothing changes.
-    ///
-    /// Replica selection follows client-go's `replicaSelector` for a stale read (`Mixed` over
-    /// all peers, learners included, keeping the `match_labels` of
-    /// [`replica_read`](Self::replica_read)): the first attempt is a stale read, a
-    /// `DataIsNotReady` moves the read to the leader without `stale_read`. After a lock the read
-    /// goes to the leader without `stale_read` (`DisableStaleReadMeetLock`), for the whole read
-    /// or, with `per_region` (a `BatchGet`), for that region.
-    #[must_use]
-    pub fn stale_read(mut self, stale_read: bool, per_region: bool) -> Self {
-        self.plan.stale_read = (stale_read && self.plan.request.is_read_req())
-            .then(|| crate::request::plan::StaleRead::new(per_region));
-        self
-    }
-
-    // go: client-go txnsnapshot.ClientHelper.SendReqCtx L2
-    /// Send the current contents of `hints` with every dispatch of this request, retries
-    /// included (client-go `ClientHelper.SendReqCtx`). Pair it with
-    /// [`resolve_lock_for_read`](PlanBuilder::resolve_lock_for_read) on the same hints.
-    pub fn read_lock_hints(mut self, hints: ReadLockHints) -> Self {
-        self.plan.lock_hints = Some(hints);
-        self
-    }
-
-    /// Send the first attempt with `timeout` as its deadline (TiDB's
-    /// `tikv_client_read_timeout`; see [`ReadTimeout`](crate::request::plan::ReadTimeout)):
-    /// the first attempt of the read, or with `per_region` the first one to each region.
-    /// `None` keeps the default timeout.
-    pub fn read_timeout(mut self, timeout: Option<Duration>, per_region: bool) -> Self {
-        self.plan.read_timeout =
-            timeout.map(|t| crate::request::plan::ReadTimeout::new(t, per_region));
         self
     }
 }
@@ -224,8 +154,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 region_backoff,
                 pd_client: self.pd_client,
                 keyspace,
-                read_hints: None,
-                lite: false,
                 prewrite_mode: PrewriteLockMode::None,
             },
             phantom: PhantomData,
@@ -282,28 +210,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P::Result: HasLocks,
     {
         self.resolve_lock_for_pessimistic_prewrite(timestamp, backoff, keyspace)
-    }
-
-    /// [`resolve_lock`](PlanBuilder::resolve_lock) for a read (client-go `ForRead`): the
-    /// transactions whose locks the read may ignore or read through are added to `hints`,
-    /// which the request (built with [`read_lock_hints`](PlanBuilder::read_lock_hints) on the
-    /// same hints) sends on its retry. `lite`: resolve only the encountered keys of small
-    /// transactions' locks (client-go `ResolveLocksOptions.Lite`; a snapshot's point get).
-    pub fn resolve_lock_for_read(
-        self,
-        timestamp: Timestamp,
-        backoff: Backoff,
-        keyspace: Keyspace,
-        hints: ReadLockHints,
-        lite: bool,
-    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
-    where
-        P::Result: HasLocks,
-    {
-        let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
-        builder.plan.read_hints = Some(hints);
-        builder.plan.lite = lite;
-        builder
     }
 
     pub fn cleanup_locks(

@@ -1203,16 +1203,6 @@ impl HasLocks for kvrpcpb::BatchGetResponse {
             )
         }
     }
-
-    fn prepend_batch_get_pairs(&mut self, mut pairs: Vec<kvrpcpb::KvPair>) {
-        // If the final response carried a region error, leave it alone so `RetryableMultiRegion`
-        // can re-shard and re-execute the original batch cleanly without duplicate pairs.
-        if self.region_error.is_some() {
-            return;
-        }
-        pairs.append(&mut self.pairs);
-        self.pairs = pairs;
-    }
 }
 
 pair_locks!(kvrpcpb::ScanResponse);

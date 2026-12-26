@@ -5,8 +5,6 @@ use std::sync::Arc;
 use futures::stream::BoxStream;
 
 use super::plan::PreserveShard;
-use super::plan::ReadTimeout;
-use super::plan::StaleRead;
 use crate::pd::PdClient;
 use crate::region::RegionWithLeader;
 use crate::request::plan::CleanupLocks;
@@ -115,11 +113,6 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.request.apply_shard(shard);
-        // A request to one region: a BatchGet's read timeout applies to its first attempt
-        // again (see `ReadTimeout`). Wrappers clone and then apply the shard, so this is the
-        // place that sees every region request.
-        self.read_timeout = self.read_timeout.as_ref().map(ReadTimeout::for_region);
-        self.stale_read = self.stale_read.as_ref().map(StaleRead::for_region);
     }
 
     fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self
@@ -129,10 +122,6 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         Dispatch {
             request: self.request.clone_then_apply_shard(shard),
             kv_client: self.kv_client.clone(),
-            lock_hints: self.lock_hints.clone(),
-            read_timeout: self.read_timeout.as_ref().map(ReadTimeout::for_region),
-            replica_read: self.replica_read.clone(),
-            snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
             rpc_target_observer: self.rpc_target_observer.clone(),
             rpc_trace_observer: self.rpc_trace_observer.clone(),
             source_stmt: self.source_stmt.clone(),
@@ -141,8 +130,6 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             target_store_id: self.target_store_id,
             trace_send_seq: self.trace_send_seq,
             trace_attempt: self.trace_attempt,
-            request_source: self.request_source.clone(),
-            stale_read: self.stale_read.as_ref().map(StaleRead::for_region),
             resource_control: self.resource_control.clone(),
             store_limiter: self.store_limiter.clone(),
             replica_number: self.replica_number,

@@ -260,27 +260,9 @@ pub struct RequestSourceState {
     /// How the first attempt read: `leader`, `follower`, or `stale_` + either (client-go
     /// `ReadType`). A retry keeps it.
     read_type: String,
-    /// Whether the last patched attempt went to the leader, for a re-attempt that is sent
-    /// again without choosing a replica (a lock retry).
-    last_leader: bool,
 }
 
 impl RequestSourceState {
-    /// Forget the read type: the next attempt is patched as a first attempt.
-    pub(crate) fn clear_read_type(&mut self) {
-        self.read_type.clear();
-    }
-
-    pub(crate) fn last_leader(&self) -> bool {
-        self.last_leader
-    }
-
-    /// Record that the next re-attempt without a new replica choice goes to the leader or not
-    /// (a stale read moved to the leader after a lock).
-    pub(crate) fn set_last_leader(&mut self, is_leader: bool) {
-        self.last_leader = is_leader;
-    }
-
     /// Whether an attempt was patched already (client-go `req.ReadType != ""`). A scan page
     /// sends every later attempt as a retry once this holds (`txnsnapshot/scan.go:254-257`).
     pub(crate) fn has_read_type(&self) -> bool {
@@ -314,7 +296,6 @@ pub(crate) fn patch_request_source(
     if input.is_empty() {
         return;
     }
-    state.last_leader = is_leader;
     let replica = if is_leader { "leader" } else { "follower" };
     ctx.request_source = if ctx.is_retry_request {
         format!("retry_{}_{replica}_{input}", state.read_type)
@@ -326,12 +307,6 @@ pub(crate) fn patch_request_source(
         };
         format!("{}_{input}", state.read_type)
     };
-}
-
-/// Whether `peer` is the region's cached leader (client-go `replicaType`:
-/// `target.peer.Id == region.GetLeaderPeerID()`).
-pub(crate) fn is_leader_peer(region: &RegionWithLeader, peer: &metapb::Peer) -> bool {
-    region.leader.as_ref().is_some_and(|l| l.id == peer.id)
 }
 
 /// The store a request is addressed to (`Context.peer.store_id`; client-go labels its RPC
