@@ -309,7 +309,6 @@ Line-by-line audit of all **359** functions in `client-go/internal/locate` (319 
   4. Leader `NotLeader(hint)` backoff (`src/request/plan.rs`, `src/transaction/transaction/scanner.rs`): charges `BoRegionMiss` on leader hint update, and `CopSender` probes followers on Leader-mode `NotLeader(None)`.
   5. `is_deadline_exceeded_server_is_busy` (`src/request/plan.rs`): checks only `server_is_busy.reason`, ignoring top-level `region_error.message` (`"Deadline is exceeded"`).
   6. `onUpdateLeader` / `switch_to_leader_mode_with_hint` (`src/request/replica.rs`): refuses switching when `not_leader`/`deadline` flags are already set and allows `Liveness::Unknown` without liveness gate.
-  7. `RegionCache::get_region_by_key` (`src/region_cache.rs`): `Error::RegionForKeyNotFound` does not retry under `BoPDRPC`.
   8. `RegionCacheMap::insert_region` (`src/region_cache.rs`): does not increment `InvalidateRegionFromCache` on evicted overlapping regions or return a stale `bool`.
   9. `RegionCache::read_through_store_by_id` (`src/region_cache.rs`): lacks per-store singleflight and `is_store_not_found_error` -> `Tombstone` transition.
 - **Additional minor L2/L3 notes recorded in `data/clientgo_funcs.tsv`**:
