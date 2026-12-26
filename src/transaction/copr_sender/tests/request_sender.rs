@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use futures::FutureExt;
 
 use super::*;
+use crate::request::plan::retry_on_region_error;
 use crate::request::region_request::ShuttingDownInTest;
 use crate::SnapshotRuntimeStats;
 
@@ -186,9 +187,18 @@ async fn a_write_does_not_bring_back_a_dead_leader() {
             }),
             ..Default::default()
         };
-        handle_region_error(pd_client.clone(), &error, store.await.unwrap())
+        let mut backoff = Backoff::time_budget(20_000).start();
+        let start = tokio::time::Instant::now();
+        let store = store.await.unwrap();
+        retry_on_region_error(pd_client.clone(), &mut backoff, error, store, false, || {})
             .await
             .unwrap();
+        assert!(backoff.total_sleep_ms() > 0);
+        let waited = Duration::from_millis(backoff.total_sleep_ms());
+        assert!(
+            start.elapsed() >= waited,
+            "charged for a wait that did not happen"
+        );
         send(&pd_client, &sender, &region, &mut bo(), Default::default())
             .await
             .unwrap();

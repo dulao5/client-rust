@@ -2650,8 +2650,9 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         if not_leader_hint_is_unreachable(pd_client.as_ref(), e) {
             // go: client-go locate.baseReplicaSelector.updateLeader L2
             // Following requests must not go to a leader that cannot answer; the cache keeps the
-            // old one until a reachable leader is named.
-            Ok(true)
+            // old one until a reachable leader is named. The cached leader may be the very peer
+            // that answered, so asking again at once would only repeat the answer.
+            Ok(false)
         } else if let Some(leader) = not_leader.leader.clone() {
             match pd_client
                 .update_leader(region_store.region_with_leader.ver_id(), leader)
