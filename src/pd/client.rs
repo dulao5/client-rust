@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use futures::prelude::*;
 use futures::stream::BoxStream;
@@ -817,7 +818,7 @@ pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl 
     diag_http: OnceLock<Arc<DiagHttpClient>>,
     /// Optional client-side resource group controller (RU calculation, PD coefficient hot-reload,
     /// and per-group `override_priority`).
-    resource_control: std::sync::RwLock<Option<Arc<crate::ResourceGroupController>>>,
+    resource_control: ArcSwapOption<crate::ResourceGroupController>,
     /// Per-client per-store in-flight request limiter (`tidb_store_limit`, `0` = unlimited).
     store_limiter: Arc<crate::store_limit::StoreLimiter>,
 }
@@ -1076,10 +1077,7 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     }
 
     fn resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
-        self.resource_control
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.resource_control.load_full()
     }
 
     fn store_limiter(&self) -> Option<&Arc<crate::store_limit::StoreLimiter>> {
@@ -1323,7 +1321,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
             low_resolution_ts: OnceLock::new(),
             safe_ts_cache: OnceLock::new(),
             diag_http: OnceLock::new(),
-            resource_control: std::sync::RwLock::new(None),
+            resource_control: ArcSwapOption::empty(),
             store_limiter: Arc::new(crate::store_limit::StoreLimiter::new(config.store_limit)),
         })
     }
@@ -1345,19 +1343,13 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
 
     /// Install or replace the client-side [`ResourceGroupController`](crate::ResourceGroupController).
     pub fn set_resource_control(&self, controller: Option<Arc<crate::ResourceGroupController>>) {
-        *self
-            .resource_control
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = controller;
+        self.resource_control.store(controller);
     }
 
     /// Return the currently installed [`ResourceGroupController`](crate::ResourceGroupController),
     /// if any.
     pub fn get_resource_control(&self) -> Option<Arc<crate::ResourceGroupController>> {
-        self.resource_control
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.resource_control.load_full()
     }
 
     pub(crate) fn pd_retry_client(&self) -> &Arc<RetryClient<Cl>> {

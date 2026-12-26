@@ -474,25 +474,28 @@ impl Backoff {
     /// other backoff is just cloned.
     // go: client-go retry.Backoffer.Fork L1
     pub fn fork(&self) -> Backoff {
-        let mut b = self.clone();
-        if let BackoffKind::TimeBudget(budget) = &mut b.kind {
-            let forked = budget.state.as_ref().map(|state| {
-                let state = state.lock().unwrap_or_else(|e| e.into_inner());
-                BudgetState {
-                    total_sleep_ms: state.total_sleep_ms,
-                    excluded_sleep_ms: state.excluded_sleep_ms,
-                    attempts: [0; BACKOFF_COUNT],
-                    // `Fork` copies `backoffSleepMS`, `backoffTimes`, and `errors`
-                    // (backoff.go:285-288).
-                    slept_ms: state.slept_ms,
-                    backoff_times: state.backoff_times,
-                    errors: state.errors.clone(),
-                    last_exhausted_type: None,
-                }
-            });
-            budget.state = forked.map(|state| Arc::new(Mutex::new(state)));
+        let BackoffKind::TimeBudget(budget) = &self.kind else {
+            return self.clone();
+        };
+        let state = budget.state.as_ref().map(|state| {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(BudgetState {
+                total_sleep_ms: state.total_sleep_ms,
+                excluded_sleep_ms: state.excluded_sleep_ms,
+                attempts: [0; BACKOFF_COUNT],
+                // `Fork` copies `backoffSleepMS`, `backoffTimes`, and `errors`
+                // (backoff.go:285-288).
+                slept_ms: state.slept_ms,
+                backoff_times: state.backoff_times,
+                errors: state.errors.clone(),
+                last_exhausted_type: None,
+            }))
+        });
+        Backoff {
+            kind: BackoffKind::TimeBudget(TimeBudget { state, ..*budget }),
+            stats_sink: self.stats_sink.clone(),
+            ..*self
         }
-        b
     }
 
     // go: client-go tikv.NewBackoffer L2
