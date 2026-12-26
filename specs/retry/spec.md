@@ -39,7 +39,7 @@ Mirrors `client-go/config/retry/{config,backoff}.go`.
 
 Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestSender.onRegionError`).
 
-| `errorpb.Error` Variant | `client-go` (`onRegionError`) | `client-rust` (`RetryableMultiRegion` / `KVScanner` / `CopSender`) | Cache Action |
+| `errorpb.Error` Variant | `client-go` (`onRegionError`) | `client-rust` (`RetryableMultiRegion` / `KVScanner`; `CopSender` does as `client-go`) | Cache Action |
 |---|---|---|---|
 | `RaftEntryTooLarge` | Terminal error immediately (`:1998`) | Terminal `Error::RegionError` immediately | None |
 | `FlashbackInProgress` (Leader) | Terminal error immediately (`:1870`) | Terminal `Error::RegionError` immediately (fallback-read retries leader on deadline) | None |
@@ -54,7 +54,7 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
 | `IsWitness` | Invalidate region cache only, `BoIsWitness`, reload (`:1858`) | Invalidate region cache only, `BackoffType::IsWitness`, reload | Region only |
 | `MismatchPeerId` | Invalidate region cache only, reload (`:2083`) | Invalidate region cache only, `BoRegionMiss`, reload | Region only |
 | `ServerIsBusy` | Retry same region with `BoTiKVServerBusy` (`:1958`) | Retry same region with `BoTiKVServerBusy` (plus 1-shot follower probe for wait=0) | None |
-| `StaleCommand` | Retry same region (`0 ms` via `replicaSelector`, or `BoStaleCmd` without selector, `:1969-1981`) | Bounded in-round retry (`0 ms` sleep via `ReplicaSelector::on_stale_command`, leader up to 10 attempts / 50 s then voters) across `RetryableMultiRegion`, `KVScanner`, and `CopSender`; falls through to round exhaustion + backoff if persistent | None |
+| `StaleCommand` | Retry same region (`0 ms` via `replicaSelector`, or `BoStaleCmd` without selector, `:1969-1981`) | Bounded in-round retry (`0 ms` sleep via `ReplicaSelector::on_stale_command`, leader up to 10 attempts / 50 s then voters) in `RetryableMultiRegion` and `KVScanner`; falls through to round exhaustion + backoff if persistent | None |
 | `ReadIndexNotReady` / `ProposalInMergingMode` | Retry same region with `BoRegionScheduling` (`:2028-2051`) | Retry same region with `BoRegionScheduling` | None |
 | `RegionNotInitialized` | Retry same region with `BoMaxRegionNotInitialized` (`:2013`) | Retry same region with `BoMaxRegionNotInitialized` | None |
 | `MaxTimestampNotSynced` | Retry same region with `BoMaxTsNotSynced` (`:2003`) | Retry same region with `BackoffType::MaxTimestampNotSynced` (no longer terminal) | None |
@@ -76,6 +76,8 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
 ---
 
 ## 4. Known Differences
+
+Coprocessor requests (`CopSender`) use `RegionRequestSender` (`src/request/region_request.rs`) and have none of differences 1, 3 and 4: they behave as the `client-go` column of the table in §2. The differences below are those of the older retry code (`RetryableMultiRegion`, `KVScanner`).
 
 1. **`NotLeader(None)` in Leader mode**: `client-go`'s `ReplicaSelector` tries the next voter peer before invalidating the cached region (`region_request.go:1815`), whereas `client-rust` in Leader mode follows `region_request.go:1821` (invalidate region cache + `BoRegionScheduling` + reload from PD).
 2. **`BackOffWeight` multiplier**: `client-go` multiplies `maxSleep` by `vars.BackOffWeight` (default `2` in TiDB sessions, `backoff.go:108-110`); `client-rust`'s `Backoff::time_budget(max_sleep_ms)` takes the effective `max_sleep_ms` directly (callers apply any weight before constructing the budget).

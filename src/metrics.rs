@@ -1037,6 +1037,31 @@ static STALE_READ_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+static REQUEST_RETRY_TIMES: LazyLock<Histogram> = LazyLock::new(|| {
+    let h = Histogram::with_opts(
+        HistogramOpts::new(
+            "request_retry_times",
+            "Bucketed histogram of how many times a region request retries.",
+        )
+        .namespace("tidb")
+        .subsystem("tikvclient")
+        .buckets(vec![
+            1.0, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0,
+        ]),
+    )
+    .expect("valid metric");
+    let _ = prometheus::register(Box::new(h.clone()));
+    h
+});
+
+/// How often a region request was sent again; one that was sent once is not counted
+/// (client-go `SendReqCtx`, internal/locate/region_request.go:1412-1414).
+pub(crate) fn request_retry_times(send_times: usize) {
+    if ENABLED && send_times > 1 {
+        REQUEST_RETRY_TIMES.observe((send_times - 1) as f64);
+    }
+}
+
 // go: client-go metrics.initShortcuts L3
 /// A region request that was still a stale read when it finished: `hit` if it was sent once,
 /// `miss` if it took retries (client-go `SendReqCtx`, internal/locate/region_request.go:1415-1421).
@@ -1432,6 +1457,7 @@ pub fn register() {
     LazyLock::force(&BATCH_WAIT_OVERLOAD);
     LazyLock::force(&BATCH_NO_AVAILABLE_CONNECTION);
     LazyLock::force(&BATCH_CLIENT_UNAVAILABLE);
+    LazyLock::force(&REQUEST_RETRY_TIMES);
     LazyLock::force(&BACKOFF_CHILDREN);
     for op in [
         RegionCacheOp::GetRegionWhenMiss,
@@ -1792,6 +1818,25 @@ mod tests {
                 assert!(text.contains(&line), "{line} missing in {text}");
             }
         }
+    }
+
+    #[cfg(feature = "client-go-metrics")]
+    #[test]
+    fn only_requests_sent_again_count_as_retries() {
+        let read = || {
+            (
+                REQUEST_RETRY_TIMES.get_sample_count(),
+                REQUEST_RETRY_TIMES.get_sample_sum(),
+            )
+        };
+        let (count, sum) = read();
+        request_retry_times(0);
+        request_retry_times(1);
+        request_retry_times(1001);
+        let (count_after, sum_after) = read();
+        // Other tests send requests at the same time.
+        assert!(count_after > count);
+        assert!(sum_after >= sum + 1000.0);
     }
 
     #[cfg(feature = "client-go-metrics")]

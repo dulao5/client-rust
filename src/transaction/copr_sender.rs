@@ -10,30 +10,16 @@
 //! - the region is addressed by its [`RegionVerId`]; when the cache no longer has that epoch,
 //!   the caller gets a response carrying an `EpochNotMatch` region error, as client-go's
 //!   `genRegionErrorResp` when `GetTiKVRPCContext` returns nil;
-//! - target peer selection uses [`ReplicaSelector`] (supporting `Leader`, `Follower`, `Mixed`,
-//!   and `PreferLeader` via [`ReplicaRead`], optional store-label matching, and live
-//!   [`StoreLiveness`](crate::store::StoreLiveness) checks), setting `Context.replica_read` and
-//!   explicitly clearing `Context.stale_read = false`; follower reads (`replica_read = true`)
-//!   never overwrite the cached region leader;
-//! - configurable short read timeouts (`< READ_TIMEOUT_SHORT`, i.e. `tikv_client_read_timeout`)
-//!   immediately fail over to untried replicas (with `replica_read = true` in `Leader` mode) on
-//!   both `ServerIsBusy("deadline is exceeded")` and gRPC `DeadlineExceeded` with zero sleep and
-//!   zero cache invalidation; when all replicas time out in the round, a pseudo `EpochNotMatch`
-//!   is returned without invalidating the region cache so the outer caller backs off
-//!   `BoRegionMiss` once and retries with the default timeout;
-//! - gRPC errors and region errors client-go retries in place (`NotLeader`, `ServerIsBusy`,
-//!   `ReadIndexNotReady`, `ProposalInMergingMode`, `RegionNotInitialized`, `StaleCommand`,
-//!   TiKV-behind `EpochNotMatch`, follower `RegionNotFound`, follower `FlashbackInProgress`) are
-//!   retried via [`ReplicaSelector`] (with `StaleCommand` retrying the leader up to 10 attempts or
-//!   stepping across candidates in non-Leader mode with zero backoff and zero cache invalidation,
-//!   only invalidating + returning fake `EpochNotMatch` if all candidates exhaust); charged waits
-//!   draw from the caller's [`Backoff`];
-//! - the region errors client-go hands back (TiKV-ahead or empty `EpochNotMatch`, leader
-//!   `RegionNotFound`, `KeyNotInRegion`, `StoreNotMatch`, out-of-region `NotLeader` hints, unknown
-//!   ones) update the cache (including inserting `EpochNotMatch.current_regions` without a PD
-//!   round-trip) and are returned in the response without sleeping here, so the caller backs off
-//!   `BoRegionMiss` once and re-splits its ranges; terminal ones (`RaftEntryTooLarge`,
-//!   `MaxTimestampNotSynced`, leader `FlashbackInProgress`, `FlashbackNotPrepared`) return `Err`;
+//! - choosing a replica, waiting and retrying are the shared request sender's
+//!   (`request/region_request.rs`), step by step as client-go: a choice of replicas
+//!   ([`ReplicaRead`], with optional store labels) that avoids stores known to be down, waits
+//!   charged to the caller's [`Backoff`], and a short read timeout
+//!   (`tikv_client_read_timeout`) that moves to the next replica without waiting;
+//! - a region error comes back in the response when the caller has to locate its ranges again:
+//!   the region changed, or no replica is left (a pseudo `EpochNotMatch`). The caller backs off
+//!   `BoRegionMiss` and splits its ranges again. Errors that another try cannot fix
+//!   (`RaftEntryTooLarge`, `FlashbackNotPrepared`, `FlashbackInProgress` from the leader) and
+//!   an exhausted backoff return `Err`;
 //! - the request's lock hints ([`ReadLockHints`]) are attached to every RPC, as
 //!   `NewClientHelper(store, &resolvedLocks, &committedLocks, false)` does.
 //!
@@ -46,8 +32,8 @@
 //! Stale reads are opt-in per request ([`CopSender::send_with_stale_read`], [`CopStaleRead`]);
 //! [`CopSender::send`] and [`CopSender::send_with_options`] never send one.
 //!
-//! Differences kept (spec §3.1.4): no learner replica read or TiFlash batch cop, and the
-//! store's estimated wait time is always zero (no load-based selection).
+//! Differences kept: no learner replica read or TiFlash batch cop, and the store's estimated
+//! wait time is always zero (no load-based selection).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -62,7 +48,6 @@ use crate::proto::errorpb;
 use crate::proto::kvrpcpb;
 use crate::proto::metapb;
 use crate::region::RegionVerId;
-use crate::region::StoreId;
 use crate::request::keyspace::{
     decode_bucket_keys, decode_cop_range, decode_lock_info_checked, decode_range_checked,
     decode_region_error_checked, encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
@@ -73,12 +58,10 @@ use crate::request::replica::ReplicaRead;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
-use crate::store::Liveness;
 use crate::transaction::expand_shared_lock;
 use crate::transaction::resolve_locks_for_read;
 use crate::transaction::LockBackoff;
 use crate::transaction::ReadLockHints;
-use crate::Error;
 use crate::Result;
 use crate::Timestamp;
 use crate::TimestampExt;
@@ -677,6 +660,7 @@ mod tests {
     use crate::metrics::BackoffType;
     use crate::region_cache::EpochNotMatchOutcome;
     use crate::request::plan::handle_region_error;
+    mod request_sender;
     mod send_sequence;
 
     use std::any::Any;
@@ -688,6 +672,9 @@ mod tests {
     use crate::mock::DeadLeaderFixture;
     use crate::mock::MockKvClient;
     use crate::mock::MockPdClient;
+    use crate::region::StoreId;
+    use crate::store::Liveness;
+    use crate::Error;
     use crate::Key;
 
     fn sender(pd: MockPdClient) -> CopSender<MockPdClient> {
@@ -1832,7 +1819,7 @@ mod tests {
 
         #[cfg(feature = "client-go-metrics")]
         let (bo_before, err_before) = {
-            metrics::register();
+            crate::metrics::register();
             (
                 cop_backoff_metric_samples(_metric_bo_label),
                 cop_region_err_metric_count(_metric_err_label, "41"),
@@ -1971,7 +1958,7 @@ mod tests {
 
         #[cfg(feature = "client-go-metrics")]
         let (bo_before, err_before) = {
-            metrics::register();
+            crate::metrics::register();
             (
                 cop_backoff_metric_samples("regionMiss"),
                 cop_region_err_metric_count("key_not_in_region", "41"),

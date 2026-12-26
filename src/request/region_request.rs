@@ -58,6 +58,43 @@ pub fn store_shutting_down(shutting_down: bool) {
     SHUTTING_DOWN.store(shutting_down, Ordering::Release);
 }
 
+fn shutting_down() -> bool {
+    #[cfg(test)]
+    if ShuttingDownInTest::is_set() {
+        return true;
+    }
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+/// Stands in for [`store_shutting_down`], which would reach the other tests of the process: the
+/// current thread goes down as long as this lives.
+#[cfg(test)]
+pub(crate) struct ShuttingDownInTest;
+
+#[cfg(test)]
+thread_local! {
+    static SHUTTING_DOWN_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+impl ShuttingDownInTest {
+    pub(crate) fn new() -> Self {
+        SHUTTING_DOWN_IN_TEST.set(true);
+        ShuttingDownInTest
+    }
+
+    fn is_set() -> bool {
+        SHUTTING_DOWN_IN_TEST.get()
+    }
+}
+
+#[cfg(test)]
+impl Drop for ShuttingDownInTest {
+    fn drop(&mut self) {
+        SHUTTING_DOWN_IN_TEST.set(false);
+    }
+}
+
 /// What one [`RegionRequestSender::send`] needs besides the request.
 pub(crate) struct RegionRequestOptions<'a> {
     pub(crate) replica_read: ReplicaRead,
@@ -168,6 +205,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             trace_send_seq,
         };
         let result = sender.run(bo, request).await;
+        metrics::request_retry_times(sender.send_times as usize);
         if sender.selector.stale_read {
             metrics::stale_read_result(sender.send_times == 1);
         }
@@ -429,7 +467,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         error: Error,
     ) -> Result<()> {
         debug!(region:? = self.ver_id, store_id = peer.store_id, error:%; "failed to send");
-        if SHUTTING_DOWN.load(Ordering::Acquire) {
+        if shutting_down() {
             return Err(Error::ShuttingDown);
         }
         if !is_grpc_error(&error) {
