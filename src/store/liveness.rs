@@ -330,6 +330,10 @@ impl Inner {
     /// client-go `startHealthCheckLoop`: probe the store every `interval` until it is
     /// reachable again (or gone), then forget it. The loop holds the state weakly and
     /// observes `shutdown_tx` so it exits promptly on `shutdown()` or `Drop`.
+    ///
+    /// The probes start on a ticker, as Go's `bgRunner.schedule` does: the time a probe takes
+    /// is part of the interval. A store that is cut off makes every probe run into its timeout,
+    /// which is as long as the interval, so the probes follow each other without a pause.
     fn spawn_health_check_loop(self: &Arc<Self>, store_id: StoreId) {
         if *self.shutdown_tx.borrow() {
             return;
@@ -338,6 +342,9 @@ impl Inner {
         let interval = self.interval;
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let fut = async move {
+            let mut ticker =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if *shutdown_rx.borrow() {
                     return;
@@ -345,7 +352,7 @@ impl Inner {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => return,
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = ticker.tick() => {}
                 }
                 if *shutdown_rx.borrow() {
                     return;
@@ -565,6 +572,24 @@ mod tests {
         assert_eq!(liveness.check(7).await, Liveness::Unreachable);
         assert_eq!(start.elapsed(), STORE_LIVENESS_TIMEOUT);
         assert_eq!(liveness.get(7), Liveness::Unreachable);
+    }
+
+    /// client-go probes on a ticker of 1 s, so a store that comes back is seen by the next
+    /// probe, not up to a second later.
+    #[tokio::test(start_paused = true)]
+    async fn probes_that_time_out_follow_each_other() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let probe: LivenessProbe = Arc::new(move |_| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            futures::future::pending().boxed()
+        });
+        let liveness = StoreLiveness::new(probe);
+        assert_eq!(liveness.check(7).await, Liveness::Unreachable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The loop's probes start 1, 2, .., 10 s after the check.
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 11);
     }
 
     #[tokio::test(start_paused = true)]
