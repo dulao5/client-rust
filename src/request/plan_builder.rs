@@ -36,6 +36,7 @@ use crate::store::HasRegionErrors;
 use crate::store::Liveness;
 use crate::store::RegionStore;
 use crate::transaction::HasLocks;
+use crate::transaction::LostReplies;
 use crate::transaction::ReadLockHints;
 use crate::transaction::ResolveLocksContext;
 use crate::transaction::ResolveLocksOptions;
@@ -95,6 +96,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 store_limiter,
                 replica_number: 1,
                 first_outcome: None,
+                lost_replies: None,
             },
             phantom: PhantomData,
         }
@@ -122,6 +124,12 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// [`RpcTraceEvent`](crate::RpcTraceEvent) after each RPC attempt completes.
     pub fn rpc_trace_observer(mut self, observer: Option<crate::RpcTraceObserver>) -> Self {
         self.plan.rpc_trace_observer = observer;
+        self
+    }
+
+    /// Remember the replies lost by a request that may commit its transaction.
+    pub(crate) fn lost_replies(mut self, lost_replies: Option<Arc<LostReplies>>) -> Self {
+        self.plan.lost_replies = lost_replies;
         self
     }
 
