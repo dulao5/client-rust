@@ -1952,6 +1952,13 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// (`reg.start_key == key && !key.is_empty()`), matching client-go `RegionCache.LocateEndKey`.
     // go: client-go locate.RegionCache.LocateEndKey L2
     pub async fn get_region_by_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
+        let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+        self.locate_end_key(key, &mut bo).await
+    }
+
+    /// [`get_region_by_end_key`](Self::get_region_by_end_key), waiting for an unavailable PD on
+    /// `bo`.
+    pub async fn locate_end_key(&self, key: &Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
         let key_bytes: &[u8] = key.into();
         let mut need_slow_path = true;
         {
@@ -1997,7 +2004,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 return Ok(region);
             }
         }
-        self.read_through_region_by_end_key(key.clone()).await
+        self.load_region_by_end_key(key.clone(), bo).await
     }
 
     /// Look up a cached region by its exact [`RegionVerId`] without querying PD.
@@ -2188,7 +2195,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
     /// Force read through by end key from PD and update the cache.
     // go: client-go locate.RegionCache.LocateEndKey L2
-    pub async fn read_through_region_by_end_key(&self, key: Key) -> Result<RegionWithLeader> {
+    async fn load_region_by_end_key(&self, key: Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
         // go-exception: client-go `LocateEndKey(nil)` makes a single `GetRegion(nil)` PD call and
         // returns the first region (a latent quirk TiDB never hits because it supplies a non-empty
         // upper bound). `client-rust` exposes unbounded end keys in reverse scans (`Key::EMPTY`),
@@ -2209,7 +2216,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
             };
             loop {
                 let region = self
-                    .retry_pd_rpc(|| {
+                    .retry_pd_rpc_on(bo, || {
                         timed_load(
                             RegionCacheOp::GetRegionWhenMiss,
                             self.inner_client.clone().get_region(cursor.clone()),
@@ -2235,7 +2242,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
 
         let key_bytes: Vec<u8> = key.into();
         let region = self
-            .retry_pd_rpc(|| {
+            .retry_pd_rpc_on(bo, || {
                 timed_load(
                     RegionCacheOp::GetRegionWhenMiss,
                     self.inner_client.clone().get_region(key_bytes.clone()),
@@ -2245,7 +2252,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
         let region = if !region.region.start_key.is_empty()
             && region.region.start_key.as_slice() == key_bytes.as_slice()
         {
-            self.retry_pd_rpc(|| {
+            self.retry_pd_rpc_on(bo, || {
                 timed_load(
                     RegionCacheOp::GetRegionWhenMiss,
                     self.inner_client.clone().get_prev_region(key_bytes.clone()),
@@ -6685,9 +6692,12 @@ mod test {
         assert_eq!(r_key.id(), 7);
         assert_eq!(client.region_calls.load(SeqCst), 3);
 
-        // `read_through_region_by_end_key` on `start_key == b"a"` exercises `get_prev_region`.
+        // `load_region_by_end_key` on `start_key == b"a"` exercises `get_prev_region`.
         let r_end = cache
-            .read_through_region_by_end_key(Key::from(b"a".to_vec()))
+            .load_region_by_end_key(
+                Key::from(b"a".to_vec()),
+                &mut Backoff::time_budget(20_000).start(),
+            )
             .await
             .unwrap();
         assert_eq!(r_end.id(), 7);

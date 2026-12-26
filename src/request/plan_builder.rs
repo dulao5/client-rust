@@ -9,8 +9,6 @@ use super::Keyspace;
 use crate::backoff::Backoff;
 use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::pd::PdClient;
-use crate::proto::metapb;
-use crate::region::RegionWithLeader;
 use crate::request::plan::{CleanupLocks, RetryableAllStores};
 use crate::request::shard::HasNextBatch;
 use crate::request::Dispatch;
@@ -140,14 +138,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
-    /// Pin the `(send_seq, attempt)` grouping coordinates for a single-region dispatch driven by
-    /// an external `SendReqCtx` loop (such as `KVScanner`).
-    pub(crate) fn rpc_trace_send(mut self, send_seq: u64, attempt: u32) -> Self {
-        self.plan.trace_send_seq = send_seq;
-        self.plan.trace_attempt = attempt;
-        self
-    }
-
     /// Configure replica-read routing (`Leader`, `Follower`, `Mixed`, `PreferLeader`, and
     /// optional store label filters) for this request.
     ///
@@ -195,14 +185,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     pub fn read_timeout(mut self, timeout: Option<Duration>, per_region: bool) -> Self {
         self.plan.read_timeout =
             timeout.map(|t| crate::request::plan::ReadTimeout::new(t, per_region));
-        self
-    }
-
-    pub(crate) fn read_timeout_state(
-        mut self,
-        timeout: Option<crate::request::plan::ReadTimeout>,
-    ) -> Self {
-        self.plan.read_timeout = timeout;
         self
     }
 }
@@ -506,38 +488,6 @@ impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
         store: RegionStore,
     ) -> Result<PlanBuilder<PdC, Dispatch<R>, Targetted>> {
         set_single_region_store(self.plan, store, self.pd_client)
-    }
-
-    /// Target the request at a specific peer of `region` with explicit `replica_read` routing.
-    ///
-    /// Defense-in-depth: `replica_read` is forced to `false` when `!request.is_read_req()`.
-    pub(crate) fn single_region_with_target(
-        mut self,
-        store: RegionStore,
-        region: &RegionWithLeader,
-        peer: &metapb::Peer,
-        replica_read: bool,
-    ) -> PlanBuilder<PdC, Dispatch<R>, Targetted> {
-        let replica_read = replica_read && self.plan.request.is_read_req();
-        self.plan.request.set_target(region, peer, replica_read);
-        self.plan.target_region_id = region.region.id;
-        self.plan.target_store_id = peer.store_id;
-        if self.plan.rpc_target_observer.is_some()
-            || self.plan.rpc_trace_observer.is_some()
-            || self
-                .plan
-                .store_limiter
-                .as_ref()
-                .is_some_and(|l| l.limit() > 0)
-        {
-            self.plan.target_addr = Some(store.store_address().to_owned());
-        }
-        self.plan.kv_client = Some(store.client);
-        PlanBuilder {
-            plan: self.plan,
-            pd_client: self.pd_client,
-            phantom: PhantomData,
-        }
     }
 }
 

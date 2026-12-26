@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Retries of point gets and batch gets on a fake cluster. Which replica a request goes to for
+//! Retries of point gets, batch gets and scans on a fake cluster. Which replica a request goes to for
 //! each kind of error is covered by the coprocessor's `send_sequence` tests: the sender is the
 //! same.
 
@@ -24,6 +24,7 @@ use crate::request::Keyspace;
 use crate::store::Liveness;
 use crate::store::StoreLiveness;
 use crate::timestamp::TimestampExt;
+use crate::transaction::ScanOptions;
 use crate::transaction::TransactionOptions;
 use crate::Backoff;
 use crate::Error;
@@ -36,9 +37,10 @@ use crate::Transaction;
 enum Read {
     Get,
     BatchGet,
+    Scan,
 }
 
-/// A `Get` or `BatchGet` that a store got.
+/// A read that a store got. `keys` of a scan are its two bounds.
 #[derive(Clone, Debug)]
 struct Sent {
     keys: Vec<Vec<u8>>,
@@ -125,6 +127,11 @@ impl Cluster {
                     let response = batch_get_response(reply, &get.keys);
                     return response.map(|r| Box::new(r) as Box<dyn Any>);
                 }
+                if let Some(scan) = request.downcast_ref::<kvrpcpb::ScanRequest>() {
+                    let bounds = vec![scan.start_key.clone(), scan.end_key.clone()];
+                    let reply = reply(&scan.context, bounds);
+                    return scan_response(reply, scan).map(|r| Box::new(r) as Box<dyn Any>);
+                }
                 if request.is::<kvrpcpb::CheckTxnStatusRequest>() {
                     return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
                         commit_version: 60,
@@ -199,6 +206,17 @@ impl Cluster {
                 found.sort();
                 assert_eq!(found, bytes(keys));
             }
+            Read::Scan => {
+                let options = ScanOptions::new().read_timeout(read_timeout).batch_size(2);
+                let last = format!("{}\0", keys[keys.len() - 1]);
+                let mut scanner = txn.owned_scanner((keys[0].to_owned()..last).into(), options);
+                let mut found: Vec<Vec<u8>> = Vec::new();
+                while let Some(pair) = scanner.next().await? {
+                    assert_eq!(pair.1, b"v");
+                    found.push(pair.0.into());
+                }
+                assert_eq!(found, bytes(keys));
+            }
         }
         Ok(())
     }
@@ -269,6 +287,23 @@ fn batch_get_response(reply: Reply, keys: &[Vec<u8>]) -> Result<kvrpcpb::BatchGe
     Ok(response)
 }
 
+/// The keys `a` to `z` exist.
+fn scan_response(reply: Reply, scan: &kvrpcpb::ScanRequest) -> Result<kvrpcpb::ScanResponse> {
+    let limit = scan.limit as usize;
+    let keys: Vec<_> = (b'a'..=b'z')
+        .map(|key| vec![key])
+        .filter(|key| *key >= scan.start_key)
+        .filter(|key| scan.end_key.is_empty() || *key < scan.end_key)
+        .take(limit)
+        .collect();
+    let response = batch_get_response(reply, &keys)?;
+    Ok(kvrpcpb::ScanResponse {
+        region_error: response.region_error,
+        pairs: response.pairs,
+        ..Default::default()
+    })
+}
+
 fn region_not_found() -> Reply {
     Reply::RegionError(Box::new(errorpb::Error {
         region_not_found: Some(Default::default()),
@@ -281,7 +316,7 @@ fn region_not_found() -> Reply {
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_send_error_is_retried_at_a_reachable_leader(
-    #[values(Read::Get, Read::BatchGet)] read: Read,
+    #[values(Read::Get, Read::BatchGet, Read::Scan)] read: Read,
     #[values(
         tonic::Code::Unavailable,
         tonic::Code::DeadlineExceeded,
@@ -304,7 +339,9 @@ async fn a_send_error_is_retried_at_a_reachable_leader(
 /// A store that does not answer in time may be down.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn after_a_timeout_a_dead_leader_is_left(#[values(Read::Get, Read::BatchGet)] read: Read) {
+async fn after_a_timeout_a_dead_leader_is_left(
+    #[values(Read::Get, Read::BatchGet, Read::Scan)] read: Read,
+) {
     let cluster = Cluster::new(|_, sent, _| match sent.store_id {
         41 => Reply::Failed(tonic::Code::DeadlineExceeded),
         _ => Reply::Values,
@@ -320,7 +357,7 @@ async fn after_a_timeout_a_dead_leader_is_left(#[values(Read::Get, Read::BatchGe
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_leader_that_stays_busy_is_left_after_ten_attempts(
-    #[values(Read::Get, Read::BatchGet)] read: Read,
+    #[values(Read::Get, Read::BatchGet, Read::Scan)] read: Read,
 ) {
     let cluster = Cluster::new(|_, sent, _| match sent.store_id {
         41 => Reply::RegionError(Box::new(errorpb::Error {
@@ -444,6 +481,7 @@ async fn a_batch_get_follows_a_split() {
 #[rstest]
 #[case(Read::Get, 30_000)]
 #[case(Read::BatchGet, 60_000)]
+#[case(Read::Scan, 60_000)]
 #[tokio::test(start_paused = true)]
 async fn a_request_has_a_deadline(#[case] read: Read, #[case] timeout_ms: u64) {
     let cluster = Cluster::new(|_, _, _| Reply::Values);
@@ -452,4 +490,79 @@ async fn a_request_has_a_deadline(#[case] read: Read, #[case] timeout_ms: u64) {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].timeout_ms, timeout_ms);
     assert!(!sent[0].replica_read);
+}
+
+/// A page ends with its region; after a split the scan goes on with the new regions.
+#[tokio::test(start_paused = true)]
+async fn a_scan_follows_a_split() {
+    let cluster = Cluster::new(|n, _, regions| match n {
+        1 => {
+            *regions.lock().unwrap() = vec![region(2, "", "d", 43), region(3, "d", "", 42)];
+            region_not_found()
+        }
+        _ => Reply::Values,
+    });
+    cluster
+        .read(Read::Scan, &["a", "b", "c", "d", "e"])
+        .await
+        .unwrap();
+    let sent: Vec<_> = cluster
+        .sent()
+        .into_iter()
+        .map(|s| (s.region_id, s.store_id, s.keys))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (1, 41, bytes(&["a", "e\0"])),
+            (1, 41, bytes(&["b\0", "e\0"])),
+            (2, 43, bytes(&["b\0", "d"])),
+            (3, 42, bytes(&["d", "e\0"])),
+        ]
+    );
+}
+
+/// A locked pair is read by a point get; the page is not read again.
+#[tokio::test(start_paused = true)]
+async fn a_scan_reads_a_locked_key_alone() {
+    let cluster = Cluster::new(|n, _, _| match n {
+        0 => Reply::Locked("a"),
+        _ => Reply::Values,
+    });
+    cluster.read(Read::Scan, &["a", "b", "c"]).await.unwrap();
+    let keys: Vec<_> = cluster.sent().into_iter().map(|s| s.keys).collect();
+    assert_eq!(
+        keys,
+        [bytes(&["a", "c\0"]), bytes(&["a"]), bytes(&["b\0", "c\0"])]
+    );
+}
+
+/// The budget is for one `next`: a long scan with an error on each page does not run out of it.
+#[tokio::test(start_paused = true)]
+async fn each_pair_of_a_scan_has_its_own_budget() {
+    let busy = || {
+        Reply::RegionError(Box::new(errorpb::Error {
+            read_index_not_ready: Some(Default::default()),
+            ..Default::default()
+        }))
+    };
+    // Eight errors before each page take about a second.
+    let cluster = Cluster::new(move |n, _, _| if n % 9 < 8 { busy() } else { Reply::Values });
+    let options = TransactionOptions::new_optimistic()
+        .retry_options(RetryOptions::new(
+            Backoff::time_budget(1_500),
+            Backoff::time_budget(1_500),
+        ))
+        .read_only();
+    let timestamp = Timestamp::from_version(100);
+    let txn = Transaction::new(timestamp, cluster.pd.clone(), options, Keyspace::Disable);
+    let start = Instant::now();
+    let range = "a".to_owned().."k".to_owned();
+    let mut scanner = txn.owned_scanner(range.into(), ScanOptions::new().batch_size(2));
+    let mut pairs = 0;
+    while scanner.next().await.unwrap().is_some() {
+        pairs += 1;
+    }
+    assert_eq!(pairs, 10);
+    assert!(start.elapsed() > Duration::from_millis(1_500));
 }

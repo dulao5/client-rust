@@ -9157,9 +9157,9 @@ mod test {
                 Error::BackoffExhausted {
                     kind: BackoffType::RegionMiss,
                     ref last,
-                } if matches!(**last, Error::RegionError(ref re) if re.data_is_not_ready.is_some())
+                } if matches!(**last, Error::RegionError(ref re) if re.epoch_not_match.is_some())
             ),
-            "expected scanner BackoffExhausted(RegionMiss, DataIsNotReady), got {scan_err:?}"
+            "expected scanner BackoffExhausted(RegionMiss, fake EpochNotMatch), got {scan_err:?}"
         );
         let scan_attempts = attempts.load(Ordering::SeqCst);
         assert!(
@@ -9247,9 +9247,9 @@ mod test {
                 Error::BackoffExhausted {
                     kind: BackoffType::RegionMiss,
                     ref last,
-                } if matches!(**last, Error::RegionError(ref re) if re.stale_command.is_some())
+                } if matches!(**last, Error::RegionError(ref re) if re.epoch_not_match.is_some())
             ),
-            "expected scanner BackoffExhausted(RegionMiss, StaleCommand), got {scan_err:?}"
+            "expected scanner BackoffExhausted(RegionMiss, fake EpochNotMatch), got {scan_err:?}"
         );
         let scan_attempts = attempts.load(Ordering::SeqCst);
         assert!(

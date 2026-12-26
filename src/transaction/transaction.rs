@@ -20,7 +20,6 @@ use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::proto::kvrpcpb;
 use crate::proto::pdpb::Timestamp;
-use crate::request::Collect;
 use crate::request::CollectError;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
@@ -1020,15 +1019,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         reverse: bool,
     ) -> Result<impl Iterator<Item = KvPair>> {
         self.check_allow_operation().await?;
-        let timestamp = self.timestamp.clone();
-        let rpc = self.rpc.clone();
-        let retry_options = self.options.retry_options.for_read();
         let keyspace = self.keyspace;
-        let read_ctx = OwnedReadContext::from_options(&self.options);
-        let rpc_target_observer = self.rpc_target_observer.clone();
-        let rpc_trace_observer = self.rpc_trace_observer.clone();
-        let source_stmt = self.source_stmt.clone();
-        let range = range.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let range = range.into();
+        let options = ScanOptions::new().key_only(key_only).reverse(reverse);
+        let scanner = KVScanner::from_transaction(self, range.clone(), options);
+        let range = range.encode_keyspace(keyspace, KeyMode::Txn);
 
         self.buffer
             .scan_and_fetch(
@@ -1036,26 +1031,10 @@ impl<PdC: PdClient> Transaction<PdC> {
                 limit,
                 !key_only,
                 reverse,
-                move |new_range, new_limit| async move {
-                    let mut request = new_scan_request(
-                        new_range,
-                        timestamp.clone(),
-                        new_limit,
-                        key_only,
-                        reverse,
-                    );
-                    apply_read_context(&read_ctx, &mut request.context);
-                    let plan = PlanBuilder::new(rpc, keyspace, request)
-                        .replica_read(read_ctx.replica_read.clone())
-                        .rpc_target_observer(rpc_target_observer)
-                        .rpc_trace_observer(rpc_trace_observer)
-                        .source_stmt(source_stmt)
-                        .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
-                        .lock_region_backoff(retry_options.region_backoff.clone())
-                        .retry_multi_region(retry_options.region_backoff)
-                        .merge(Collect)
-                        .plan();
-                    plan.execute().await.map(|r| r.into_iter().collect())
+                move |_, limit| async move {
+                    let pairs = scanner.collect(limit).await?;
+                    let encode = |pair: KvPair| pair.encode_keyspace(keyspace, KeyMode::Txn);
+                    Ok(pairs.into_iter().map(encode).collect())
                 },
             )
             .await
@@ -5022,7 +5001,7 @@ mod tests {
             .collect();
 
         // Owned KVScanner inherits non-timeout Context fields from TransactionOptions, while
-        // scan read_timeout stays 0 unless explicitly set on ScanOptions (client-go scan.go:265).
+        // the scan timeout stays 60 s unless explicitly set on ScanOptions (client-go scan.go:265).
         let scan_opts = super::ScanOptions::default()
             .reverse(true)
             .key_only(true)
@@ -5069,8 +5048,8 @@ mod tests {
             vec![
                 expected_base("get", false, false, 0, 750),
                 expected_base("batch_get", false, false, 0, 750),
-                expected_base("scan", false, false, 0, 0),
-                expected_base("scan", true, true, 3, 0),
+                expected_base("scan", false, false, 0, 60_000),
+                expected_base("scan", true, true, 3, 60_000),
                 expected_base("scan", true, true, 3, 250),
                 expected_base("get", false, false, 0, 750),
             ]

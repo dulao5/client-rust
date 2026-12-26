@@ -585,17 +585,17 @@ impl PdClient for MockPdClient {
     }
 
     async fn region_for_end_key(&self, end_key: &Key) -> Result<RegionWithLeader> {
-        if let Some(hook) = &self.region_for_end_key_hook {
-            return hook(end_key);
-        }
-        let region = if Self::region1().contains_by_end(end_key) {
+        let region = if let Some(hook) = &self.region_for_end_key_hook {
+            hook(end_key)?
+        } else if Self::region1().contains_by_end(end_key) {
             Self::region1()
         } else if Self::region2().contains_by_end(end_key) {
             Self::region2()
         } else {
             Self::region3()
         };
-
+        let mut located = self.located.lock().unwrap();
+        located.insert(region.ver_id(), Some(region.clone()));
         Ok(region)
     }
 

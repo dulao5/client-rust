@@ -2,7 +2,8 @@
 
 //! The point get and the batch get of a snapshot: client-go's `KVSnapshot.get` and
 //! `KVSnapshot.batchGetKeysByRegions` (`txnkv/txnsnapshot/snapshot.go`), on top of
-//! [`RegionRequestSender`].
+//! [`RegionRequestSender`]. Scans ([`KVScanner`](super::KVScanner)) send their requests and
+//! resolve their locks with it too.
 //!
 //! The sender deals with one region. The loops here locate the keys, again after a region error,
 //! and resolve the locks the read meets.
@@ -21,9 +22,11 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 
 use super::lock::resolve_locks_for_read;
+use super::lock::resolve_locks_with_expiry;
 use super::lock::HasLocks;
 use super::lock::LockBackoff;
 use super::lock::ReadLockHints;
+use super::lock::ReadLocks;
 use super::lock::ResolvingLocksGuard;
 use super::requests::new_batch_get_request;
 use super::requests::new_get_request;
@@ -80,7 +83,11 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
     // go: client-go txnsnapshot.KVSnapshot.get L2
     /// The value of `key`, `None` if there is none.
     pub(super) async fn get(&self, key: Key) -> Result<Option<Value>> {
-        let mut bo = self.start_backoff();
+        self.get_on(&mut self.start_backoff(), key).await
+    }
+
+    /// [`Self::get`] on the budget of the caller.
+    pub(super) async fn get_on(&self, bo: &mut Backoff, key: Key) -> Result<Option<Value>> {
         let mut request = new_get_request(key.clone().into(), self.timestamp.version());
         apply_read_context(&self.read_ctx, &mut request.context);
         self.prepare(&mut request);
@@ -98,24 +105,22 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         loop {
             // go: client-go txnsnapshot.KVSnapshot.get beforeSendPointGet L1
             fail_point!("before-send-point-get");
-            let region = self.rpc.locate_key(&key, &mut bo).await?;
+            let region = self.rpc.locate_key(&key, bo).await?;
             let timeout = read_timeout.take().unwrap_or(READ_TIMEOUT_SHORT);
             let sent = self
                 .send::<kvrpcpb::GetResponse>(
-                    &mut bo,
+                    bo,
                     &mut request,
                     &mut state,
                     &region.ver_id(),
                     Some(region),
-                    timeout,
+                    self.options(timeout),
                 )
                 .await?;
             let mut response = match sent {
                 Ok(response) => response,
                 Err(region_error) => {
-                    backoff_on_region_error(&mut bo, region_error)
-                        .boxed()
-                        .await?;
+                    backoff_on_region_error(bo, region_error).boxed().await?;
                     continue;
                 }
             };
@@ -141,7 +146,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
                 Some(_) => {}
             }
             locks
-                .get_or_insert_with(|| Box::new(LockWaiter::new(self, &bo, true)))
+                .get_or_insert_with(|| Box::new(LockWaiter::new(self, bo, true)))
                 .resolve(vec![lock])
                 .boxed()
                 .await?;
@@ -243,7 +248,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
                     &mut state,
                     &ver_id,
                     located.take(),
-                    timeout,
+                    self.options(timeout),
                 )
                 .await?;
             source = state.source;
@@ -303,7 +308,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         }
     }
 
-    fn start_backoff(&self) -> Backoff {
+    pub(super) fn start_backoff(&self) -> Backoff {
         let mut bo = self
             .retry_options
             .region_backoff
@@ -315,7 +320,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         bo
     }
 
-    fn prepare(&self, request: &mut dyn Request) {
+    pub(super) fn prepare(&self, request: &mut dyn Request) {
         // go: client-go apicodec.setAPICtx L3
         request.set_api_version(self.keyspace.api_version());
         if let Some(info) = &self.source_stmt {
@@ -323,31 +328,35 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
         }
     }
 
-    fn request_state(&self, stale_read: bool) -> RequestState {
+    pub(super) fn request_state(&self, stale_read: bool) -> RequestState {
         RequestState::new(self.read_ctx.replica_read.kind, stale_read)
     }
 
-    // go: client-go txnsnapshot.ClientHelper.SendReqCtx L2
-    /// Sends `request` to a region, see [`RegionRequestSender::send`]. The inner error is a
-    /// region error the sender gave back.
-    async fn send<Resp: HasRegionError + Any + Send>(
-        &self,
-        bo: &mut Backoff,
-        request: &mut dyn Request,
-        state: &mut RequestState,
-        ver_id: &RegionVerId,
-        located: Option<RegionWithLeader>,
-        timeout: Duration,
-    ) -> Result<std::result::Result<Box<Resp>, Box<errorpb::Error>>> {
-        request.set_max_execution_duration(timeout);
-        let options = RegionRequestOptions {
+    pub(super) fn options(&self, timeout: Duration) -> RegionRequestOptions<'_> {
+        RegionRequestOptions {
             match_labels: &self.read_ctx.replica_read.match_labels,
             timeout,
             lock_hints: Some(&self.hints),
             rpc_target_observer: self.rpc_target_observer.as_ref(),
             rpc_trace_observer: self.rpc_trace_observer.as_ref(),
             runtime_stats: self.runtime_stats.as_deref(),
-        };
+        }
+    }
+
+    // go: client-go txnsnapshot.ClientHelper.SendReqCtx L2
+    /// Sends `request` to a region, see [`RegionRequestSender::send`]. The inner error is a
+    /// region error the sender gave back.
+    pub(super) async fn send<Resp: HasRegionError + Any + Send>(
+        &self,
+        bo: &mut Backoff,
+        request: &mut dyn Request,
+        state: &mut RequestState,
+        ver_id: &RegionVerId,
+        located: Option<RegionWithLeader>,
+        options: RegionRequestOptions<'_>,
+    ) -> Result<std::result::Result<Box<Resp>, Box<errorpb::Error>>> {
+        request.set_max_execution_duration(options.timeout);
+        let runtime_stats = options.runtime_stats;
         let sent = RegionRequestSender::send::<Resp>(
             &self.rpc, bo, request, state, ver_id, located, options,
         )
@@ -362,7 +371,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
             return Ok(Err(Box::new(region_error)));
         }
         metrics::snapshot_read_sli(response.as_ref());
-        if let Some(stats) = &self.runtime_stats {
+        if let Some(stats) = runtime_stats {
             stats.record_response(response.as_ref());
         }
         Ok(Ok(response))
@@ -370,7 +379,7 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
 }
 
 /// The locks one loop met, and its waits for them.
-struct LockWaiter<'a, PdC: PdClient> {
+pub(super) struct LockWaiter<'a, PdC: PdClient> {
     read: &'a SnapshotRead<PdC>,
     region_backoff: Backoff,
     lock_backoff: Backoff,
@@ -383,7 +392,7 @@ struct LockWaiter<'a, PdC: PdClient> {
 
 impl<'a, PdC: PdClient> LockWaiter<'a, PdC> {
     /// `bo`: the budget of the loop.
-    fn new(read: &'a SnapshotRead<PdC>, bo: &Backoff, lite: bool) -> Self {
+    pub(super) fn new(read: &'a SnapshotRead<PdC>, bo: &Backoff, lite: bool) -> Self {
         let own = &read.retry_options.lock_backoff;
         let lock_backoff = if bo.is_time_budget() && own.is_time_budget() {
             bo.clone()
@@ -428,17 +437,50 @@ impl<'a, PdC: PdClient> LockWaiter<'a, PdC> {
             .await?
         };
         read.hints.record(version, &resolved);
-        if !resolved.live.is_empty() {
-            self.waits
-                .wait_or_exhausted(resolved.ms_before_expired, read.rpc.clone(), resolved.live)
-                .await?;
+        self.wait(resolved).await
+    }
+
+    // go: client-go txnsnapshot.Scanner.getData L3
+    /// As [`resolve`](Self::resolve), for a lock that kept a scan from returning anything: also a
+    /// lock the read could have read through is resolved or waited for.
+    pub(super) async fn resolve_for_scan(&mut self, lock: Box<kvrpcpb::LockInfo>) -> Result<()> {
+        let locks = vec![*lock];
+        if self.lock_backoff.is_none() {
+            return Err(Error::ResolveLockError(locks));
         }
-        Ok(())
+        let read = self.read;
+        self.resolving
+            .record_or_update(read.timestamp.version(), &locks, read.keyspace);
+        let resolved = resolve_locks_with_expiry(
+            locks,
+            read.timestamp.clone(),
+            read.rpc.clone(),
+            read.keyspace,
+            self.region_backoff.clone(),
+            read.rpc_target_observer.clone(),
+            read.rpc_trace_observer.clone(),
+            read.source_stmt.clone(),
+        )
+        .await?;
+        self.wait(resolved).await
+    }
+
+    async fn wait(&mut self, resolved: ReadLocks) -> Result<()> {
+        if resolved.live.is_empty() {
+            return Ok(());
+        }
+        let ms_before_expired = resolved.ms_before_expired;
+        self.waits
+            .wait_or_exhausted(ms_before_expired, self.read.rpc.clone(), resolved.live)
+            .await
     }
 }
 
 /// Waits before the keys are located again, unless TiKV said what the regions are now.
-async fn backoff_on_region_error(bo: &mut Backoff, error: Box<errorpb::Error>) -> Result<()> {
+pub(super) async fn backoff_on_region_error(
+    bo: &mut Backoff,
+    error: Box<errorpb::Error>,
+) -> Result<()> {
     // go: client-go locate.IsFakeRegionError L1
     let regions_known = error
         .epoch_not_match
