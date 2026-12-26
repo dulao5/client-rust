@@ -7,8 +7,8 @@
 //! One [`BatchConn`] per store address (client-go `batchConn`): callers put their request on a
 //! bounded channel and wait for the answer on a oneshot. One send-loop task per store collects
 //! what is pending into a `BatchCommandsRequest` (client-go `batchSendLoop`) and writes it to
-//! one of the store's connections, round-robin (`getClientAndSend`). Each connection carries
-//! one long-lived `BatchCommands` stream with its own receive-loop task
+//! the least loaded of the store's connections (`getClientAndSend` takes turns). Each
+//! connection carries one long-lived `BatchCommands` stream with its own receive-loop task
 //! (`batchCommandsClient.batchRecvLoop`) that hands each response to its caller by request id
 //! and recreates the stream after a failure (`recreateStreamingClient`).
 //!
@@ -262,6 +262,7 @@ impl BatchConn {
                     state: Mutex::new(StreamState::default()),
                     batched: Mutex::new(HashMap::new()),
                     sent: AtomicI64::new(0),
+                    last_failure: LastFailure::new(),
                     limit: cfg.max_concurrency_request_limit,
                     tikv_load: load.clone(),
                     track_load: !cfg.max_batch_wait_time.is_zero(),
@@ -700,7 +701,10 @@ impl SendLoop {
         let mut chosen = None;
         let mut reasons = Vec::new();
         // The loop below starts after `self.index`.
-        let first = least_loaded(n, self.index, |i| clients[i].sent.load(Ordering::Relaxed));
+        let first = least_loaded(n, self.index, |i| {
+            let c = &clients[i];
+            (c.last_failure.is_recent(), c.sent.load(Ordering::Relaxed))
+        });
         self.index = (first + n - 1) % n;
         for _ in 0..n {
             self.index = (self.index + 1) % n;
@@ -766,11 +770,55 @@ impl SendLoop {
 /// threads, chosen when the connection opens, so some threads often serve two or three of the
 /// connections of a server and others none. Taking turns then keeps the crowded thread full while
 /// the others wait; its connections answer later, and the load tells.
-fn least_loaded(n: usize, last: usize, load: impl Fn(usize) -> i64) -> usize {
+///
+/// The load is compared after "its stream failed just now": a failed connection has nothing in
+/// flight, so one that fails again and again would otherwise get most of the batches.
+fn least_loaded(n: usize, last: usize, load: impl Fn(usize) -> (bool, i64)) -> usize {
     (1..=n)
         .map(|i| (last + i) % n)
         .min_by_key(|&i| load(i))
         .expect("a store has at least one connection")
+}
+
+/// When the stream of a connection last failed, in milliseconds since `start` plus one; 0 is
+/// "not within [`LastFailure::RECENT`]", which costs the send loop no look at the clock.
+struct LastFailure {
+    start: Instant,
+    at: AtomicU64,
+}
+
+impl LastFailure {
+    const RECENT: Duration = Duration::from_millis(500);
+
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            at: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64 + 1
+    }
+
+    fn record(&self) {
+        self.at.store(self.now(), Ordering::Relaxed);
+    }
+
+    fn is_recent(&self) -> bool {
+        let at = self.at.load(Ordering::Relaxed);
+        if at == 0 {
+            return false;
+        }
+        if self.now().saturating_sub(at) < Self::RECENT.as_millis() as u64 {
+            return true;
+        }
+        // Unless it failed again meanwhile.
+        let _ = self
+            .at
+            .compare_exchange(at, 0, Ordering::Relaxed, Ordering::Relaxed);
+        false
+    }
 }
 
 /// Fails the requests still waiting on a connection when its receive loop ends, also by a
@@ -862,6 +910,7 @@ struct BatchCommandsClient {
     /// client-go `batched`: the callers waiting for a response, by request id.
     batched: Mutex<HashMap<u64, oneshot::Sender<BatchSendResult>>>,
     sent: AtomicI64,
+    last_failure: LastFailure,
     limit: i64,
     tikv_load: Arc<AtomicU64>,
     track_load: bool,
@@ -1098,6 +1147,8 @@ impl BatchCommandsClient {
             );
             // go: client-go client.batchCommandsClient.recreateStreamingClient L2
             let unavailable_since = Instant::now();
+            // Before the pending requests fail and the load drops to 0.
+            self.last_failure.record();
             {
                 // go: client-go client.tryLock.lockForRecreate L2
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1407,7 +1458,7 @@ mod tests {
             req: tonic::Request<tonic::Streaming<BatchCommandsRequest>>,
         ) -> Self::Future {
             let fake = self.0.clone();
-            fake.streams.fetch_add(1, Ordering::SeqCst);
+            let stream_no = fake.streams.fetch_add(1, Ordering::SeqCst);
             fake.open.fetch_add(1, Ordering::SeqCst);
             let mut inbound = req.into_inner();
             let (tx, rx) = stream_mpsc::unbounded();
@@ -1439,6 +1490,7 @@ mod tests {
                                 return;
                             }
                             b"big" => vec![7; BIG],
+                            b"stream" => stream_no.to_string().into_bytes(),
                             _ => key,
                         };
                         let resp = BatchCommandsResponse {
@@ -1625,7 +1677,7 @@ mod tests {
 
     #[test]
     fn a_batch_goes_to_the_least_loaded_connection() {
-        let next = |last, load: &[i64]| least_loaded(load.len(), last, |i| load[i]);
+        let next = |last, load: &[i64]| least_loaded(load.len(), last, |i| (false, load[i]));
         // Equal load: in turn.
         assert_eq!(next(0, &[0, 0, 0]), 1);
         assert_eq!(next(2, &[5, 5, 5]), 0);
@@ -1634,6 +1686,21 @@ mod tests {
         assert_eq!(next(3, &[3, 3, 9, 3]), 0);
         assert_eq!(next(0, &[1, 7, 4, 2]), 0);
         assert_eq!(next(0, &[8]), 0);
+    }
+
+    #[test]
+    fn a_connection_that_failed_just_now_comes_last() {
+        let failed = LastFailure::new();
+        assert!(!failed.is_recent());
+        failed.record();
+        assert!(failed.is_recent());
+        let next = |last, load: &[(bool, i64)]| least_loaded(load.len(), last, |i| load[i]);
+        assert_eq!(next(0, &[(false, 7), (true, 0), (false, 9)]), 0);
+        // All failed (the store restarted): the load decides again.
+        assert_eq!(next(0, &[(true, 7), (true, 0), (true, 9)]), 1);
+        std::thread::sleep(LastFailure::RECENT + Duration::from_millis(20));
+        assert!(!failed.is_recent());
+        assert_eq!(failed.at.load(Ordering::Relaxed), 0);
     }
 
     /// A request without an answer fails at its deadline (client-go "wait recvLoop timeout"),
@@ -1658,6 +1725,37 @@ mod tests {
 
         assert_eq!(value_of(&client, &get("a")).await.unwrap(), b"a");
         assert_eq!(fake.streams.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connection whose stream failed has nothing in flight. It is not the first choice because
+    /// of that: one that answers and fails, again and again, would get most of the requests.
+    #[tokio::test]
+    async fn a_failed_connection_is_avoided_while_another_works() {
+        let fake = FakeTikv::default();
+        let addr = start_fake(fake.clone()).await;
+        let client = TikvConnect::new(
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(10),
+            usize::MAX,
+        )
+        .with_connection_count(2)
+        .connect(&addr)
+        .await
+        .unwrap();
+        let mut used = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            used.insert(value_of(&client, &get("stream")).await.unwrap());
+        }
+        assert_eq!(used.len(), 2, "both connections are in use");
+        value_of(&client, &get("drop")).await.unwrap_err();
+        // The failed connection has a new stream.
+        while fake.streams.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..6 {
+            let stream = value_of(&client, &get("stream")).await.unwrap();
+            assert!(used.contains(&stream), "stream {stream:?} just failed");
+        }
     }
 
     /// When the stream fails, every request in flight on it fails at once with the stream's
@@ -2010,6 +2108,7 @@ mod tests {
             state: Mutex::new(StreamState::default()),
             batched: Mutex::new(HashMap::new()),
             sent: AtomicI64::new(1),
+            last_failure: LastFailure::new(),
             limit: i64::MAX,
             tikv_load: Arc::new(AtomicU64::new(0)),
             track_load: false,
@@ -2038,6 +2137,7 @@ mod tests {
             state: Mutex::new(StreamState::default()),
             batched: Mutex::new(HashMap::new()),
             sent: AtomicI64::new(1),
+            last_failure: LastFailure::new(),
             limit: i64::MAX,
             tikv_load: Arc::new(AtomicU64::new(0)),
             track_load: false,
