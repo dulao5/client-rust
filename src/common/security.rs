@@ -272,31 +272,20 @@ impl SecurityManager {
         Ok(factory(ch))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// Always goes through `connect_with_connector`: tonic's plain `Endpoint::connect` applies the
+    /// connect timeout to DNS and TCP only, so a peer that never answers the TLS handshake would
+    /// hang the dial.
     async fn connect_endpoint(
         &self,
         endpoint: Endpoint,
         timeout: Option<Duration>,
     ) -> std::result::Result<Channel, tonic::transport::Error> {
-        if let Some(user_timeout) = self.resolved_tcp_user_timeout() {
-            let connector = TcpUserTimeoutConnector::new(
-                self.resolved_tcp_keepalive(),
-                timeout,
-                Some(user_timeout),
-            );
-            endpoint.connect_with_connector(connector).await
-        } else {
-            endpoint.connect().await
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    async fn connect_endpoint(
-        &self,
-        endpoint: Endpoint,
-        _timeout: Option<Duration>,
-    ) -> std::result::Result<Channel, tonic::transport::Error> {
-        endpoint.connect().await
+        let connector = TcpConnector::new(
+            self.resolved_tcp_keepalive(),
+            timeout,
+            self.resolved_tcp_user_timeout(),
+        );
+        endpoint.connect_with_connector(connector).await
     }
 
     pub(crate) async fn build_endpoint(&self, addr: &str) -> Result<Endpoint> {
@@ -371,8 +360,7 @@ impl SecurityManager {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod linux_tcp_user_timeout {
+mod tcp_connector {
     use std::future::Future;
     use std::io;
     use std::pin::Pin;
@@ -386,16 +374,17 @@ mod linux_tcp_user_timeout {
     use tonic::codegen::Service;
     use tonic::transport::Uri;
 
-    /// Wraps hyper's `HttpConnector` to apply Linux `TCP_USER_TIMEOUT` on every newly opened TCP
+    /// Wraps hyper's `HttpConnector` to apply `TCP_USER_TIMEOUT` on every newly opened TCP
     /// socket (including reconnects), matching `grpc-go`'s `newHTTP2Client`
-    /// (`internal/transport/http2_client.go:270-275`).
+    /// (`internal/transport/http2_client.go:270-275`). Other platforms than Linux have no such
+    /// option; there the socket is left as it is.
     #[derive(Clone)]
-    pub(super) struct TcpUserTimeoutConnector {
+    pub(super) struct TcpConnector {
         inner: HttpConnector,
         tcp_user_timeout: Option<Duration>,
     }
 
-    impl TcpUserTimeoutConnector {
+    impl TcpConnector {
         pub(super) fn new(
             tcp_keepalive: Option<Duration>,
             connect_timeout: Option<Duration>,
@@ -417,11 +406,17 @@ mod linux_tcp_user_timeout {
     }
 
     // go: client-go grpc-go/internal/syscall.SetTCPUserTimeout L1
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn apply_tcp_user_timeout(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
         socket2::SockRef::from(stream).set_tcp_user_timeout(Some(timeout))
     }
 
-    impl Service<Uri> for TcpUserTimeoutConnector {
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn apply_tcp_user_timeout(_stream: &TcpStream, _timeout: Duration) -> io::Result<()> {
+        Ok(())
+    }
+
+    impl Service<Uri> for TcpConnector {
         type Response = TokioIo<TcpStream>;
         type Error = Box<dyn std::error::Error + Send + Sync>;
         type Future =
@@ -454,8 +449,7 @@ mod linux_tcp_user_timeout {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use linux_tcp_user_timeout::TcpUserTimeoutConnector;
+use tcp_connector::TcpConnector;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1151,7 +1145,7 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
 
         // 1. Default keepalive timeout (3 s) sets kernel TCP_USER_TIMEOUT = 3000 ms and
         //    preserves tonic/Go's TCP_NODELAY = true default.
-        let mut conn_3s = TcpUserTimeoutConnector::new(
+        let mut conn_3s = TcpConnector::new(
             Some(DEFAULT_GRPC_KEEPALIVE_TIME),
             Some(Duration::from_secs(5)),
             Some(DEFAULT_GRPC_KEEPALIVE_TIMEOUT),
@@ -1170,7 +1164,7 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
         );
 
         // 2. Custom timeout (750 ms) sets kernel TCP_USER_TIMEOUT = 750 ms.
-        let mut conn_custom = TcpUserTimeoutConnector::new(
+        let mut conn_custom = TcpConnector::new(
             Some(Duration::from_secs(1)),
             None,
             Some(Duration::from_millis(750)),
@@ -1187,8 +1181,7 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
         );
 
         // 3. Disabled (`None`) leaves kernel TCP_USER_TIMEOUT unset (`None` / 0 ms).
-        let mut conn_none =
-            TcpUserTimeoutConnector::new(Some(DEFAULT_GRPC_KEEPALIVE_TIME), None, None);
+        let mut conn_none = TcpConnector::new(Some(DEFAULT_GRPC_KEEPALIVE_TIME), None, None);
         future::poll_fn(|cx| conn_none.poll_ready(cx))
             .await
             .unwrap();
@@ -1202,5 +1195,39 @@ EkFsaQotzo1r/vSpyP0KcVW/zUmhRANCAAQNCxD0eFbiS2zW9YzTew5gCgsJ5NOr\n\
 
         drop((io_3s, io_custom, io_none));
         let _ = accept.await.unwrap();
+    }
+
+    /// A peer that accepts the connection and never answers the TLS handshake must not hold the
+    /// dial longer than its timeout, with the TCP user timeout on or off.
+    #[tokio::test]
+    async fn test_connect_timeout_bounds_tls_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stalled = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, TEST_CA_CERT_PEM).unwrap();
+
+        let with_user_timeout = SecurityManager::load_ca_only(&ca_path).unwrap();
+        assert!(with_user_timeout.resolved_tcp_user_timeout().is_some());
+        let without_user_timeout = SecurityManager::load_ca_only(&ca_path)
+            .unwrap()
+            .with_keepalive(Duration::ZERO, Duration::ZERO);
+        assert!(without_user_timeout.resolved_tcp_user_timeout().is_none());
+
+        for mgr in [with_user_timeout, without_user_timeout] {
+            let user_timeout = mgr.resolved_tcp_user_timeout();
+            let dial = mgr.connect_with_timeout(&addr, Duration::from_millis(200), TikvClient::new);
+            let res = tokio::time::timeout(Duration::from_secs(3), dial)
+                .await
+                .unwrap_or_else(|_| panic!("the dial hangs, TCP user timeout {user_timeout:?}"));
+            assert!(res.is_err());
+        }
+        stalled.abort();
     }
 }
