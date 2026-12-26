@@ -193,6 +193,12 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
     #[doc(hidden)]
     fn restart_batch_get(&mut self, _same_region: bool) {}
 
+    /// Whether this plan sends a transactional `BatchGetRequest`.
+    #[doc(hidden)]
+    fn is_batch_get(&self) -> bool {
+        false
+    }
+
     /// Make the lock resolution inside this plan draw from `budget`, a
     /// [`Backoff::time_budget`] forked for one region of a multi-region request, so that a
     /// region's retries, lock resolution and lock waits share one budget as client-go's
@@ -677,13 +683,12 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         self.request.set_is_retry_request(true);
     }
 
+    fn is_batch_get(&self) -> bool {
+        self.request.as_any().is::<kvrpcpb::BatchGetRequest>()
+    }
+
     fn restart_batch_get(&mut self, same_region: bool) {
-        if self
-            .request
-            .as_any()
-            .downcast_ref::<kvrpcpb::BatchGetRequest>()
-            .is_none()
-        {
+        if !self.is_batch_get() {
             return;
         }
         let retry = same_region && self.request_source.has_read_type();
@@ -1149,7 +1154,8 @@ enum CandidateRoundResult<R> {
 
 struct RetryContext<PdC> {
     pd_client: Arc<PdC>,
-    permits: Arc<Semaphore>,
+    /// Limits the requests in flight at the same time; `None`: no limit.
+    permits: Option<Arc<Semaphore>>,
     preserve_region_results: bool,
     terminal_on_undetermined: bool,
     terminal_on_dispatch_error: bool,
@@ -1356,7 +1362,11 @@ where
         // too many concurrent requests, TiKV is more likely to return a "TiKV
         // is busy" error
         // go: client-go util.NewRateLimit L3
-        let concurrency_permits = Arc::new(Semaphore::new(MULTI_REGION_CONCURRENCY));
+        // A batch get has no such limit, as in client-go: `batchGetKeysByRegions` sends one
+        // request per region at once (txnsnapshot/snapshot.go). The requests are small, and
+        // sending them together lets a store receive them in one batch.
+        let concurrency_permits = (!self.inner.is_batch_get())
+            .then(|| Arc::new(Semaphore::new(MULTI_REGION_CONCURRENCY)));
         RetryContext {
             pd_client: self.pd_client.clone(),
             permits: concurrency_permits,
@@ -1432,17 +1442,10 @@ where
             let result = Self::first_shard_attempt(context.clone(), plan, region, backoff).await;
             return Self::merge_shard_results(&context, vec![result]);
         }
-        let exec_details = crate::util::exec_details::current_exec_details();
-        let ru_details = crate::resource_control::current_ru_details();
-        let mut join_set = JoinSet::new();
-        for (idx, shard) in shards.into_iter().enumerate() {
-            let (shard, region) = match shard {
-                Ok(shard) => shard,
-                Err(e) => {
-                    join_set.shutdown().await;
-                    return Err(e);
-                }
-            };
+        let mut attempts = Vec::with_capacity(shards_len);
+        for shard in shards {
+            // Nothing has been sent yet: an error here has no effects to wait for.
+            let (shard, region) = shard?;
             let mut clone = Box::new(current_plan.clone_then_apply_shard(shard));
             if shards_len > 1 {
                 // Multi-region fanout (or re-split into multiple shards): each region shard gets
@@ -1466,36 +1469,46 @@ where
             if backoff.is_time_budget() {
                 clone.use_budget(&backoff);
             }
-            let is_read_req = clone.is_read_req();
-            let replica_read = clone.replica_read();
-            let stale_select = clone.stale_read_phase().select_mode();
-            let shard_exec_details = exec_details.clone();
-            let shard_ru_details = ru_details.clone();
-            // go: client-go transaction.batchExecutor.startWorker L3
-            join_set.spawn(crate::util::exec_details::scope_optional(
-                shard_exec_details,
-                crate::resource_control::scope_optional(shard_ru_details, async move {
-                    (
-                        idx,
-                        Self::single_shard_handler(
-                            shard_context,
-                            clone,
-                            ReplicaSelector::new_with_stale_read(
-                                region,
-                                is_read_req,
-                                replica_read,
-                                stale_select,
-                            ),
-                            backoff,
-                        )
-                        .await,
-                    )
-                }),
+            let selector = ReplicaSelector::new_with_stale_read(
+                region,
+                clone.is_read_req(),
+                clone.replica_read(),
+                clone.stale_read_phase().select_mode(),
+            );
+            attempts.push(Self::single_shard_handler(
+                shard_context,
+                clone,
+                selector,
+                backoff,
             ));
         }
 
-        // go: client-go transaction.batchExecutor.process L3
-        let results = collect_join_set_results(join_set, shards_len, "single_plan_handler").await?;
+        // Several shards run at the same time in both cases below. The first attempt of a batch
+        // get runs them on this task: a shard mostly waits for its response, and a task per
+        // shard (its creation, its wake-ups on other threads, its part of a join set) cost more
+        // than the work it did. The responses of one store arrive together, so one wake-up of
+        // this task often serves many shards. Other plans keep a task per shard: the shards of
+        // a large write have real work (encoding, lock resolution) to spread over the cores.
+        // client-go has the same choice (`EnableAsyncBatchGet`, off by default).
+        // go: client-go txnsnapshot.KVSnapshot.asyncBatchGetByRegions L3
+        let results = if first_attempt && current_plan.is_batch_get() {
+            futures::future::join_all(attempts).await
+        } else {
+            let exec_details = crate::util::exec_details::current_exec_details();
+            let ru_details = crate::resource_control::current_ru_details();
+            let mut join_set = JoinSet::new();
+            for (idx, attempt) in attempts.into_iter().enumerate() {
+                // go: client-go transaction.batchExecutor.startWorker L3
+                join_set.spawn(crate::util::exec_details::scope_optional(
+                    exec_details.clone(),
+                    crate::resource_control::scope_optional(ru_details.clone(), async move {
+                        (idx, attempt.await)
+                    }),
+                ));
+            }
+            // go: client-go transaction.batchExecutor.process L3
+            collect_join_set_results(join_set, shards_len, "single_plan_handler").await?
+        };
         Self::merge_shard_results(&context, results)
     }
 
@@ -1547,7 +1560,7 @@ where
         plan: &mut P,
         region: &RegionWithLeader,
         target: &SelectedReplica,
-        permits: &Semaphore,
+        permits: Option<&Semaphore>,
         terminal_on_dispatch_error: bool,
     ) -> CandidateAttempt<P::Result> {
         let peer = &target.peer;
@@ -1593,7 +1606,10 @@ where
         // Fallback attempts are sequential inside one shard, so at most one
         // concurrency permit is held at a time.
         // go: client-go util.RateLimit.GetToken L3
-        let permit = permits.acquire().await.unwrap();
+        let permit = match permits {
+            Some(permits) => Some(permits.acquire().await.unwrap()),
+            None => None,
+        };
         let result = plan.execute().await;
         // go: client-go util.RateLimit.PutToken L3
         drop(permit);
@@ -1664,7 +1680,7 @@ where
         pd_client: &Arc<PdC>,
         plan: &mut P,
         selector: &mut ReplicaSelector,
-        permits: &Semaphore,
+        permits: Option<&Semaphore>,
         terminal_on_dispatch_error: bool,
     ) -> CandidateRoundResult<P::Result> {
         let result = Self::execute_candidate_round_inner(
@@ -1687,7 +1703,7 @@ where
         pd_client: &Arc<PdC>,
         plan: &mut P,
         selector: &mut ReplicaSelector,
-        permits: &Semaphore,
+        permits: Option<&Semaphore>,
         terminal_on_dispatch_error: bool,
     ) -> CandidateRoundResult<P::Result> {
         let region = selector.region().clone();
@@ -2158,7 +2174,7 @@ where
             &context.pd_client,
             &mut plan,
             &mut selector,
-            &context.permits,
+            context.permits.as_deref(),
             context.terminal_on_dispatch_error,
         )
         .await;
@@ -3029,6 +3045,10 @@ macro_rules! forward_target_plan_methods {
 
         fn mark_retry_request(&mut self) {
             self.inner.mark_retry_request();
+        }
+
+        fn is_batch_get(&self) -> bool {
+            self.inner.is_batch_get()
         }
 
         fn restart_batch_get(&mut self, same_region: bool) {
@@ -9449,10 +9469,13 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_multi_region_join_set_propagates_exec_details() {
+    async fn first_attempt_of_a_batch_get_runs_on_the_calling_task() {
         #[derive(Clone)]
         struct ExecDetailsCheckingKvClient {
             seen_scopes: Arc<AtomicUsize>,
+            caller: Option<tokio::task::Id>,
+            /// Every region is asked before the first one answers.
+            all_sent: Arc<tokio::sync::Barrier>,
         }
 
         #[async_trait]
@@ -9465,6 +9488,8 @@ mod test {
                 if crate::current_exec_details().is_some() {
                     self.seen_scopes.fetch_add(1, Ordering::SeqCst);
                 }
+                assert_eq!(tokio::task::try_id(), self.caller);
+                self.all_sent.wait().await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 Ok(Box::new(kvrpcpb::BatchGetResponse::default()) as Box<dyn std::any::Any>)
             }
@@ -9478,6 +9503,8 @@ mod test {
             ],
             ExecDetailsCheckingKvClient {
                 seen_scopes: Arc::clone(&seen_scopes),
+                caller: tokio::task::try_id(),
+                all_sent: Arc::new(tokio::sync::Barrier::new(2)),
             },
         );
         let req = kvrpcpb::BatchGetRequest {
@@ -9500,13 +9527,95 @@ mod test {
         assert_eq!(
             seen_scopes.load(Ordering::SeqCst),
             2,
-            "both spawned multi-region shards must inherit task-local ExecDetails"
+            "every shard sees the task-local ExecDetails of the caller"
         );
         assert!(
             details.snapshot().wait_kv_resp_duration >= 8_000_000,
             "expected >= 8ms total wait across 2 x 5ms shards, got {:?}",
             details.snapshot()
         );
+    }
+
+    /// The regions of a write are worked on by tasks of their own.
+    #[tokio::test]
+    async fn first_attempt_of_a_write_spawns_a_task_per_region() {
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = tasks.clone();
+        let client =
+            crate::mock::MockKvClient::with_dispatch_hook(move |req: &dyn std::any::Any| {
+                assert!(req.is::<kvrpcpb::CommitRequest>());
+                seen.lock().unwrap().push(tokio::task::try_id());
+                Ok(Box::new(kvrpcpb::CommitResponse::default()) as Box<dyn std::any::Any>)
+            });
+        let pd = PlanCachePdClient::with_kv(
+            vec![
+                multi_peer_region(1, vec![], b"m".to_vec(), 1, &[41]),
+                multi_peer_region(2, b"m".to_vec(), vec![], 1, &[42]),
+            ],
+            client,
+        );
+        let commit = kvrpcpb::CommitRequest {
+            keys: vec![b"a".to_vec(), b"z".to_vec()],
+            start_version: 100,
+            commit_version: 101,
+            ..Default::default()
+        };
+        crate::request::PlanBuilder::new(pd, Keyspace::Disable, commit)
+            .retry_multi_region(Backoff::no_backoff())
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        let tasks = tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(!tasks.contains(&tokio::task::try_id()), "{tasks:?}");
+        assert_ne!(tasks[0], tasks[1]);
+    }
+
+    /// More regions than `MULTI_REGION_CONCURRENCY`: a batch get asks them all at once.
+    #[tokio::test]
+    async fn batch_get_has_no_limit_of_regions_in_flight() {
+        const REGIONS: usize = MULTI_REGION_CONCURRENCY * 2;
+
+        #[derive(Clone)]
+        struct AllAtOnce(Arc<tokio::sync::Barrier>);
+
+        #[async_trait]
+        impl KvClient for AllAtOnce {
+            async fn dispatch(
+                &self,
+                _req: &dyn crate::store::Request,
+            ) -> Result<Box<dyn std::any::Any>> {
+                // Passes only when every region's request is in flight.
+                self.0.wait().await;
+                Ok(Box::new(kvrpcpb::BatchGetResponse::default()) as Box<dyn std::any::Any>)
+            }
+        }
+
+        let bound = |i: usize| match i {
+            0 | REGIONS => vec![],
+            i => vec![i as u8],
+        };
+        let regions = (0..REGIONS)
+            .map(|i| multi_peer_region(i as u64 + 1, bound(i), bound(i + 1), 1, &[41]))
+            .collect();
+        let pd = PlanCachePdClient::with_kv(
+            regions,
+            AllAtOnce(Arc::new(tokio::sync::Barrier::new(REGIONS))),
+        );
+        let req = kvrpcpb::BatchGetRequest {
+            keys: (0..REGIONS).map(|i| vec![i as u8, 1]).collect(),
+            version: 100,
+            ..Default::default()
+        };
+        let read = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+            .retry_multi_region(Backoff::no_backoff())
+            .merge(Collect)
+            .plan();
+        tokio::time::timeout(Duration::from_secs(5), read.execute())
+            .await
+            .expect("every region is asked before the first one answers")
+            .unwrap();
     }
 
     #[tokio::test]

@@ -175,6 +175,24 @@ impl Shardable for kvrpcpb::BatchGetRequest {
         self.keys = shard;
     }
 
+    /// Without a copy of all the keys, which the shard replaces: a read of many keys in many
+    /// regions would copy every key once per region. Every field is named, so that a new one is
+    /// not forgotten here.
+    fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self {
+        let kvrpcpb::BatchGetRequest {
+            context,
+            keys: _,
+            version,
+            need_commit_ts,
+        } = self;
+        kvrpcpb::BatchGetRequest {
+            context: context.clone(),
+            keys: shard,
+            version: *version,
+            need_commit_ts: *need_commit_ts,
+        }
+    }
+
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.set_leader(&store.region_with_leader)
     }
