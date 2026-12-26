@@ -259,7 +259,7 @@ pub struct RequestSourceState {
     input: Option<String>,
     /// How the first attempt read: `leader`, `follower`, or `stale_` + either (client-go
     /// `ReadType`). A retry keeps it.
-    read_type: String,
+    read_type: &'static str,
 }
 
 impl RequestSourceState {
@@ -292,20 +292,20 @@ pub(crate) fn patch_request_source(
     };
     let input = state
         .input
-        .get_or_insert_with(|| ctx.request_source.clone());
+        .get_or_insert_with(|| std::mem::take(&mut ctx.request_source));
     if input.is_empty() {
         return;
     }
     let replica = if is_leader { "leader" } else { "follower" };
     ctx.request_source = if ctx.is_retry_request {
-        format!("retry_{}_{replica}_{input}", state.read_type)
+        ["retry", state.read_type, replica, input].join("_")
     } else {
-        state.read_type = if ctx.stale_read {
-            format!("stale_{replica}")
-        } else {
-            replica.to_owned()
+        state.read_type = match (ctx.stale_read, is_leader) {
+            (false, _) => replica,
+            (true, true) => "stale_leader",
+            (true, false) => "stale_follower",
         };
-        format!("{}_{input}", state.read_type)
+        [state.read_type, input].join("_")
     };
 }
 
