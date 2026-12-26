@@ -276,7 +276,7 @@ Coprocessor requests, point gets, batch gets, scans and lock resolution follow c
 
 | Shared state | What the older code does | Effect on a request that uses the new sender |
 |---|---|---|
-| Liveness of a store | runs the same check when a connection fails; it only turns "reachable" into "unreachable" | none: only the health check loop turns it back |
+| Liveness of a store | runs the same check when a connection fails; it only turns "reachable" into "unreachable" | none: only the health check loop turns it back, with a probe every second on a ticker as in client-go (`bgRunner.schedule`) |
 | Leader in the region cache | writes a `NotLeader` hint only if the hinted store is reachable, as client-go; after an ignored hint a write waits and asks the cached leader again (client-go's selector tries another replica) | none |
 | Region cache | drops the region on any connection error | the next read loads the region from PD |
 | Store cache and connection | drops the connection on any connection error | the next read connects again; requests in flight keep the old connection |
