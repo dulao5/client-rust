@@ -47,6 +47,7 @@ use crate::transaction::resolve_locks_for_read;
 use crate::transaction::resolve_locks_with_expiry;
 use crate::transaction::HasLocks;
 use crate::transaction::LockBackoff;
+use crate::transaction::LostReplies;
 use crate::transaction::PartialBatchGet;
 use crate::transaction::ReadLockHints;
 use crate::transaction::ResolveLocksContext;
@@ -264,6 +265,8 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) replica_number: i64,
     /// The outcome of an attempt that was already sent for this request, see [`FirstOutcome`].
     pub(crate) first_outcome: Option<FirstOutcome<Req::Response>>,
+    /// `Some` for a request that may commit its transaction, see [`LostReplies`].
+    pub(crate) lost_replies: Option<Arc<LostReplies>>,
 }
 
 /// The outcome of an attempt sent without the retry plan (see
@@ -860,6 +863,9 @@ impl<Req: KvRequest> Dispatch<Req> {
         };
         drop(_store_token);
         let result = stats.done(result);
+        if let Some(lost_replies) = &self.lost_replies {
+            lost_replies.record(request.as_any(), &result);
+        }
         if let (Some((controller, is_write)), Ok(resp)) = (rc_active, &result) {
             let (read_bytes, kv_cpu) =
                 crate::resource_control::extract_response_info(resp.as_ref());

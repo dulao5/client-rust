@@ -45,6 +45,7 @@ use crate::request::TruncateKeyspace;
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::Buffer;
 use crate::transaction::lowering::*;
+use crate::transaction::LostReplies;
 use crate::transaction::ReadLockHints;
 use crate::util::log::GoDuration;
 use crate::BoundRange;
@@ -2481,6 +2482,9 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     keyspace: Keyspace,
     #[new(default)]
     undetermined: bool,
+    /// Of the prewrite, if it may commit the transaction.
+    #[new(default)]
+    lost_replies: Arc<LostReplies>,
     write_size: u64,
     start_instant: Instant,
     schema_validator: Option<SchemaValidator>,
@@ -2588,9 +2592,10 @@ impl<PdC: PdClient> Committer<PdC> {
                 // transaction may already be durable, and a plain error would invite
                 // the caller to replay it. client-go marks undetermined the same way
                 // (prewrite.go, prewrite1BatchReqHandler.drop: any RPC error on an
-                // async-commit/1PC prewrite sets the committer's undetermined error).
+                // async-commit/1PC prewrite sets the committer's undetermined error). An
+                // answer lost earlier counts too, whatever the last attempt met.
                 return if (self.options.async_commit || self.options.try_one_pc)
-                    && is_commit_outcome_unknown(&e)
+                    && (is_commit_outcome_unknown(&e) || self.lost_replies.any())
                 {
                     Err(Error::UndeterminedError(Box::new(e)))
                 } else {
@@ -2795,8 +2800,11 @@ impl<PdC: PdClient> Committer<PdC> {
             }
         }
 
+        let lost_replies = (self.options.async_commit || self.options.try_one_pc)
+            .then(|| self.lost_replies.clone());
         let builder = if matches!(self.options.kind, TransactionKind::Optimistic) {
             PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+                .lost_replies(lost_replies)
                 .rpc_target_observer(self.rpc_target_observer.clone())
                 .rpc_trace_observer(self.rpc_trace_observer.clone())
                 .source_stmt(self.source_stmt.clone())
@@ -2807,6 +2815,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 )
         } else {
             PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+                .lost_replies(lost_replies)
                 .rpc_target_observer(self.rpc_target_observer.clone())
                 .rpc_trace_observer(self.rpc_trace_observer.clone())
                 .source_stmt(self.source_stmt.clone())
@@ -2894,7 +2903,9 @@ impl<PdC: PdClient> Committer<PdC> {
             self.start_version.clone(),
             commit_version.clone(),
         );
+        let lost_replies = Arc::new(LostReplies::default());
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, req)
+            .lost_replies(Some(lost_replies.clone()))
             .rpc_target_observer(self.rpc_target_observer.clone())
             .rpc_trace_observer(self.rpc_trace_observer.clone())
             .source_stmt(self.source_stmt.clone())
@@ -2935,7 +2946,8 @@ impl<PdC: PdClient> Committer<PdC> {
                 // outcome. Distinguishing per-layer error provenance is a precision improvement,
                 // not a safety fix, and is left as follow-up.
                 // go: client-go transaction.twoPhaseCommitter.setUndeterminedErr L2
-                if is_commit_outcome_unknown(e) {
+                // An answer lost earlier counts too, whatever the last attempt met.
+                if is_commit_outcome_unknown(e) || lost_replies.any() {
                     self.undetermined = true;
                 }
             })
@@ -4661,6 +4673,171 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum CommitPoint {
+        PrimaryCommit,
+        AsyncCommitPrewrite,
+        OnePcPrewrite,
+    }
+
+    impl CommitPoint {
+        fn options(self) -> TransactionOptions {
+            match self {
+                CommitPoint::PrimaryCommit => go_budget(),
+                CommitPoint::AsyncCommitPrewrite => go_budget().use_async_commit(),
+                CommitPoint::OnePcPrewrite => go_budget().try_one_pc(),
+            }
+        }
+    }
+
+    /// Commits keys 5 and 20 (two regions; only key 5 with 1PC). `answer` is called for the
+    /// n-th request of the commit point to a region: with n and the first key. Returns the
+    /// outcome and whether anything was rolled back.
+    async fn commit_with_answers(
+        at: CommitPoint,
+        answer: impl Fn(usize, u8) -> crate::Result<Answer> + Send + Sync + 'static,
+    ) -> (crate::Result<Option<Timestamp>>, bool) {
+        let rolled_back = Arc::new(AtomicUsize::new(0));
+        let seen = rolled_back.clone();
+        let sent = Mutex::new(std::collections::HashMap::<u8, usize>::new());
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let answer = |key: &[u8]| {
+                    let mut sent = sent.lock().unwrap();
+                    let n = sent.entry(key[0]).or_default();
+                    *n += 1;
+                    answer(*n, key[0])
+                };
+                if let Some(req) = req.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    let mut resp = kvrpcpb::PrewriteResponse::default();
+                    if at == CommitPoint::PrimaryCommit {
+                        return Ok(Box::new(resp) as Box<dyn Any>);
+                    }
+                    match answer(&req.mutations[0].key)? {
+                        Answer::Done if at == CommitPoint::OnePcPrewrite => {
+                            resp.one_pc_commit_ts = 200
+                        }
+                        Answer::Done => resp.min_commit_ts = 200,
+                        Answer::RegionError(e) => resp.region_error = Some(Box::new(e)),
+                        Answer::KeyError(e) => resp.errors = vec![e],
+                    }
+                    Ok(Box::new(resp))
+                } else if let Some(req) = req.downcast_ref::<kvrpcpb::CommitRequest>() {
+                    let mut resp = kvrpcpb::CommitResponse::default();
+                    if at == CommitPoint::PrimaryCommit && req.keys[0][0] == 5 {
+                        match answer(&req.keys[0])? {
+                            Answer::Done => {}
+                            Answer::RegionError(e) => resp.region_error = Some(Box::new(e)),
+                            Answer::KeyError(e) => resp.error = Some(e),
+                        }
+                    }
+                    Ok(Box::new(resp))
+                } else {
+                    assert!(req.is::<kvrpcpb::BatchRollbackRequest>());
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::<kvrpcpb::BatchRollbackResponse>::default())
+                }
+            },
+        )));
+        let mut txn = Transaction::new(
+            Timestamp::from_version(100),
+            pd_client,
+            at.options(),
+            Keyspace::Disable,
+        );
+        txn.put(vec![5u8], b"v".to_vec()).await.unwrap();
+        if at != CommitPoint::OnePcPrewrite {
+            txn.put(vec![20u8], b"v".to_vec()).await.unwrap();
+        }
+        let result = txn.commit().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        (result, rolled_back.load(Ordering::SeqCst) > 0)
+    }
+
+    enum Answer {
+        Done,
+        RegionError(crate::proto::errorpb::Error),
+        KeyError(kvrpcpb::KeyError),
+    }
+
+    fn lost_reply() -> crate::Error {
+        crate::Error::GrpcAPI(tonic::Status::unavailable("connection reset"))
+    }
+
+    fn aborted() -> kvrpcpb::KeyError {
+        kvrpcpb::KeyError {
+            abort: "conflict".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// TiKV may have applied the request whose reply was lost. Region errors of the later
+    /// attempts say nothing about that, so the outcome is unknown and nothing is rolled back
+    /// (client-go commit.go:114, prewrite.go:270-283).
+    #[rstest::rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_reply_is_not_forgotten_after_region_errors(
+        #[values(
+            CommitPoint::PrimaryCommit,
+            CommitPoint::AsyncCommitPrewrite,
+            CommitPoint::OnePcPrewrite
+        )]
+        at: CommitPoint,
+    ) {
+        let (result, rolled_back) = commit_with_answers(at, |n, key| match (n, key) {
+            (_, 20) => Ok(Answer::Done),
+            (1, _) => Err(lost_reply()),
+            _ => Ok(Answer::RegionError(region_not_initialized())),
+        })
+        .await;
+        assert!(
+            matches!(result, Err(crate::Error::UndeterminedError(_))),
+            "{result:?}"
+        );
+        assert!(!rolled_back);
+    }
+
+    /// The commit of the primary key is idempotent: a key error means that the lost attempt did
+    /// not commit either (commit.go:151-154). A prewrite may meet the traces of its own
+    /// committed transaction, so there the outcome stays unknown.
+    #[rstest::rstest]
+    #[case(CommitPoint::PrimaryCommit, false)]
+    #[case(CommitPoint::AsyncCommitPrewrite, true)]
+    #[case(CommitPoint::OnePcPrewrite, true)]
+    #[tokio::test(start_paused = true)]
+    async fn a_key_error_after_a_lost_reply(#[case] at: CommitPoint, #[case] unknown: bool) {
+        let (result, rolled_back) = commit_with_answers(at, |n, key| match (n, key) {
+            (_, 20) => Ok(Answer::Done),
+            (1, _) => Err(lost_reply()),
+            _ => Ok(Answer::KeyError(aborted())),
+        })
+        .await;
+        assert_eq!(
+            matches!(result, Err(crate::Error::UndeterminedError(_))),
+            unknown,
+            "{result:?}"
+        );
+        assert!(result.is_err());
+        assert_eq!(rolled_back, !unknown);
+    }
+
+    /// Once the retry succeeded, the lost reply says nothing about the failure of another region.
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_retry_settles_a_lost_reply() {
+        let (result, rolled_back) =
+            commit_with_answers(CommitPoint::AsyncCommitPrewrite, |n, key| match (n, key) {
+                (1, 5) => Err(lost_reply()),
+                (_, 5) => Ok(Answer::Done),
+                _ => Ok(Answer::KeyError(aborted())),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(ref e) if !matches!(e, crate::Error::UndeterminedError(_))),
+            "{result:?}"
+        );
+        assert!(rolled_back);
     }
 
     fn deadline_ms(ctx: &Option<kvrpcpb::Context>) -> u64 {

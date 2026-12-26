@@ -19,11 +19,11 @@ This document records the behavior of `client-go` (`txnkv/transaction/`), the co
     - `is_retry_request` is set to `true` only on retry attempts after an error/retry (`send_times > 0`), NOT on clean multi-region fan-out.
     - If TiKV returns `one_pc_commit_ts != 0` on a single-region 1PC prewrite, the transaction is committed in 1 RTT. If `one_pc_commit_ts == 0` (1PC fallback), `min_commit_ts` must be `0` and the committer falls back to standard 2PC (`prewrite.go:378-389`).
     - If TiKV returns `min_commit_ts == 0` on any async-commit shard, the committer disables async commit and falls back to standard 2PC (`prewrite.go:407-420`).
-    - Any unknown/gRPC outcome during async-commit or 1PC prewrite marks the transaction undetermined (`ErrResultUndetermined`).
+    - Any unknown/gRPC outcome during async-commit or 1PC prewrite marks the transaction undetermined (`ErrResultUndetermined`). A reply lost by an earlier attempt counts as well, until a prewrite of the same keys succeeds (`prewrite.go:270-283`; `src/transaction/lost_replies.rs`).
   - **Primary commit (`commit.go`, `2pc.go:1910-1980`)**:
     - For standard 2PC (and fallbacks), fetches `commitTS` from PD, validates `checkSchemaValid(ctx, commitTS, schemaVer)` (`:1933-1938`), and sends `Commit` to the primary key.
     - On `KeyError.CommitTsExpired` (when `min_commit_ts - attempted_commit_ts <= 3600000 << 18`), retries `Commit` with a newly fetched `commitTS` (re-checking schema validity).
-    - On `UndeterminedResult` or transport/gRPC error during primary commit, marks `undetermined = true` and returns `ErrResultUndetermined` without retrying.
+    - On `UndeterminedResult` or transport/gRPC error during primary commit, marks `undetermined = true` and returns `ErrResultUndetermined` without retrying. A reply lost by an earlier attempt counts as well, until TiKV evaluates a later commit request (`commit.go:114`, `:151-154`).
   - **Secondary commit**:
     - Once primary commit (or async-commit prewrite) succeeds, commits secondary keys asynchronously in the background.
 

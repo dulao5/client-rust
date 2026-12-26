@@ -147,6 +147,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             store_limiter: self.store_limiter.clone(),
             replica_number: self.replica_number,
             first_outcome: self.first_outcome.clone(),
+            lost_replies: self.lost_replies.clone(),
         }
     }
 
