@@ -166,7 +166,7 @@ impl Shardable for kvrpcpb::BatchGetRequest {
                         .map(move |batch| Ok((batch, region.clone())))
                         .boxed()
                 }
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -331,7 +331,7 @@ impl Shardable for kvrpcpb::PrewriteRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -406,7 +406,7 @@ impl Shardable for kvrpcpb::CommitRequest {
                         .map(move |batch| Ok((batch, region.clone())))
                         .boxed()
                 }
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -462,7 +462,7 @@ impl Shardable for kvrpcpb::BatchRollbackRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -519,7 +519,7 @@ impl Shardable for kvrpcpb::PessimisticRollbackRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -586,7 +586,7 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -2059,5 +2059,63 @@ mod tests {
         }
         let pl_keys: Vec<Vec<u8>> = pl_shards.into_iter().flatten().map(|m| m.key).collect();
         assert_eq!(pl_keys, keys);
+    }
+
+    /// A region that cannot be located is an error of its keys, not a request without them.
+    #[tokio::test]
+    async fn shards_keep_the_error_of_a_region_lookup() {
+        use std::sync::Arc;
+
+        use futures::StreamExt;
+
+        use super::*;
+        use crate::mock::MockPdClient;
+        use crate::request::Shardable;
+
+        /// The name of the request, if it lost the error.
+        async fn check(request: impl Shardable) -> Option<&'static str> {
+            let pd = MockPdClient::default().with_region_for_key_hook(|key| {
+                if MockPdClient::region1().contains(key) {
+                    Ok(MockPdClient::region1())
+                } else {
+                    Err(crate::Error::GrpcAPI(tonic::Status::unavailable("no PD")))
+                }
+            });
+            let shards: Vec<bool> = request
+                .shards(&Arc::new(pd))
+                .map(|shard| shard.is_ok())
+                .collect()
+                .await;
+            (shards != [true, false]).then(|| std::any::type_name_of_val(&request))
+        }
+
+        let keys = vec![vec![1], vec![20]];
+        let mutations: Vec<_> = keys
+            .iter()
+            .map(|key| kvrpcpb::Mutation {
+                key: key.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let mut lost = Vec::new();
+        lost.extend(check(new_batch_get_request(keys.clone(), 10)).await);
+        lost.extend(
+            check(kvrpcpb::PrewriteRequest {
+                mutations: mutations.clone(),
+                ..Default::default()
+            })
+            .await,
+        );
+        lost.extend(
+            check(kvrpcpb::PessimisticLockRequest {
+                mutations,
+                ..Default::default()
+            })
+            .await,
+        );
+        lost.extend(check(new_commit_request(keys.clone(), 10, 11)).await);
+        lost.extend(check(new_batch_rollback_request(keys.clone(), 10)).await);
+        lost.extend(check(new_pessimistic_rollback_request(keys, 10, 11)).await);
+        assert!(lost.is_empty(), "{lost:?}");
     }
 }

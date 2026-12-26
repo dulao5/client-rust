@@ -225,7 +225,7 @@ impl Shardable for kvrpcpb::RawBatchPutRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -319,7 +319,7 @@ impl Shardable for kvrpcpb::RawBatchDeleteRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::once(async { Err(e) }).boxed(),
             })
             .boxed()
     }
@@ -678,6 +678,52 @@ mod test {
     use crate::proto::kvrpcpb;
     use crate::request::Keyspace;
     use crate::request::Plan;
+
+    /// A region that cannot be located is an error of its keys, not a request without them.
+    #[tokio::test]
+    async fn shards_keep_the_error_of_a_region_lookup() {
+        /// The name of the request, if it lost the error.
+        async fn check(request: impl Shardable) -> Option<&'static str> {
+            let pd = MockPdClient::default().with_region_for_key_hook(|key| {
+                if MockPdClient::region1().contains(key) {
+                    Ok(MockPdClient::region1())
+                } else {
+                    Err(crate::Error::GrpcAPI(tonic::Status::unavailable("no PD")))
+                }
+            });
+            let shards: Vec<bool> = request
+                .shards(&Arc::new(pd))
+                .map(|shard| shard.is_ok())
+                .collect()
+                .await;
+            (shards != [true, false]).then(|| std::any::type_name_of_val(&request))
+        }
+
+        let keys = vec![vec![1], vec![20]];
+        let mut lost = Vec::new();
+        lost.extend(
+            check(kvrpcpb::RawBatchPutRequest {
+                pairs: keys
+                    .iter()
+                    .map(|key| kvrpcpb::KvPair {
+                        key: key.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ttls: vec![0, 0],
+                ..Default::default()
+            })
+            .await,
+        );
+        lost.extend(
+            check(kvrpcpb::RawBatchDeleteRequest {
+                keys,
+                ..Default::default()
+            })
+            .await,
+        );
+        assert!(lost.is_empty(), "{lost:?}");
+    }
 
     #[rstest::rstest]
     #[case(Keyspace::Disable)]
