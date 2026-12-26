@@ -195,6 +195,11 @@ Use the async TransactionClient instead, or create and use SyncTransactionClient
     /// Per-store in-flight request limit (`tidb_store_limit`) was reached for `store_id`.
     #[error("Store token is up to the limit, store id = {store_id}.")]
     TokenLimit { store_id: u64 },
+    // go: client-go error.ErrTiDBShuttingDown L1
+    /// A request could not be sent and is not tried again, because the process is going down
+    /// ([`store_shutting_down`](crate::store_shutting_down)).
+    #[error("tidb server shutting down")]
+    ShuttingDown,
 }
 
 impl Error {

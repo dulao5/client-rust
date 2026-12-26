@@ -1255,7 +1255,7 @@ pub(crate) async fn check_store_liveness<PdC: PdClient>(pd_client: &Arc<PdC>, st
     }
 }
 
-/// Whether `error` is a NotLeader whose leader hint names a store known to be unreachable.
+/// Whether `error` is a NotLeader whose leader hint names a store not known to be reachable.
 ///
 /// A follower of a hibernated Region can still name the dead leader. client-go updates the
 /// leader and retries at once (`onNotLeader`, internal/locate/replica_selector.go:474), and its
@@ -1272,7 +1272,7 @@ pub(crate) fn not_leader_hint_is_unreachable<PdC: PdClient>(
         .and_then(|not_leader| not_leader.leader.as_ref());
     match (pd_client.store_liveness(), hint) {
         (Some(store_liveness), Some(leader)) => {
-            store_liveness.get(leader.store_id) == Liveness::Unreachable
+            store_liveness.get(leader.store_id) != Liveness::Reachable
         }
         _ => false,
     }
@@ -2647,7 +2647,12 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
     debug!(error:? = e, region:? = ver_id; "handling region error");
     metrics::region_error(e, store_id.as_ref().copied().unwrap_or(0));
     if let Some(not_leader) = &e.not_leader {
-        if let Some(leader) = not_leader.leader.clone() {
+        if not_leader_hint_is_unreachable(pd_client.as_ref(), e) {
+            // go: client-go locate.baseReplicaSelector.updateLeader L2
+            // Following requests must not go to a leader that cannot answer; the cache keeps the
+            // old one until a reachable leader is named.
+            Ok(true)
+        } else if let Some(leader) = not_leader.leader.clone() {
             match pd_client
                 .update_leader(region_store.region_with_leader.ver_id(), leader)
                 .await

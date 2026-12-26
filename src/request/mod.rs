@@ -28,6 +28,7 @@ pub use self::plan_builder::PlanBuilder;
 pub(crate) use self::plan_builder::RegionNeedsPlan;
 pub use self::plan_builder::SingleKey;
 pub(crate) use self::plan_builder::Targetted;
+pub use self::region_request::store_shutting_down;
 pub use self::replica::ReplicaRead;
 pub use self::replica::ReplicaReadType;
 pub use self::shard::Batchable;
@@ -46,7 +47,9 @@ use crate::transaction::HasLocks;
 pub(crate) mod keyspace;
 pub mod plan;
 mod plan_builder;
+pub(crate) mod region_request;
 pub(crate) mod replica;
+mod send_selector;
 mod shard;
 
 /// Abstracts any request sent to a TiKV server.

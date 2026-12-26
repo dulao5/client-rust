@@ -172,6 +172,8 @@ pub use crate::region::RegionVerId;
 #[doc(inline)]
 pub use crate::region::RegionWithLeader;
 #[doc(inline)]
+pub use crate::request::store_shutting_down;
+#[doc(inline)]
 pub use crate::request::ReplicaRead;
 #[doc(inline)]
 pub use crate::request::ReplicaReadType;

@@ -2566,7 +2566,8 @@ mod tests {
             .unwrap();
         assert_eq!(pairs.len(), 3);
         assert_eq!(*accesses.lock().unwrap(), [44, 44, 44]);
-        assert_eq!(*fixture.leader_updates.lock().unwrap(), [41, 41, 44]);
+        // The hints to the unreachable leader are not written to the cache.
+        assert_eq!(*fixture.leader_updates.lock().unwrap(), [44]);
         assert!(
             start.elapsed() >= Duration::from_millis(200),
             "{:?}",

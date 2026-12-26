@@ -564,6 +564,13 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn invalidate_store_cache(&self, store_id: StoreId);
 
+    // go: client-go client.RPCClient.CloseAddrVer L2
+    /// Drops the connection that `store` was sent over, so that the next request opens a new one.
+    /// A connection that replaced it in the meantime stays.
+    async fn close_connection(&self, store: &RegionStore) {
+        self.invalidate_store_cache(store.store_id()).await;
+    }
+
     /// Handle an `EpochNotMatch` error using TiKV's `current_regions` payload.
     ///
     /// Cache-backed clients update their local [`RegionCache`] directly without a PD round-trip
@@ -1168,6 +1175,16 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         let store = self.region_cache.invalidate_store_cache(store_id).await;
         if let Some(store) = store {
             self.invalidate_kv_client_cache(&store.address).await;
+        }
+    }
+
+    async fn close_connection(&self, store: &RegionStore) {
+        let mut cache = self.kv_client_cache.write().await;
+        let still_cached = cache.get(store.store_address()).is_some_and(|cached| {
+            Arc::as_ptr(cached).cast::<()>() == Arc::as_ptr(&store.client).cast::<()>()
+        });
+        if still_cached {
+            cache.remove(store.store_address());
         }
     }
 

@@ -490,29 +490,6 @@ impl ReplicaSelector {
         })
     }
 
-    /// Rebuild this selector for `region` (a reloaded region with a new leader) with policy
-    /// `replica_read`, as [`Self::new_with_stale_read`] would, but keeping the stale-read
-    /// progress. client-go keeps one selector per `SendReqCtx` (`region_request.go:833-838`),
-    /// so the stale-read attempt count and `req.StaleRead` carry over rather than starting a
-    /// new stale read. Without stale state this is exactly [`Self::new_with_mode`].
-    pub(crate) fn rebuild_for_region(
-        &mut self,
-        region: RegionWithLeader,
-        replica_read: ReplicaRead,
-    ) {
-        let stale = self.stale.take();
-        let mode = match &stale {
-            None => StaleSelect::Off,
-            Some(state) if state.cleared => StaleSelect::Cleared,
-            Some(_) => StaleSelect::Stale,
-        };
-        let mut fresh = Self::new_with_stale_read(region, self.is_read_req, replica_read, mode);
-        if stale.is_some() {
-            fresh.stale = stale;
-        }
-        *self = fresh;
-    }
-
     fn ensure_replicas(&mut self) {
         if self.replicas_initialized {
             return;
