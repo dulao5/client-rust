@@ -31,25 +31,23 @@ use crate::proto::kvrpcpb;
 use crate::proto::kvrpcpb::TxnInfo;
 use crate::proto::pdpb::Timestamp;
 use crate::region::RegionVerId;
-use crate::request::plan::is_grpc_error;
-use crate::request::CollectSingle;
 use crate::request::Keyspace;
 use crate::request::Plan;
 use crate::request::TruncateKeyspace;
 use crate::store::RegionStore;
+use crate::store::Request;
 use crate::timestamp::TimestampExt;
+use crate::transaction::lock_requests::LockRequests;
+use crate::transaction::lock_requests::MAX_WRITE_EXECUTION_TIME;
 use crate::transaction::requests;
-use crate::transaction::requests::new_check_secondary_locks_request;
 use crate::transaction::requests::new_check_txn_status_request;
-use crate::transaction::requests::CollectSecondaryLocks;
-use crate::transaction::requests::SecondaryLocksStatus;
 use crate::transaction::requests::TransactionStatus;
 use crate::transaction::requests::TransactionStatusKind;
 use crate::Error;
 use crate::Result;
 
 // go: client-go txnlock.Lock.String L2
-struct GoLockDisplay<'a>(&'a kvrpcpb::LockInfo);
+pub(super) struct GoLockDisplay<'a>(pub(super) &'a kvrpcpb::LockInfo);
 
 impl std::fmt::Display for GoLockDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -185,9 +183,9 @@ impl std::fmt::Display for CompactKeyError<'_> {
     }
 }
 
-struct ResolveLockErrorDisplay<'a> {
-    key_err: &'a kvrpcpb::KeyError,
-    lock: &'a kvrpcpb::LockInfo,
+pub(super) struct ResolveLockErrorDisplay<'a> {
+    pub(super) key_err: &'a kvrpcpb::KeyError,
+    pub(super) lock: &'a kvrpcpb::LockInfo,
 }
 
 impl std::fmt::Display for ResolveLockErrorDisplay<'_> {
@@ -657,12 +655,14 @@ pub(crate) async fn resolve_locks_impl(
     // Final transaction statuses are cached in the resolver's context, so a transaction met
     // through several locks is queried (or recovered) only once.
     let mut lock_resolver = LockResolver::new(ResolveLocksContext::default())
-        .with_region_backoff(region_backoff.clone())
-        .with_rpc_target_observer(rpc_target_observer.clone())
-        .with_rpc_trace_observer(rpc_trace_observer.clone())
-        .with_source_stmt(source_stmt.clone());
+        .with_region_backoff(region_backoff)
+        .with_rpc_target_observer(rpc_target_observer)
+        .with_rpc_trace_observer(rpc_trace_observer)
+        .with_source_stmt(source_stmt);
     // Regions already swept by ResolveLock, per transaction.
     let mut clean_regions: HashMap<u64, HashSet<RegionVerId>> = HashMap::new();
+    // Async-commit transactions all locks of which are resolved.
+    let mut resolved_txns: HashSet<u64> = HashSet::new();
     // We must check txn status for *all* locks, not only TTL-expired ones.
     //
     // TTL only indicates whether a lock is *possibly* orphaned; it does not mean the transaction
@@ -726,12 +726,18 @@ pub(crate) async fn resolve_locks_impl(
                 continue;
             }
         };
+        if resolved_txns.contains(&lock.lock_version) {
+            continue;
+        }
+        if !keys.is_empty() {
+            resolved_txns.insert(lock.lock_version);
+        }
         if for_read {
             // A read does not wait for the cleanup: it already knows how to treat the
             // transaction's locks (client-go lock_resolver.go:584-596, and :1092 for an
             // async-commit transaction, `asyncResolveAll = forRead`).
             resolve_in_background(
-                &lock,
+                lock,
                 keys,
                 commit_version,
                 lite,
@@ -740,26 +746,17 @@ pub(crate) async fn resolve_locks_impl(
             );
             continue;
         }
-        // go: client-go txnlock.LockResolver.resolveAsyncResolveData L2
-        let is_async_commit = !keys.is_empty();
-        let regions = clean_regions.entry(lock.lock_version).or_default();
-        let plan = ResolvePlan::new(&lock, keys, lite);
-        for (key, lite) in plan.requests() {
-            resolve_lock_with_retry(
-                key.into(),
-                &lock,
-                commit_version,
-                lite,
-                is_async_commit,
-                pd_client.clone(),
-                keyspace,
-                region_backoff.clone(),
-                regions,
-                rpc_target_observer.clone(),
-                rpc_trace_observer.clone(),
-                source_stmt.clone(),
-            )
-            .await?;
+        let requests = lock_resolver.requests(pd_client.clone(), keyspace);
+        let mut bo = lock_resolver.region_backoff.clone();
+        if keys.is_empty() {
+            let regions = clean_regions.entry(lock.lock_version).or_default();
+            requests
+                .resolve_lock(&mut bo, &lock, commit_version, lite, regions)
+                .await?;
+        } else {
+            requests
+                .resolve_async_commit(&mut bo, &lock, commit_version, keys)
+                .await?;
         }
     }
     if out.ms_before_expired > 0 {
@@ -812,7 +809,8 @@ impl ReadVerdict {
 /// What `resolve_locks` has to do about one encountered lock.
 enum LockAction {
     /// The transaction's fate is known: resolve its locks with `commit_version` (zero rolls
-    /// back) in the regions of `keys` and of the encountered lock itself. `read` records how
+    /// back). `keys`: all keys of an async-commit transaction whose status was recovered, empty
+    /// otherwise. `read` records how
     /// a read at `caller_start_ts` classifies the underlying [`TransactionStatus`]
     /// (`lock_resolver.go:624-639`).
     Resolve {
@@ -864,56 +862,16 @@ impl LockAction {
 /// configurable here yet.
 pub(crate) const RESOLVE_LOCK_LITE_THRESHOLD: u64 = 16;
 
-/// `client-go` `client.MaxWriteExecutionTime` (`20s`, `internal/client/client.go`), applied to
-/// `ResolveLock` (single and batch) and `PessimisticRollback` RPCs (`lock_resolver.go:370, 1241, 1311`).
-const MAX_WRITE_EXECUTION_TIME_MS: u64 = 20_000;
-
 /// Backoff of a background lock cleanup: client-go gives it its own backoffer of
 /// `asyncResolveLockMaxBackoff` = 40 s (lock_resolver.go:48, :586, :1093). Here an attempt
 /// budget with about the same total sleep: 2, 4, ..., 256 ms, then 80 × 500 ms ≈ 40.5 s.
 pub(crate) const ASYNC_RESOLVE_LOCK_BACKOFF: Backoff = Backoff::no_jitter_backoff(2, 500, 88);
 
-/// Which `ResolveLock` requests settle a transaction met through `lock`: client-go
-/// `resolveLock` (lock_resolver.go:1204-1271) for a 2PC transaction, or every key of an
-/// async-commit one (`keys`, from its primary; region-wide, see R8 in tidb-rs's
-/// specs/D07.1-store/lock-resolver.md).
-struct ResolvePlan {
-    keys: Vec<Vec<u8>>,
-    /// The encountered key, unless it needs no request.
-    key: Option<Vec<u8>>,
-    /// Resolve `key` alone (`Keys = [l.Key]`) instead of its whole region.
-    lite: bool,
-}
-
-impl ResolvePlan {
-    // glue: client-go resolveLock's lite decision
-    // go: client-go txnlock.LockResolver.resolveLock L2
-    fn new(lock: &kvrpcpb::LockInfo, keys: Vec<Vec<u8>>, lite: bool) -> ResolvePlan {
-        // lock_resolver.go:1208: `resolveLite := lite || l.TxnSize < resolveLockLiteThreshold`
-        // (only for a 2PC transaction: async commit resolves every key it recovered).
-        let lite = keys.is_empty() && (lite || lock.txn_size < RESOLVE_LOCK_LITE_THRESHOLD);
-        // :1210: "The lock has been resolved by getTxnStatusFromLock": CheckTxnStatus on the
-        // primary already committed or rolled it back.
-        let key = (!(lite && lock.key == lock.primary_lock)).then(|| lock.key.clone());
-        ResolvePlan { keys, key, lite }
-    }
-
-    /// (key, lite) of each request, in order.
-    // glue: client-go resolveLock / resolveAsyncResolveData
-    fn requests(&self) -> impl Iterator<Item = (&Vec<u8>, bool)> {
-        self.keys
-            .iter()
-            .map(|k| (k, false))
-            .chain(self.key.iter().map(move |k| (k, self.lite)))
-    }
-}
-
 /// Resolve the locks of a settled transaction in a background task, for a read
-/// (client-go: the goroutines of lock_resolver.go:587 and :1094). `keys` are the other keys of
-/// an async-commit transaction (empty otherwise); the encountered lock's key is always
-/// resolved. The task does not share the read's cleaned regions (client-go passes an empty
-/// map, lock_resolver.go:588) and only logs its failure: the read has already moved on, and
-/// a later reader resolves again.
+/// (client-go: the goroutines of lock_resolver.go:587 and :1094). `keys`: as in
+/// [`LockAction::Resolve`]. The task does not share the read's cleaned regions (client-go passes
+/// an empty map, lock_resolver.go:588) and only logs its failure: the read has already moved on,
+/// and a later reader resolves again.
 ///
 /// The task is started with `tokio::spawn`, so this must be called from within a Tokio
 /// runtime (every client-rust request path is). Unlike client-go there is no
@@ -921,231 +879,35 @@ impl ResolvePlan {
 /// 40 s at most) or with the runtime.
 // glue: client-go `go func() { lr.resolveLock(asyncBo, ...) }()`
 fn resolve_in_background(
-    lock: &kvrpcpb::LockInfo,
+    lock: kvrpcpb::LockInfo,
     keys: Vec<Vec<u8>>,
     commit_version: u64,
     lite: bool,
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
 ) {
-    let lock_for_log = lock.clone();
-    let is_async_commit = !keys.is_empty();
-    let plan = ResolvePlan::new(lock, keys, lite);
     tokio::spawn(async move {
-        let mut regions = HashSet::new();
-        for (k, lite) in plan.requests() {
-            // client-go uses a separate unintercepted `asyncBo` for background lock cleanup
-            // (`lock_resolver.go:586`, `:1093`) — pass `None` so background cleanup never marks
-            // the caller statement's observer.
-            if let Err(e) = resolve_lock_with_retry(
-                k.into(),
-                &lock_for_log,
-                commit_version,
-                lite,
-                is_async_commit,
-                pd_client.clone(),
-                keyspace,
-                ASYNC_RESOLVE_LOCK_BACKOFF,
-                &mut regions,
-                None,
-                None,
-                None,
-            )
-            .await
-            {
-                info!(
-                    lock:% = GoLockDisplay(&lock_for_log),
-                    commitTS = commit_version,
-                    error:% = e;
-                    "failed to resolve lock asynchronously"
-                );
-                return;
-            }
+        let requests = LockRequests::in_background(pd_client, keyspace);
+        let mut bo = ASYNC_RESOLVE_LOCK_BACKOFF;
+        let result = if keys.is_empty() {
+            let mut regions = HashSet::new();
+            requests
+                .resolve_lock(&mut bo, &lock, commit_version, lite, &mut regions)
+                .await
+        } else {
+            requests
+                .resolve_async_commit(&mut bo, &lock, commit_version, keys)
+                .await
+        };
+        if let Err(e) = result {
+            info!(
+                lock:% = GoLockDisplay(&lock),
+                commitTS = commit_version,
+                error:% = e;
+                "failed to resolve lock asynchronously"
+            );
         }
     });
-}
-
-// go: client-go txnlock.LockResolver.resolvePessimisticLock L2
-/// Roll back one pessimistic lock, leaving the rest of its transaction alone. This is
-/// client-go's `resolvePessimisticLock`.
-#[allow(clippy::too_many_arguments)]
-async fn pessimistic_rollback_lock(
-    lock: &kvrpcpb::LockInfo,
-    pd_client: Arc<impl PdClient>,
-    keyspace: Keyspace,
-    region_backoff: Backoff,
-    rpc_target_observer: Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: Option<crate::RpcTraceObserver>,
-    source_stmt: Option<crate::SourceStmtInfo>,
-) -> Result<()> {
-    metrics::lock_resolver(LockMetric::QueryResolveLocks);
-    if lock.key == lock.primary_lock {
-        // The lock is its transaction's primary: the CheckTxnStatus just sent to this very
-        // key, with `resolving_pessimistic_lock` set, has already unlocked it if it had
-        // expired. If TiKV reported a different primary instead, the lock at this key has
-        // been re-acquired by the transaction and is legitimate.
-        return Ok(());
-    }
-    let for_update_ts = if lock.lock_for_update_ts == 0 {
-        u64::MAX
-    } else {
-        lock.lock_for_update_ts
-    };
-    let mut req = requests::new_pessimistic_rollback_request(
-        vec![lock.key.clone()],
-        lock.lock_version,
-        for_update_ts,
-    );
-    req.context
-        .get_or_insert_with(Default::default)
-        .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
-    let plan = crate::request::PlanBuilder::new(pd_client, keyspace, req)
-        .rpc_target_observer(rpc_target_observer)
-        .rpc_trace_observer(rpc_trace_observer)
-        .source_stmt(source_stmt)
-        .retry_multi_region(region_backoff)
-        .extract_error()
-        .plan();
-    plan.execute().await?;
-    Ok(())
-}
-
-// go: client-go txnlock.LockResolver.resolveRegionLocks L2
-/// Resolve every lock of transaction `start_version` in the region holding `key`, unless that
-/// region is already in `clean_regions`. ResolveLock sweeps the whole region, so one successful
-/// request per region is enough no matter how many of the transaction's keys point to it.
-///
-/// `lite`: resolve `key` alone (`ResolveLockRequest.keys = [key]`, client-go
-/// lock_resolver.go:1230-1235); the region is then not recorded as clean (:1267).
-///
-/// `swallow_key_error`: when resolving an async-commit transaction's locks (`resolveRegionLocks`,
-/// `lock_resolver.go:1196-1201`), log and ignore `KeyError` responses so remaining regions still
-/// resolve cleanly; 2PC `resolveLock` (`:1262-1266`) returns the `KeyError`.
-#[allow(clippy::too_many_arguments)]
-async fn resolve_lock_with_retry(
-    key: &Key,
-    lock: &kvrpcpb::LockInfo,
-    commit_version: u64,
-    lite: bool,
-    swallow_key_error: bool,
-    pd_client: Arc<impl PdClient>,
-    keyspace: Keyspace,
-    mut backoff: Backoff,
-    clean_regions: &mut HashSet<RegionVerId>,
-    rpc_target_observer: Option<crate::RpcTargetObserver>,
-    rpc_trace_observer: Option<crate::RpcTraceObserver>,
-    source_stmt: Option<crate::SourceStmtInfo>,
-) -> Result<()> {
-    let start_version = lock.lock_version;
-    let is_txn_file = lock.is_txn_file;
-    debug!("resolving locks with retry");
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        debug!(attempt = attempt; "resolving locks attempt");
-        let store = pd_client.clone().store_for_key(key).await?;
-        let ver_id = store.region_with_leader.ver_id();
-        if clean_regions.contains(&ver_id) {
-            return Ok(());
-        }
-        let mut request =
-            requests::new_resolve_lock_request(start_version, commit_version, is_txn_file);
-        request
-            .context
-            .get_or_insert_with(Default::default)
-            .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
-        if lite {
-            metrics::lock_resolver(LockMetric::ResolveLockLite);
-            request.keys = vec![key.to_vec()];
-        }
-        metrics::lock_resolver(LockMetric::QueryResolveLocks);
-        let plan_builder =
-            match crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
-                .rpc_target_observer(rpc_target_observer.clone())
-                .rpc_trace_observer(rpc_trace_observer.clone())
-                .source_stmt(source_stmt.clone())
-                .single_region_with_store(store.clone())
-                .await
-            {
-                Ok(plan_builder) => plan_builder,
-                Err(Error::LeaderNotFound { region }) => {
-                    pd_client.invalidate_region_cache(region.clone()).await;
-                    backoff
-                        .backoff(
-                            BackoffType::RegionScheduling,
-                            Error::LeaderNotFound { region },
-                        )
-                        .await?;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-        let plan = plan_builder.extract_error().plan();
-        let sent = async { plan.execute().await.map(|_| ()) };
-        // R12: concurrent region-wide resolves of one transaction in one region are sent once
-        // (client-go `reqCollapse`; lite requests carry keys and are never collapsed).
-        // go: client-go client.reqCollapse.tryCollapseRequest L3
-        let result = match pd_client.lock_resolver_state() {
-            Some(state) if !lite => state.collapse_resolve(ver_id.id, start_version, sent).await,
-            _ => sent.await,
-        };
-        match result {
-            Ok(()) => {
-                if !lite {
-                    clean_regions.insert(ver_id);
-                }
-                return Ok(());
-            }
-            // Retry on region error. `ResolveLockResponse` can have at most 1 error, and
-            // the variant now says which kind it is rather than requiring a type test on
-            // a popped element.
-            Err(Error::MultipleRegionErrors(mut errors)) => match errors.pop() {
-                Some(Error::RegionError(e)) => {
-                    crate::request::plan::retry_on_region_error(
-                        pd_client.clone(),
-                        &mut backoff,
-                        *e,
-                        store.clone(),
-                        false,
-                        || {},
-                    )
-                    .await?;
-                    continue;
-                }
-                Some(e) => return Err(e),
-                None => unreachable!(),
-            },
-            Err(Error::MultipleKeyErrors(mut errors)) => match errors.pop() {
-                Some(Error::KeyError(key_err)) => {
-                    error!(
-                        error:% = ResolveLockErrorDisplay {
-                            key_err: &key_err,
-                            lock,
-                        };
-                        "resolveLock error"
-                    );
-                    if swallow_key_error {
-                        return Ok(());
-                    }
-                    return Err(Error::KeyError(key_err));
-                }
-                Some(e) => return Err(e),
-                None => unreachable!(),
-            },
-            Err(e) if is_grpc_error(&e) => match backoff.next_step(BackoffType::TikvRpc, None) {
-                Some(step) => {
-                    pd_client.invalidate_region_cache(ver_id.clone()).await;
-                    if let Ok(store_id) = store.region_with_leader.get_store_id() {
-                        pd_client.invalidate_store_cache(store_id).await;
-                    }
-                    backoff.finish_step(BackoffType::TikvRpc, step, &e).await;
-                    continue;
-                }
-                None => return Err(backoff.exhausted_for(Some(BackoffType::TikvRpc), e)),
-            },
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// client-go `ResolvedCacheSize` (txnlock/lock_resolver.go:44).
@@ -1280,14 +1042,14 @@ impl LockResolverState {
     /// instead (client-go `resolveRegionSf.DoChan`). Only success is shared: if the request
     /// in flight fails, a waiting caller sends its own, so it sees its own error (client-rust
     /// errors are not `Clone`; client-go shares the error).
-    pub(crate) async fn collapse_resolve<F>(
+    pub(crate) async fn collapse_resolve<F, E>(
         &self,
         region_id: u64,
         start_version: u64,
         send: F,
-    ) -> Result<()>
+    ) -> std::result::Result<(), E>
     where
-        F: Future<Output = Result<()>>,
+        F: Future<Output = std::result::Result<(), E>>,
     {
         let key = (region_id, start_version);
         // Look up or register in one critical section: two callers must never both become
@@ -1633,6 +1395,20 @@ impl LockResolver {
         self
     }
 
+    fn requests<PdC: PdClient>(
+        &self,
+        pd_client: Arc<PdC>,
+        keyspace: Keyspace,
+    ) -> LockRequests<PdC> {
+        LockRequests {
+            pd_client,
+            keyspace,
+            rpc_target_observer: self.rpc_target_observer.clone(),
+            rpc_trace_observer: self.rpc_trace_observer.clone(),
+            source_stmt: self.source_stmt.clone(),
+        }
+    }
+
     /// Decide what `resolve_locks` has to do about `lock`: query its transaction's status and,
     /// for an expired async-commit transaction, recover that status from the secondary locks.
     /// This is the per-lock decision of client-go's `LockResolver.resolveLocks`.
@@ -1667,16 +1443,9 @@ impl LockResolver {
                 // changed its primary after writing this lock (pingcap/tidb#42937). Roll back
                 // only this stale lock — the transaction itself may still be alive, and a
                 // region-wide ResolveLock could roll back its other, legitimate locks.
-                pessimistic_rollback_lock(
-                    lock,
-                    pd_client,
-                    keyspace,
-                    self.region_backoff.clone(),
-                    self.rpc_target_observer.clone(),
-                    self.rpc_trace_observer.clone(),
-                    self.source_stmt.clone(),
-                )
-                .await?;
+                self.requests(pd_client, keyspace)
+                    .pessimistic_rollback(&mut self.region_backoff.clone(), lock)
+                    .await?;
                 // client-go goes on with the zero `TxnStatus{}` (lock_resolver.go:533), which
                 // `IsRolledBack`: a read ignores the transaction (lock_resolver.go:624).
                 return Ok(LockAction::Done {
@@ -1705,16 +1474,9 @@ impl LockResolver {
                 // encountered lock itself may be removed — a region-wide ResolveLock could roll
                 // back the transaction's legitimate locks, prewrite locks included. Pessimistic
                 // locks never block reads, so nothing else is waiting on this region either.
-                pessimistic_rollback_lock(
-                    lock,
-                    pd_client,
-                    keyspace,
-                    self.region_backoff.clone(),
-                    self.rpc_target_observer.clone(),
-                    self.rpc_trace_observer.clone(),
-                    self.source_stmt.clone(),
-                )
-                .await?;
+                self.requests(pd_client, keyspace)
+                    .pessimistic_rollback(&mut self.region_backoff.clone(), lock)
+                    .await?;
                 // lock_resolver.go:571 then :624 with the status as answered.
                 return Ok(LockAction::Done {
                     read: ReadVerdict::of(&status, caller_start_ts),
@@ -1727,11 +1489,11 @@ impl LockResolver {
         // has to be recovered from its secondaries instead.
         metrics::lock_resolver(LockMetric::ResolveAsyncCommit);
         let secondary_status = self
+            .requests(pd_client.clone(), keyspace)
             .check_all_secondaries(
-                pd_client.clone(),
-                keyspace,
-                primary_lock.secondaries.clone(),
+                &mut self.region_backoff.clone(),
                 lock.lock_version,
+                primary_lock.secondaries.clone(),
             )
             .await?;
         if secondary_status.fallback_2pc {
@@ -1825,16 +1587,9 @@ impl LockResolver {
                 Err(Error::KeyError(key_err))
                     if key_err.primary_mismatch.is_some() && l_is_pessimistic =>
                 {
-                    pessimistic_rollback_lock(
-                        &l,
-                        pd_client.clone(),
-                        keyspace,
-                        self.region_backoff.clone(),
-                        self.rpc_target_observer.clone(),
-                        self.rpc_trace_observer.clone(),
-                        self.source_stmt.clone(),
-                    )
-                    .await?;
+                    self.requests(pd_client.clone(), keyspace)
+                        .pessimistic_rollback(&mut self.region_backoff.clone(), &l)
+                        .await?;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1844,16 +1599,9 @@ impl LockResolver {
                 // Pessimistic locks may point at a stale primary (pingcap/tidb#42937), so their
                 // state cannot be placed in batch `txn_infos`; roll back only this lock after
                 // checking txn status (`pingcap/tidb#45134`, `lock_resolver.go:307-322`).
-                pessimistic_rollback_lock(
-                    &l,
-                    pd_client.clone(),
-                    keyspace,
-                    self.region_backoff.clone(),
-                    self.rpc_target_observer.clone(),
-                    self.rpc_trace_observer.clone(),
-                    self.source_stmt.clone(),
-                )
-                .await?;
+                self.requests(pd_client.clone(), keyspace)
+                    .pessimistic_rollback(&mut self.region_backoff.clone(), &l)
+                    .await?;
                 continue;
             }
 
@@ -1863,11 +1611,11 @@ impl LockResolver {
                 if lock_info.use_async_commit {
                     metrics::lock_resolver(LockMetric::ResolveAsyncCommit);
                     let secondary_status = self
+                        .requests(pd_client.clone(), keyspace)
                         .check_all_secondaries(
-                            pd_client.clone(),
-                            keyspace,
-                            lock_info.secondaries.clone(),
+                            &mut self.region_backoff.clone(),
                             txn_id,
+                            lock_info.secondaries.clone(),
                         )
                         .await?;
                     debug!(
@@ -1994,40 +1742,19 @@ impl LockResolver {
             resolving_pessimistic_lock,
             is_txn_file,
         );
-        let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
-            .rpc_target_observer(self.rpc_target_observer.clone())
-            .rpc_trace_observer(self.rpc_trace_observer.clone())
-            .source_stmt(self.source_stmt.clone())
-            .retry_multi_region(self.region_backoff.clone())
-            .merge(CollectSingle)
-            .extract_error()
-            .post_process_default()
-            .plan();
-        let mut status: TransactionStatus = match plan.execute().await {
-            Ok(status) => status,
-            // Response key errors now reach us under exactly one variant, whichever
-            // shape the plan has: `single_shard_handler` and `ExtractError` both produce
-            // `MultipleKeyErrors`. Before the variants were split this arm had to accept
-            // two, because a collapsing merge decided which one surfaced — and matching
-            // only one left the lock-resolution heal path (`rollback_if_not_exist` after
-            // TTL expiry in `get_txn_status_from_lock`) unreachable, so an orphaned
-            // secondary lock poisoned its key forever.
-            Err(Error::MultipleKeyErrors(mut errors)) => {
-                match errors.pop() {
-                    Some(Error::KeyError(key_err)) => {
-                        if let Some(txn_not_found) = key_err.txn_not_found {
-                            return Err(Error::TxnNotFound(txn_not_found));
-                        }
-                        // A PrimaryMismatch error propagates to `resolve_locks`, which rolls
-                        // back the stale pessimistic lock it was reported for.
-                        return Err(Error::KeyError(key_err));
-                    }
-                    Some(err) => return Err(err),
-                    None => unreachable!(),
-                }
-            }
-            Err(err) => return Err(err),
-        };
+        let mut response = self
+            .requests(pd_client.clone(), keyspace)
+            .check_txn_status(&mut self.region_backoff.clone(), req)
+            .await?;
+        if let Some(key_err) = response.error.take() {
+            return Err(match key_err.txn_not_found {
+                Some(txn_not_found) => Error::TxnNotFound(txn_not_found),
+                // A PrimaryMismatch error propagates to `resolve_locks`, which rolls back the
+                // stale pessimistic lock it was reported for.
+                None => Error::KeyError(Box::new(key_err)),
+            });
+        }
+        let mut status = TransactionStatus::from(response);
 
         // client-go `IsExpired` on the low-resolution timestamp (lock_resolver.go:537).
         let current = low_resolution_timestamp(pd_client.clone()).await?;
@@ -2051,31 +1778,6 @@ impl LockResolver {
         Ok(res)
     }
 
-    // go: client-go txnlock.LockResolver.checkAllSecondaries L2
-    // go: client-go txnlock.LockResolver.checkSecondaries L2
-    async fn check_all_secondaries(
-        &mut self,
-        pd_client: Arc<impl PdClient>,
-        keyspace: Keyspace,
-        keys: Vec<Vec<u8>>,
-        txn_id: u64,
-    ) -> Result<SecondaryLocksStatus> {
-        metrics::lock_resolver(LockMetric::QueryCheckSecondaryLocks);
-        let req = new_check_secondary_locks_request(keys, txn_id);
-        let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
-            .rpc_target_observer(self.rpc_target_observer.clone())
-            .rpc_trace_observer(self.rpc_trace_observer.clone())
-            .source_stmt(self.source_stmt.clone())
-            .preserve_shard()
-            .retry_multi_region(self.region_backoff.clone())
-            .extract_error()
-            .merge(CollectSecondaryLocks {
-                start_version: txn_id,
-            })
-            .plan();
-        plan.execute().await
-    }
-
     async fn batch_resolve_locks(
         &mut self,
         pd_client: Arc<impl PdClient>,
@@ -2086,10 +1788,7 @@ impl LockResolver {
         let ver_id = store.region_with_leader.ver_id();
         metrics::lock_resolver(LockMetric::BatchResolve);
         let mut request = requests::new_batch_resolve_lock_request(txn_infos.clone());
-        request
-            .context
-            .get_or_insert_with(Default::default)
-            .max_execution_duration_ms = MAX_WRITE_EXECUTION_TIME_MS;
+        request.set_max_execution_duration(MAX_WRITE_EXECUTION_TIME);
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
             .rpc_target_observer(self.rpc_target_observer.clone())
             .rpc_trace_observer(self.rpc_trace_observer.clone())
@@ -2224,6 +1923,7 @@ mod tests {
     use crate::proto::errorpb;
     use crate::proto::metapb;
     use crate::region::RegionWithLeader;
+    use crate::request::CollectSingle;
     use crate::request::EncodeKeyspace;
     use crate::request::KeyMode;
     use crate::Key;
@@ -2960,7 +2660,7 @@ mod tests {
                 state
                     .collapse_resolve(9, follower_txn, async move {
                         sends.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
+                        Ok::<_, Error>(())
                     })
                     .await
             })
@@ -2995,7 +2695,7 @@ mod tests {
                         .collapse_resolve(9, 1, async move {
                             sends.fetch_add(1, Ordering::SeqCst);
                             gate.notified().await;
-                            Ok(())
+                            Ok::<_, Error>(())
                         })
                         .await
                 })
@@ -3040,7 +2740,7 @@ mod tests {
                 state
                     .collapse_resolve(9, 1, async move {
                         sends.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
+                        Ok::<_, Error>(())
                     })
                     .await
             })
@@ -3197,7 +2897,10 @@ mod tests {
             |_: &dyn Any| {
                 fail::fail_point!("region-error", |_| {
                     let resp = kvrpcpb::ResolveLockResponse {
-                        region_error: Some(Box::new(errorpb::Error::default())),
+                        region_error: Some(Box::new(errorpb::Error {
+                            epoch_not_match: Some(Default::default()),
+                            ..Default::default()
+                        })),
                         ..Default::default()
                     };
                     Ok(Box::new(resp) as Box<dyn Any>)
@@ -3210,26 +2913,15 @@ mod tests {
         let region1 = MockPdClient::region1();
         let mut clean_regions = HashSet::new();
         let lock1 = kvrpcpb::LockInfo {
+            txn_size: 100,
             key: key.clone(),
             lock_version: 1,
             ..Default::default()
         };
-        resolve_lock_with_retry(
-            (&key).into(),
-            &lock1,
-            2,
-            false,
-            false,
-            client.clone(),
-            keyspace,
-            backoff.clone(),
-            &mut clean_regions,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        LockRequests::in_background(client.clone(), keyspace)
+            .resolve_lock(&mut backoff.clone(), &lock1, 2, false, &mut clean_regions)
+            .await
+            .unwrap();
         assert_eq!(clean_regions, HashSet::from([region1.ver_id()]));
 
         // Test resolve lock over retry limit
@@ -3240,26 +2932,15 @@ mod tests {
         .unwrap();
         let key = vec![100];
         let lock2 = kvrpcpb::LockInfo {
+            txn_size: 100,
             key: key.clone(),
             lock_version: 3,
             ..Default::default()
         };
-        resolve_lock_with_retry(
-            (&key).into(),
-            &lock2,
-            4,
-            false,
-            false,
-            client,
-            keyspace,
-            backoff,
-            &mut clean_regions,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect_err("should return error");
+        LockRequests::in_background(client.clone(), keyspace)
+            .resolve_lock(&mut backoff.clone(), &lock2, 4, false, &mut clean_regions)
+            .await
+            .expect_err("should return error");
     }
 
     #[tokio::test]
@@ -3579,7 +3260,10 @@ mod tests {
                         // First attempt, before the split: fail the whole shard.
                         split_in_dispatch.store(true, Ordering::SeqCst);
                         let resp = kvrpcpb::CheckSecondaryLocksResponse {
-                            region_error: Some(Box::new(errorpb::Error::default())),
+                            region_error: Some(Box::new(errorpb::Error {
+                                epoch_not_match: Some(Default::default()),
+                                ..Default::default()
+                            })),
                             ..Default::default()
                         };
                         return Ok(Box::new(resp) as Box<dyn Any>);
@@ -4071,21 +3755,15 @@ mod tests {
             lock_type: kvrpcpb::Op::Put as i32,
             ..Default::default()
         };
-        let res = resolve_lock_with_retry(
-            &Key::from(b"k1".to_vec()),
-            &err_lock,
-            20,
-            true,
-            false,
-            err_client,
-            Keyspace::Disable,
-            Backoff::no_backoff(),
-            &mut clean_regions,
-            None,
-            None,
-            None,
-        )
-        .await;
+        let res = LockRequests::in_background(err_client, Keyspace::Disable)
+            .resolve_lock(
+                &mut Backoff::no_backoff(),
+                &err_lock,
+                20,
+                true,
+                &mut clean_regions,
+            )
+            .await;
         assert!(matches!(res, Err(Error::KeyError(_))));
         let records = crate::util::log::test_logger::since(start);
         assert!(records.iter().any(|r| {
@@ -4664,7 +4342,7 @@ mod tests {
         assert_eq!(*pess_rollback_keys.lock().unwrap(), vec![vec![2], vec![4]]);
         assert_eq!(
             *pess_rollback_deadlines.lock().unwrap(),
-            vec![MAX_WRITE_EXECUTION_TIME_MS, MAX_WRITE_EXECUTION_TIME_MS]
+            vec![20_000, 20_000]
         );
         assert_eq!(
             batch_resolve_calls.load(Ordering::SeqCst),
@@ -4776,10 +4454,7 @@ mod tests {
             2,
             "both primary and secondary regions must receive ResolveLock"
         );
-        assert_eq!(
-            *seen_deadlines.lock().unwrap(),
-            vec![MAX_WRITE_EXECUTION_TIME_MS, MAX_WRITE_EXECUTION_TIME_MS]
-        );
+        assert_eq!(*seen_deadlines.lock().unwrap(), vec![20_000, 20_000]);
     }
 
     #[tokio::test]

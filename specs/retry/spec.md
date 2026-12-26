@@ -77,7 +77,7 @@ Mirrors `client-go/internal/locate/region_request.go:1789-2107` (`RegionRequestS
 
 ## 4. Known Differences
 
-Coprocessor requests (`CopSender`), point gets and batch gets (`SnapshotRead`) and scans (`KVScanner`) use `RegionRequestSender` (`src/request/region_request.rs`) and have none of differences 1, 3 and 4: they behave as the `client-go` column of the table in §2. The differences below are those of the older retry code (`RetryableMultiRegion`).
+Coprocessor requests (`CopSender`), point gets and batch gets (`SnapshotRead`), scans (`KVScanner`) and lock resolution (`LockRequests`) use `RegionRequestSender` (`src/request/region_request.rs`) and have none of differences 1, 3 and 4: they behave as the `client-go` column of the table in §2. The differences below are those of the older retry code (`RetryableMultiRegion`).
 
 1. **`NotLeader(None)` in Leader mode**: `client-go`'s `ReplicaSelector` tries the next voter peer before invalidating the cached region (`region_request.go:1815`), whereas `client-rust` in Leader mode follows `region_request.go:1821` (invalidate region cache + `BoRegionScheduling` + reload from PD).
 2. **`BackOffWeight` multiplier**: `client-go` multiplies `maxSleep` by `vars.BackOffWeight` (default `2` in TiDB sessions, `backoff.go:108-110`); `client-rust`'s `Backoff::time_budget(max_sleep_ms)` takes the effective `max_sleep_ms` directly (callers apply any weight before constructing the budget).
