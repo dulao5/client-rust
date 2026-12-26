@@ -317,7 +317,8 @@ impl<PdC: PdClient> SnapshotRead<PdC> {
     }
 
     // go: client-go txnsnapshot.ClientHelper.SendReqCtx L2
-    /// Sends `request` to a region, see [`RegionRequestSender::send`]. The inner error is a region error the sender gave back.
+    /// Sends `request` to a region, see [`RegionRequestSender::send`]. The inner error is a
+    /// region error the sender gave back.
     async fn send<Resp: HasRegionError + Any + Send>(
         &self,
         bo: &mut Backoff,
