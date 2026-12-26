@@ -699,6 +699,9 @@ impl SendLoop {
         let n = clients.len();
         let mut chosen = None;
         let mut reasons = Vec::new();
+        // The loop below starts after `self.index`.
+        let first = least_loaded(n, self.index, |i| clients[i].sent.load(Ordering::Relaxed));
+        self.index = (first + n - 1) % n;
         for _ in 0..n {
             self.index = (self.index + 1) % n;
             let c = &clients[self.index];
@@ -755,6 +758,19 @@ impl SendLoop {
         // go: client-go client.tryLock.unlockForSend L2
         cli.send(&mut state, req);
     }
+}
+
+/// The connection with the fewest requests in flight; of several, the first one after `last`.
+///
+/// client-go takes the connections in turn. TiKV serves each connection from one of its few gRPC
+/// threads, chosen when the connection opens, so some threads often serve two or three of the
+/// connections of a server and others none. Taking turns then keeps the crowded thread full while
+/// the others wait; its connections answer later, and the load tells.
+fn least_loaded(n: usize, last: usize, load: impl Fn(usize) -> i64) -> usize {
+    (1..=n)
+        .map(|i| (last + i) % n)
+        .min_by_key(|&i| load(i))
+        .expect("a store has at least one connection")
 }
 
 /// Fails the requests still waiting on a connection when its receive loop ends, also by a
@@ -1605,6 +1621,19 @@ mod tests {
             let (err, _) = request.await.unwrap();
             assert_eq!(err.message(), "batchConn closed");
         }
+    }
+
+    #[test]
+    fn a_batch_goes_to_the_least_loaded_connection() {
+        let next = |last, load: &[i64]| least_loaded(load.len(), last, |i| load[i]);
+        // Equal load: in turn.
+        assert_eq!(next(0, &[0, 0, 0]), 1);
+        assert_eq!(next(2, &[5, 5, 5]), 0);
+        // Of the least loaded ones, the first after the last one used.
+        assert_eq!(next(1, &[3, 3, 9, 3]), 3);
+        assert_eq!(next(3, &[3, 3, 9, 3]), 0);
+        assert_eq!(next(0, &[1, 7, 4, 2]), 0);
+        assert_eq!(next(0, &[8]), 0);
     }
 
     /// A request without an answer fails at its deadline (client-go "wait recvLoop timeout"),
