@@ -334,6 +334,65 @@ impl CachedRegion {
     }
 }
 
+/// The first bytes of a key, padded with zeros. Two different heads order like their keys.
+///
+/// The start key of a region that begins at an integer handle has 27 bytes (table prefix, table
+/// ID, record prefix and handle, encoded in groups of 8 with a marker each).
+type KeyHead = [u64; 4];
+
+fn key_head(key: &[u8]) -> KeyHead {
+    let mut head = [0; 32];
+    let len = key.len().min(head.len());
+    head[..len].copy_from_slice(&key[..len]);
+    let word = |i: usize| u64::from_be_bytes(head[i * 8..][..8].try_into().expect("8 bytes"));
+    [word(0), word(1), word(2), word(3)]
+}
+
+/// Disjoint regions in the order of their start keys.
+///
+/// The heads of the start keys lie next to each other, so that a search does not follow the
+/// pointers to the entry, to its region and to the key at every step.
+#[derive(Clone)]
+struct SortedRegions {
+    heads: Box<[KeyHead]>,
+    regions: Box<[Arc<CachedRegion>]>,
+}
+
+impl SortedRegions {
+    fn new(regions: Vec<Arc<CachedRegion>>) -> Self {
+        Self {
+            heads: regions
+                .iter()
+                .map(|e| key_head(e.region.start_key_bytes()))
+                .collect(),
+            regions: regions.into_boxed_slice(),
+        }
+    }
+
+    /// The number of regions that start before `key` (or at it, if `or_at` is set).
+    fn count_starting_before(&self, key: &[u8], or_at: bool) -> usize {
+        let head = key_head(key);
+        let (mut low, mut high) = (0, self.heads.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let before = match self.heads[mid].cmp(&head) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => {
+                    let start = self.regions[mid].region.start_key_bytes();
+                    start < key || (or_at && start == key)
+                }
+            };
+            if before {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+}
+
 /// Immutable wait-free read snapshot of [`RegionCacheMap`].
 ///
 /// Kept alive across writes so unchanged regions continue serving wait-free hits while removed or
@@ -348,7 +407,7 @@ struct RegionReadSnap {
     /// `region_write_gen` captured when this snapshot's entries/deltas were extracted.
     gen: u64,
     /// Disjoint regions sorted ascending by `start_key_bytes()`.
-    sorted_regions: Box<[Arc<CachedRegion>]>,
+    sorted_regions: SortedRegions,
     /// `RegionVerId -> Arc<CachedRegion>`.
     ver_id_to_region: HashMap<RegionVerId, Arc<CachedRegion>>,
     /// `RegionId -> Arc<CachedRegion>` (single hash lookup for `get_region_by_id`).
@@ -382,7 +441,7 @@ impl RegionReadSnap {
         }
         Self {
             gen,
-            sorted_regions: deduped.into_boxed_slice(),
+            sorted_regions: SortedRegions::new(deduped),
             ver_id_to_region,
             id_to_region,
         }
@@ -439,6 +498,7 @@ impl RegionReadSnap {
         let mut merged = Vec::with_capacity(ver_id_to_region.len());
         let mut base_iter = base
             .sorted_regions
+            .regions
             .iter()
             .filter(|e| !touched_ver_ids.contains(&e.region.ver_id()))
             .peekable();
@@ -466,43 +526,31 @@ impl RegionReadSnap {
 
         Self {
             gen,
-            sorted_regions: merged.into_boxed_slice(),
+            sorted_regions: SortedRegions::new(merged),
             ver_id_to_region,
             id_to_region,
         }
     }
 
     fn find_by_key(&self, key: &[u8]) -> Option<&Arc<CachedRegion>> {
-        let idx = self
-            .sorted_regions
-            .partition_point(|entry| entry.region.start_key_bytes() <= key);
-        if idx == 0 {
-            return None;
-        }
-        let entry = &self.sorted_regions[idx - 1];
+        let idx = self.sorted_regions.count_starting_before(key, true);
+        let entry = &self.sorted_regions.regions[idx.checked_sub(1)?];
         entry.region.contains_bytes(key).then_some(entry)
     }
 
     fn find_by_end_key(&self, key: &[u8]) -> Option<&Arc<CachedRegion>> {
         let entry = if key.is_empty() {
-            self.sorted_regions.last()?
+            self.sorted_regions.regions.last()?
         } else {
-            let idx = self
-                .sorted_regions
-                .partition_point(|entry| entry.region.start_key_bytes() < key);
-            if idx == 0 {
-                return None;
-            }
-            &self.sorted_regions[idx - 1]
+            let idx = self.sorted_regions.count_starting_before(key, false);
+            &self.sorted_regions.regions[idx.checked_sub(1)?]
         };
         entry.region.contains_by_end_bytes(key).then_some(entry)
     }
 
     fn slice_from(&self, start_key: &[u8]) -> &[Arc<CachedRegion>] {
-        let idx = self
-            .sorted_regions
-            .partition_point(|entry| entry.region.start_key_bytes() < start_key);
-        &self.sorted_regions[idx..]
+        let idx = self.sorted_regions.count_starting_before(start_key, false);
+        &self.sorted_regions.regions[idx..]
     }
 }
 
@@ -3540,8 +3588,11 @@ mod test {
     use super::regions_have_gap_in_ranges;
     use super::BatchLoadOptions;
     use super::BatchLocateRangesMerger;
+    use super::CachedRegion;
     use super::EpochNotMatchOutcome;
     use super::RegionCache;
+    use super::SortedRegions;
+    use super::StoreTracksMap;
     use super::DEFAULT_REGIONS_PER_BATCH;
     use super::MAX_RANGES_PER_BATCH;
     use crate::backoff::Backoff;
@@ -4266,6 +4317,74 @@ mod test {
             },
             None,
         )
+    }
+
+    fn sorted_regions(start_keys: &[Vec<u8>]) -> SortedRegions {
+        let tracks = StoreTracksMap::default();
+        SortedRegions::new(
+            start_keys
+                .iter()
+                .enumerate()
+                .map(|(i, start)| {
+                    let end = start_keys.get(i + 1).cloned().unwrap_or_default();
+                    let region = region(i as RegionId + 1, start.clone(), end);
+                    Arc::new(CachedRegion::new(region, i64::MAX, &tracks))
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn sorted_regions_compare_whole_keys_when_heads_are_equal() {
+        let long = |tail: &[u8]| [&[7; 32], tail].concat();
+        let starts = [
+            vec![],
+            // The head cannot tell these from each other: it is padded with zeros.
+            vec![1],
+            vec![1, 0],
+            vec![1, 0, 0],
+            long(&[]),
+            long(&[0]),
+            long(&[5]),
+            long(&[5, 1]),
+        ];
+        let sorted = sorted_regions(&starts);
+        for (i, start) in starts.iter().enumerate() {
+            assert_eq!(sorted.count_starting_before(start, false), i);
+            assert_eq!(sorted.count_starting_before(start, true), i + 1);
+        }
+        assert_eq!(sorted.count_starting_before(&long(&[4, 9]), true), 6);
+        assert_eq!(sorted.count_starting_before(&[8], true), 8);
+        assert_eq!(sorted_regions(&[]).count_starting_before(&[8], true), 0);
+    }
+
+    proptest::proptest! {
+        /// Few byte values and lengths around the size of the head make equal heads frequent.
+        #[test]
+        fn sorted_regions_find_what_a_search_over_the_keys_finds(
+            starts in proptest::collection::btree_set(key_with_common_prefix(), 0..40),
+            keys in proptest::collection::vec(key_with_common_prefix(), 1..40),
+        ) {
+            let starts = starts.into_iter().collect::<Vec<_>>();
+            let sorted = sorted_regions(&starts);
+            for key in starts.iter().chain(&keys) {
+                proptest::prop_assert_eq!(
+                    sorted.count_starting_before(key, false),
+                    starts.partition_point(|start| start < key)
+                );
+                proptest::prop_assert_eq!(
+                    sorted.count_starting_before(key, true),
+                    starts.partition_point(|start| start <= key)
+                );
+            }
+        }
+    }
+
+    fn key_with_common_prefix() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::strategy::Strategy;
+
+        let tail = proptest::collection::vec(proptest::sample::select(vec![0, 1, 255]), 0..5);
+        (0..34_usize, tail).prop_map(|(prefix, tail)| [vec![1; prefix], tail].concat())
     }
 
     #[test]
@@ -7985,6 +8104,7 @@ mod test {
             .as_ref()
             .unwrap()
             .sorted_regions
+            .regions
             .is_empty());
 
         // Verify delta-converged snapshot still works for new inserts in a previously empty cache.
@@ -8131,7 +8251,7 @@ mod test {
             let snap_guard = cache.core.region_read_snap.load();
             let snap = snap_guard.as_ref().unwrap();
             assert!(!cache.core.is_snap_dirty(snap));
-            assert_eq!(snap.sorted_regions.len(), 4);
+            assert_eq!(snap.sorted_regions.regions.len(), 4);
             assert!(snap.find_by_key(b"u").is_some_and(|e| !e.is_invalidated()));
             assert!(snap.find_by_key(b"y").is_some_and(|e| !e.is_invalidated()));
         }
