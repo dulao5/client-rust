@@ -26,7 +26,7 @@ use log::warn;
 
 use super::plan::is_grpc_deadline_exceeded;
 use super::plan::is_grpc_error;
-use super::replica::ReplicaRead;
+use super::replica::ReplicaReadType;
 use super::send_selector::LeaderHint;
 use super::send_selector::SendSelector;
 use crate::backoff::Backoff;
@@ -95,11 +95,51 @@ impl Drop for ShuttingDownInTest {
     }
 }
 
+/// The fields of client-go's `tikvrpc.Request` that a send changes. A caller that sends the same
+/// request again, to where its key is now, passes the same state again.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestState {
+    /// `ReplicaReadType`.
+    pub(crate) kind: ReplicaReadType,
+    /// `Context.replica_read`.
+    pub(crate) replica_read: bool,
+    /// `Context.stale_read`.
+    pub(crate) stale_read: bool,
+    /// `Context.is_retry_request`: once set, it stays.
+    pub(crate) is_retry: bool,
+    /// `InputRequestSource` and `ReadType`.
+    pub(crate) source: RequestSourceState,
+}
+
+impl RequestState {
+    // go: client-go tikvrpc.NewReplicaReadRequest L2
+    // go: client-go tikvrpc.Request.EnableStaleWithMixedReplicaRead L2
+    pub(crate) fn new(kind: ReplicaReadType, stale_read: bool) -> Self {
+        let kind = if stale_read {
+            ReplicaReadType::Mixed
+        } else {
+            kind
+        };
+        RequestState {
+            kind,
+            replica_read: !stale_read && kind != ReplicaReadType::Leader,
+            stale_read,
+            is_retry: false,
+            source: RequestSourceState::default(),
+        }
+    }
+
+    // go: client-go tikvrpc.Request.DisableStaleReadMeetLock L1
+    pub(crate) fn disable_stale_read_meet_lock(&mut self) {
+        self.stale_read = false;
+        self.kind = ReplicaReadType::Leader;
+    }
+}
+
 /// What one [`RegionRequestSender::send`] needs besides the request.
 pub(crate) struct RegionRequestOptions<'a> {
-    pub(crate) replica_read: ReplicaRead,
-    /// `EnableStaleWithMixedReplicaRead`; `replica_read` must be a mixed read then.
-    pub(crate) stale_read: bool,
+    /// Preferred replicas are on stores with these labels.
+    pub(crate) match_labels: &'a [metapb::StoreLabel],
     /// The timeout of one RPC, when the request has no deadline of its own.
     pub(crate) timeout: Duration,
     pub(crate) lock_hints: Option<&'a ReadLockHints>,
@@ -156,17 +196,19 @@ pub(crate) struct RegionRequestSender<'a, PdC: PdClient> {
     /// replica is tried at once.
     short_timeout: bool,
     send_times: u32,
-    request_source: RequestSourceState,
+    state: &'a mut RequestState,
     trace_send_seq: u64,
 }
 
 impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
     // go: client-go locate.RegionRequestSender.SendReqCtx L2
-    /// Sends `request` to region `ver_id`. The routing fields of its `Context` are overwritten.
+    /// Sends `request` to region `ver_id`. The fields of its `Context` that are in `state`, and
+    /// the routing fields, are overwritten.
     pub(crate) async fn send<T: Any + Send>(
         pd_client: &'a Arc<PdC>,
         bo: &mut Backoff,
         request: &mut dyn Request,
+        state: &'a mut RequestState,
         ver_id: &'a RegionVerId,
         options: RegionRequestOptions<'a>,
     ) -> Result<Sent<T>> {
@@ -192,16 +234,11 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         let mut sender = RegionRequestSender {
             pd_client,
             ver_id,
-            selector: SendSelector::new(
-                region,
-                options.replica_read.clone(),
-                options.stale_read,
-                is_read_req,
-            ),
+            selector: SendSelector::new(region, state, options.match_labels, is_read_req),
             options,
             short_timeout,
             send_times: 0,
-            request_source: RequestSourceState::default(),
+            state,
             trace_send_seq,
         };
         let result = sender.run(bo, request).await;
@@ -209,6 +246,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         if sender.selector.stale_read {
             metrics::stale_read_result(sender.send_times == 1);
         }
+        sender.selector.save_to(sender.state);
         result
     }
 
@@ -227,11 +265,12 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 return Ok(Sent::NO_CANDIDATE);
             };
 
-            request.set_is_retry_request(self.send_times > 0);
+            self.state.is_retry |= self.send_times > 0;
+            request.set_is_retry_request(self.state.is_retry);
             request.set_target(self.selector.region(), &peer, self.selector.replica_read);
             request.set_stale_read(self.selector.stale_read);
             request
-                .patch_request_source(&mut self.request_source, self.selector.target_is_leader());
+                .patch_request_source(&mut self.state.source, self.selector.target_is_leader());
             if let Some((kind, error)) = self.selector.take_pending_backoff(peer.store_id) {
                 bo.backoff(kind, error).await?;
             }

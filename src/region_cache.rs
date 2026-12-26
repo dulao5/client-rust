@@ -1887,6 +1887,19 @@ impl<C: RetryClientTrait> RegionCache<C> {
     // go: client-go locate.SortedRegions.SearchByKey L2
     // go: client-go locate.RegionCache.searchCachedRegionByKey L2
     pub async fn get_region_by_key(&self, key: &Key) -> Result<RegionWithLeader> {
+        let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+        self.locate_key(key, &mut bo).await
+    }
+
+    /// [`get_region_by_key`](Self::get_region_by_key), waiting for an unavailable PD on `bo`.
+    pub async fn locate_key(&self, key: &Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
+        if let Some(region) = self.cached_region_by_key(key).await {
+            return Ok(region);
+        }
+        self.load_region_by_key(key.clone(), bo).await
+    }
+
+    async fn cached_region_by_key(&self, key: &Key) -> Option<RegionWithLeader> {
         let key_bytes: &[u8] = key.into();
         let mut need_slow_path = true;
         {
@@ -1895,7 +1908,7 @@ impl<C: RetryClientTrait> RegionCache<C> {
                 match snap.find_by_key(key_bytes) {
                     Some(entry) if !entry.is_invalidated() => {
                         if self.core.check_entry_ttl(entry) {
-                            return Ok(entry.region.clone());
+                            return Some(entry.region.clone());
                         }
                         need_slow_path = false;
                     }
@@ -1926,10 +1939,10 @@ impl<C: RetryClientTrait> RegionCache<C> {
             };
             RegionCacheCore::schedule_region_snap_rebuild(&self.core);
             if let Some(region) = hit {
-                return Ok(region);
+                return Some(region);
             }
         }
-        self.read_through_region_by_key(key.clone()).await
+        None
     }
 
     /// Retrieve cache entry covering `key` as an exclusive/inclusive end key `(start_key, end_key]`.
@@ -2127,12 +2140,20 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// callers (lock resolution, `CopSender`, raw client, etc.) and persistent PD outages exhaust
     /// as `Error::BackoffExhausted { kind: BackoffType::PdRpc, .. }`.
     // go: client-go locate.RegionCache.loadRegion L2
-    async fn retry_pd_rpc<T, F, Fut>(&self, mut op: F) -> Result<T>
+    async fn retry_pd_rpc<T, F, Fut>(&self, op: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
         let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+        self.retry_pd_rpc_on(&mut bo, op).await
+    }
+
+    async fn retry_pd_rpc_on<T, F, Fut>(&self, bo: &mut Backoff, mut op: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
         loop {
             match op().await {
                 Ok(v) => return Ok(v),
@@ -2147,9 +2168,14 @@ impl<C: RetryClientTrait> RegionCache<C> {
     /// Force read through (query from PD) and update cache
     // go: client-go locate.RegionCache.findRegionByKey L2
     pub async fn read_through_region_by_key(&self, key: Key) -> Result<RegionWithLeader> {
+        let mut bo = Backoff::time_budget(DEFAULT_PD_RPC_BACKOFF_MS).start();
+        self.load_region_by_key(key, &mut bo).await
+    }
+
+    async fn load_region_by_key(&self, key: Key, bo: &mut Backoff) -> Result<RegionWithLeader> {
         let key_bytes: Vec<u8> = key.into();
         let region = self
-            .retry_pd_rpc(|| {
+            .retry_pd_rpc_on(bo, || {
                 timed_load(
                     RegionCacheOp::GetRegionWhenMiss,
                     self.inner_client.clone().get_region(key_bytes.clone()),

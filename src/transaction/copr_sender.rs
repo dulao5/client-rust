@@ -53,6 +53,7 @@ use crate::request::keyspace::{
     decode_region_error_checked, encode_cop_ranges, encode_range_bytes, encode_store_batch_tasks,
 };
 use crate::request::region_request::RegionRequestOptions;
+use crate::request::region_request::RequestState;
 use crate::request::region_request::RegionRequestSender;
 use crate::request::replica::ReplicaRead;
 use crate::request::EncodeKeyspace;
@@ -573,13 +574,13 @@ impl<PdC: PdClient> CopSender<PdC> {
         if stale_read == CopStaleRead::MeetLockFallback {
             replica_read.kind = crate::request::replica::ReplicaReadType::Leader;
         }
-        let stale_read = stale_read == CopStaleRead::StaleWithMixed;
-        if stale_read {
-            // TiDB builds a new `req` per cop task attempt (`handleTaskOnce`,
-            // pkg/store/copr/coprocessor.go:1375-1379): a re-split task is a stale read again
-            // unless it met a lock, so this comes from the caller, not from an earlier send.
-            replica_read.kind = crate::request::replica::ReplicaReadType::Mixed;
-        }
+        // TiDB builds a new `req` per cop task attempt (`handleTaskOnce`,
+        // pkg/store/copr/coprocessor.go:1375-1379): a re-split task is a stale read again
+        // unless it met a lock, so this comes from the caller, not from an earlier send.
+        let mut state = RequestState::new(
+            replica_read.kind,
+            stale_read == CopStaleRead::StaleWithMixed,
+        );
 
         let mut rpc = CoprocessorRpc {
             inner: req,
@@ -589,10 +590,10 @@ impl<PdC: PdClient> CopSender<PdC> {
             &self.pd_client,
             bo,
             &mut rpc,
+            &mut state,
             ver_id,
             RegionRequestOptions {
-                replica_read,
-                stale_read,
+                match_labels: &replica_read.match_labels,
                 timeout,
                 lock_hints: Some(&self.lock_hints),
                 rpc_target_observer: options
