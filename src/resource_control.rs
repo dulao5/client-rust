@@ -23,10 +23,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::RwLock;
 use std::sync::Weak;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -638,8 +638,9 @@ struct CachedGroup {
 pub struct ResourceGroupController {
     provider: Arc<dyn ResourceGroupProvider>,
     enabled: AtomicBool,
-    ru_config: RwLock<RequestUnitConfig>,
-    groups: RwLock<HashMap<String, CachedGroup>>,
+    // Every request reads these two; they hardly ever change.
+    ru_config: ArcSwap<RequestUnitConfig>,
+    groups: ArcSwap<HashMap<String, CachedGroup>>,
     initial_cfg_revision: AtomicU64,
     initial_meta_revision: AtomicU64,
     watch_retry_interval: Duration,
@@ -729,8 +730,8 @@ impl ResourceGroupController {
         Ok(Arc::new(Self {
             provider,
             enabled: AtomicBool::new(false),
-            ru_config: RwLock::new(ru_config),
-            groups: RwLock::new(groups),
+            ru_config: ArcSwap::from_pointee(ru_config),
+            groups: ArcSwap::from_pointee(groups),
             initial_cfg_revision: AtomicU64::new(cfg_revision),
             initial_meta_revision: AtomicU64::new(meta_revision),
             watch_retry_interval,
@@ -767,12 +768,12 @@ impl ResourceGroupController {
     /// Returns the currently active [`RequestUnitConfig`].
     // go: pd/client/resource_group/controller ResourceGroupsController.GetConfig L2
     pub fn ru_config(&self) -> RequestUnitConfig {
-        *self.ru_config.read().unwrap_or_else(|e| e.into_inner())
+        **self.ru_config.load()
     }
 
     /// Replaces the active [`RequestUnitConfig`] (for tests or explicit overrides).
     pub fn set_ru_config(&self, config: RequestUnitConfig) {
-        *self.ru_config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        self.ru_config.store(Arc::new(config));
     }
 
     /// Returns the [`KvCalculator`] using the current [`RequestUnitConfig`].
@@ -782,8 +783,8 @@ impl ResourceGroupController {
 
     /// Returns a cached non-tombstone resource group by exact (case-sensitive) name.
     pub fn get_resource_group_cached(&self, name: &str) -> Option<resource_manager::ResourceGroup> {
-        let guard = self.groups.read().unwrap_or_else(|e| e.into_inner());
-        guard
+        self.groups
+            .load()
             .get(name)
             .filter(|entry| !entry.tombstone)
             .map(|entry| entry.meta.as_ref().clone())
@@ -798,22 +799,28 @@ impl ResourceGroupController {
         self.try_get_resource_group(name, false).await
     }
 
+    /// Changes a copy of the groups; `change` runs again if another change comes first.
+    fn update_groups(&self, change: impl Fn(&mut HashMap<String, CachedGroup>)) {
+        self.groups.rcu(|groups| {
+            let mut groups = HashMap::clone(groups);
+            change(&mut groups);
+            groups
+        });
+    }
+
     async fn try_get_resource_group_entry(
         &self,
         name: &str,
         use_tombstone: bool,
     ) -> Result<CachedGroup> {
-        {
-            let guard = self.groups.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(name) {
-                if !use_tombstone && entry.tombstone {
-                    return Err(Error::ResourceGroupError {
-                        name: name.to_owned(),
-                        message: format!("{name} does not exist"),
-                    });
-                }
-                return Ok(entry.clone());
+        if let Some(entry) = self.groups.load().get(name) {
+            if !use_tombstone && entry.tombstone {
+                return Err(Error::ResourceGroupError {
+                    name: name.to_owned(),
+                    message: format!("{name} does not exist"),
+                });
             }
+            return Ok(entry.clone());
         }
 
         let group = self.provider.get_resource_group(name).await?;
@@ -824,12 +831,17 @@ impl ResourceGroupController {
             });
         };
 
-        let mut guard = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(name.to_owned()).or_insert_with(|| CachedGroup {
+        let fetched = CachedGroup {
             meta: Arc::new(group),
             tombstone: false,
+        };
+        // The watch may have added it, or its tombstone, in the meantime: that one is newer.
+        self.update_groups(|groups| {
+            groups
+                .entry(name.to_owned())
+                .or_insert_with(|| fetched.clone());
         });
-        Ok(entry.clone())
+        Ok(self.groups.load().get(name).cloned().unwrap_or(fetched))
     }
 
     async fn try_get_resource_group(
@@ -861,17 +873,7 @@ impl ResourceGroupController {
                 .and_then(|g| g.background_settings);
             owned_default.as_ref()
         };
-        let Some(bg) = bg else {
-            return false;
-        };
-        if bg.job_types.is_empty() {
-            return false;
-        }
-        if let Some(idx) = request_source.rfind('_') {
-            let job_type = &request_source[idx + 1..];
-            return bg.job_types.iter().any(|jt| jt == job_type);
-        }
-        false
+        is_background_job(bg, request_source)
     }
 
     /// Checks whether `request_source` matches a background job type configured on
@@ -919,6 +921,27 @@ impl ResourceGroupController {
         }
         if request_source.contains(INTERNAL_OTHERS_REQUEST_SOURCE) {
             return Ok(None);
+        }
+        // Almost always: the group, and the default group if its settings are needed, are cached.
+        {
+            let groups = self.groups.load();
+            if let Some(entry) = groups.get(resource_group_name) {
+                let own = entry.meta.background_settings.as_ref();
+                let default = groups
+                    .get(DEFAULT_RESOURCE_GROUP_NAME)
+                    .filter(|default| !default.tombstone);
+                if entry.tombstone || own.is_some() || default.is_some() {
+                    let settings =
+                        own.or_else(|| default.and_then(|d| d.meta.background_settings.as_ref()));
+                    if !entry.tombstone && is_background_job(settings, request_source) {
+                        return Ok(None);
+                    }
+                    let consumption =
+                        self.calculator()
+                            .before_kv_request(is_write, write_bytes, replica_number);
+                    return Ok(Some((consumption, entry.meta.priority)));
+                }
+            }
         }
         let entry = self
             .try_get_resource_group_entry(resource_group_name, true)
@@ -1136,14 +1159,13 @@ impl ResourceGroupController {
                     else {
                         continue;
                     };
-                    let mut guard = self.groups.write().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(
-                        group.name.clone(),
-                        CachedGroup {
-                            meta: Arc::new(group),
-                            tombstone: false,
-                        },
-                    );
+                    let entry = CachedGroup {
+                        meta: Arc::new(group),
+                        tombstone: false,
+                    };
+                    self.update_groups(|groups| {
+                        groups.insert(entry.meta.name.clone(), entry.clone());
+                    });
                 }
                 Ok(meta_storagepb::event::EventType::Delete) => {
                     // Mirrors Go `controller.go:381-393`: decode group name from prev_kv and mark
@@ -1160,23 +1182,35 @@ impl ResourceGroupController {
                     if group.name == DEFAULT_RESOURCE_GROUP_NAME {
                         continue;
                     }
-                    let mut guard = self.groups.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(default_meta) = guard
-                        .get(DEFAULT_RESOURCE_GROUP_NAME)
-                        .map(|g| g.meta.clone())
-                    {
-                        if let Some(entry) = guard.get_mut(&group.name) {
-                            entry.meta = default_meta;
-                            entry.tombstone = true;
+                    self.update_groups(|groups| {
+                        let default_meta = groups
+                            .get(DEFAULT_RESOURCE_GROUP_NAME)
+                            .map(|g| g.meta.clone());
+                        if let Some(default_meta) = default_meta {
+                            if let Some(entry) = groups.get_mut(&group.name) {
+                                entry.meta = default_meta;
+                                entry.tombstone = true;
+                            }
+                        } else {
+                            groups.remove(&group.name);
                         }
-                    } else {
-                        guard.remove(&group.name);
-                    }
+                    });
                 }
                 Err(_) => {}
             }
         }
     }
+}
+
+/// Whether `request_source` is one of the background jobs of `settings`.
+fn is_background_job(
+    settings: Option<&resource_manager::BackgroundSettings>,
+    request_source: &str,
+) -> bool {
+    let Some((_, job_type)) = request_source.rsplit_once('_') else {
+        return false;
+    };
+    settings.is_some_and(|s| s.job_types.iter().any(|t| t == job_type))
 }
 
 async fn next_watch_item(
