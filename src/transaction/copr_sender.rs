@@ -1415,6 +1415,8 @@ impl<PdC: PdClient> CopSender<PdC> {
 
 #[cfg(test)]
 mod tests {
+    mod send_sequence;
+
     use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;

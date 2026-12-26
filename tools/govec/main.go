@@ -86,6 +86,14 @@ func main() {
 	}
 	fmt.Printf("wrote %d replica_selector vectors to %s\n", len(replicaVecs), replicaPath)
 
+	sequenceVecs := generateSendSequenceVectors()
+	sequencePath := filepath.Join(*outDir, "send_sequence.jsonl")
+	if err := writeJSONL(sequencePath, sequenceVecs); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", sequencePath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("wrote %d send_sequence vectors to %s\n", len(sequenceVecs), sequencePath)
+
 	lockVecs := generateLockResolverVectors()
 	lockPath := filepath.Join(*outDir, "lock_resolver.jsonl")
 	if err := writeJSONL(lockPath, lockVecs); err != nil {
