@@ -1357,6 +1357,25 @@ impl<P: Plan + Shardable, PdC: PdClient> RetryableMultiRegion<P, PdC>
 where
     P::Result: HasKeyErrors + HasRegionError,
 {
+    /// [`Plan::execute`] for a request that is already cut to one region, whose first attempt
+    /// was (or will be) sent to `region`. The caller forks the backoff. A region error splits
+    /// the request again, so there can be several results.
+    pub(crate) async fn execute_in_region(
+        self,
+        region: RegionWithLeader,
+    ) -> Result<Vec<Result<P::Result>>> {
+        let context = self.retry_context();
+        let mut plan = Box::new(self.inner);
+        let mut backoff = self.backoff;
+        if backoff.is_unstarted_time_budget() {
+            backoff = backoff.start();
+        }
+        if backoff.is_time_budget() {
+            plan.use_budget(&backoff);
+        }
+        Self::first_shard_attempt(context, plan, region, backoff).await
+    }
+
     fn retry_context(&self) -> RetryContext<PdC> {
         // Limit the maximum concurrency of multi-region request. If there are
         // too many concurrent requests, TiKV is more likely to return a "TiKV

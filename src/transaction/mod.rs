@@ -65,6 +65,7 @@ pub use lock::ResolveLocksOptions;
 pub use lock::ResolvingLock;
 pub(crate) use lock::ResolvingLocksGuard;
 pub(crate) use requests::new_store_safe_ts_request;
+pub(crate) use requests::BATCH_GET_SIZE;
 mod snapshot;
 mod sync_client;
 mod sync_snapshot;
