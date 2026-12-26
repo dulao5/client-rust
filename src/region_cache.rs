@@ -6574,8 +6574,13 @@ mod test {
 
         #[async_trait]
         impl RetryClientTrait for FlakyPdRetryClient {
-            async fn get_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
-                if self.region_calls.fetch_add(1, SeqCst) < self.fail_until {
+            async fn get_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+                let call = self.region_calls.fetch_add(1, SeqCst);
+                if call < self.fail_until {
+                    // PD can have no region for a key while regions split or merge.
+                    if call == 0 {
+                        return Err(Error::RegionForKeyNotFound { key });
+                    }
                     return Err(Error::PdClientError(
                         "failed to connect to PD endpoints [http://127.0.0.1:2379]".to_owned(),
                     ));
@@ -6583,8 +6588,12 @@ mod test {
                 Ok(self.region.clone())
             }
 
-            async fn get_prev_region(self: Arc<Self>, _key: Vec<u8>) -> Result<RegionWithLeader> {
-                if self.prev_region_calls.fetch_add(1, SeqCst) < self.fail_until {
+            async fn get_prev_region(self: Arc<Self>, key: Vec<u8>) -> Result<RegionWithLeader> {
+                let call = self.prev_region_calls.fetch_add(1, SeqCst);
+                if call < self.fail_until {
+                    if call == 0 {
+                        return Err(Error::RegionForKeyNotFound { key });
+                    }
                     return Err(Error::GrpcAPI(tonic::Status::unavailable(
                         "PD leader election in progress",
                     )));

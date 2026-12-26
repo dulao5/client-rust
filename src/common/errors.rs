@@ -213,12 +213,18 @@ impl Error {
         }
     }
 
-    /// Returns `true` when this error is a retryable PD transport/connection/RPC failure
-    /// that should back off under [`BackoffType::PdRpc`](crate::metrics::BackoffType::PdRpc).
+    // go: client-go locate.RegionCache.loadRegion L2
+    /// Whether to ask PD again after a wait, [`BackoffType::PdRpc`](crate::metrics::BackoffType::PdRpc):
+    /// PD could not be reached or failed, or it has no region for a key, which happens for a
+    /// moment when regions split or merge.
     pub(crate) fn is_pd_rpc_error(&self) -> bool {
         matches!(
             self,
-            Error::Grpc(_) | Error::GrpcAPI(_) | Error::Io(_) | Error::PdClientError(_)
+            Error::Grpc(_)
+                | Error::GrpcAPI(_)
+                | Error::Io(_)
+                | Error::PdClientError(_)
+                | Error::RegionForKeyNotFound { .. }
         )
     }
 }
