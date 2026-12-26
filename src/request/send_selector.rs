@@ -138,13 +138,14 @@ impl SendSelector {
         is_read_req: bool,
     ) -> Self {
         let leader_id = region.leader.as_ref().map(|l| l.id);
-        let mut replicas: Vec<Replica> = region
-            .region
-            .peers
-            .iter()
-            .filter(|p| !p.is_witness || Some(p.id) == leader_id)
-            .map(|p| Replica::new(p.clone()))
-            .collect();
+        let peers = &region.region.peers;
+        let mut replicas = Vec::with_capacity(peers.len());
+        replicas.extend(
+            peers
+                .iter()
+                .filter(|p| !p.is_witness || Some(p.id) == leader_id)
+                .map(|p| Replica::new(p.clone())),
+        );
         if let Some(l) = &region.leader {
             if !replicas.iter().any(|r| r.peer.id == l.id) {
                 replicas.push(Replica::new(l.clone()));
