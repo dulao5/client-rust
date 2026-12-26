@@ -57,6 +57,24 @@ pub struct RegionStore {
     pub store_address: String,
 }
 
+/// The store of one replica, and a connection to it.
+#[derive(Clone)]
+pub struct PeerStore {
+    pub client: Arc<dyn KvClient + Send + Sync>,
+    /// `None`: only the address is known.
+    pub store: Option<Arc<metapb::Store>>,
+    pub address: String,
+}
+
+impl PeerStore {
+    // go: client-go locate.Store.GetAddr L2
+    pub fn address(&self) -> &str {
+        self.store
+            .as_deref()
+            .map_or(self.address.as_str(), |s| s.address.as_str())
+    }
+}
+
 impl RegionStore {
     pub fn with_store(mut self, store: Arc<metapb::Store>) -> Self {
         self.store = Some(store);

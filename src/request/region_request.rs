@@ -42,7 +42,7 @@ use crate::region::StoreId;
 use crate::region_cache::EpochNotMatchOutcome;
 use crate::stats::tikv_stats;
 use crate::store::Liveness;
-use crate::store::RegionStore;
+use crate::store::PeerStore;
 use crate::store::Request;
 use crate::store::RequestSourceState;
 use crate::store::READ_TIMEOUT_SHORT;
@@ -153,7 +153,7 @@ pub(crate) struct RegionRequestOptions<'a> {
 /// The replica an attempt went to.
 pub(crate) struct SendTarget {
     pub(crate) peer: metapb::Peer,
-    pub(crate) store: RegionStore,
+    pub(crate) store: PeerStore,
 }
 
 /// How a [`RegionRequestSender::send`] ended.
@@ -183,7 +183,7 @@ enum Next {
 struct Attempt<T> {
     result: Result<Box<T>>,
     /// `None`: there is no connection to the store.
-    store: Option<RegionStore>,
+    store: Option<PeerStore>,
     elapsed: Duration,
 }
 
@@ -292,11 +292,11 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 Err(e) => return Err(e),
             };
             self.send_times += 1;
-            self.selector.record_attempted_time(attempt.elapsed);
 
             let response = match attempt.result {
                 Ok(response) => response,
                 Err(e) => {
+                    self.selector.record_attempted_time(attempt.elapsed);
                     if let Some(stats) = self.options.runtime_stats {
                         stats.record_rpc_error(&e.to_string());
                     }
@@ -311,6 +311,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             let region_error =
                 exec_details::extract_region_error(response.as_ref()).map(|e| Box::new(e.clone()));
             if let Some(region_error) = region_error {
+                self.selector.record_attempted_time(attempt.elapsed);
                 match self
                     .on_region_error(bo, &peer, region_error)
                     .boxed()
@@ -393,7 +394,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         request: &mut dyn Request,
         peer: &metapb::Peer,
     ) -> Result<Attempt<T>> {
-        let mut region = self.selector.region().clone();
+        let region = self.selector.region();
         // client-go: "Count the replica number as the RU cost factor."
         let replica_number = region
             .region
@@ -405,9 +406,8 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             })
             .count()
             .max(1);
-        region.leader = Some(peer.clone());
         let connect_start = tokio::time::Instant::now();
-        let store = match self.pd_client.clone().map_region_to_store(region).await {
+        let store = match self.pd_client.store_of_peer(region, peer).await {
             Ok(store) => store,
             Err(e) if is_grpc_error(&e) => {
                 return Ok(Attempt {
@@ -422,7 +422,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         // go: client-go locate.RegionRequestSender.getStoreToken L2
         let store_token = match self.pd_client.store_limiter() {
             Some(limiter) if peer.store_id != 0 => {
-                limiter.acquire_if_enabled(peer.store_id, store.store_address())?
+                limiter.acquire_if_enabled(peer.store_id, store.address())?
             }
             _ => None,
         };
@@ -454,7 +454,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         }
 
         if let Some(observer) = self.options.rpc_target_observer {
-            observer.observe(store.store_address());
+            observer.observe(store.address());
         }
         let stats = tikv_stats(request.label());
         let start = tokio::time::Instant::now();
@@ -495,7 +495,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 send_seq: self.trace_send_seq,
                 attempt: self.send_times,
                 region_id: self.ver_id.id,
-                store_addr: store.store_address().to_owned(),
+                store_addr: store.address().to_owned(),
                 cmd_type: exec_details::cmd_type_from_label(request.label()),
                 start: wall_start,
                 duration: elapsed,
@@ -519,7 +519,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         &mut self,
         bo: &mut Backoff,
         peer: &metapb::Peer,
-        store: Option<&RegionStore>,
+        store: Option<&PeerStore>,
         error: Error,
     ) -> Result<()> {
         debug!(region:? = self.ver_id, store_id = peer.store_id, error:%; "failed to send");
@@ -538,7 +538,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 // Not canceled by us, or this future would be gone: keepalive gave up on the
                 // connection, or TiKV is going down. Following requests need a new connection.
                 warn!(store_id = peer.store_id, error:%; "receive a grpc cancel signal");
-                self.pd_client.close_connection(store).await;
+                self.pd_client.close_connection(peer.store_id, store).await;
             }
         }
         // go: client-go locate.replicaSelector.onSendFailure L2

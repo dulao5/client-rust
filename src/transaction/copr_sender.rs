@@ -621,7 +621,7 @@ impl<PdC: PdClient> CopSender<PdC> {
                 store_id: target.peer.store_id,
                 peer: target.peer,
                 store_estimated_wait_time: Duration::ZERO,
-                addr: target.store.store_address().to_owned(),
+                addr: target.store.address().to_owned(),
             }),
         })
     }

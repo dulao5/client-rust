@@ -40,6 +40,7 @@ use crate::region_cache::DEFAULT_REGIONS_PER_BATCH;
 use crate::store::liveness::ProbeOutcome;
 use crate::store::KvConnect;
 use crate::store::Liveness;
+use crate::store::PeerStore;
 use crate::store::RegionStore;
 use crate::store::StoreLiveness;
 use crate::store::StoreType;
@@ -77,6 +78,23 @@ pub trait PdClient: Send + Sync + 'static {
 
     /// In transactional API, `region` is decoded (keys in raw format).
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore>;
+
+    /// [`map_region_to_store`](Self::map_region_to_store) for `peer`, which need not be the leader
+    /// of `region`, without keeping the region.
+    async fn store_of_peer(
+        self: &Arc<Self>,
+        region: &RegionWithLeader,
+        peer: &metapb::Peer,
+    ) -> Result<PeerStore> {
+        let mut region = region.clone();
+        region.leader = Some(peer.clone());
+        let store = self.clone().map_region_to_store(region).await?;
+        Ok(PeerStore {
+            client: store.client,
+            store: store.store,
+            address: store.store_address,
+        })
+    }
 
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader>;
@@ -580,8 +598,8 @@ pub trait PdClient: Send + Sync + 'static {
     // go: client-go client.RPCClient.CloseAddrVer L2
     /// Drops the connection that `store` was sent over, so that the next request opens a new one.
     /// A connection that replaced it in the meantime stays.
-    async fn close_connection(&self, store: &RegionStore) {
-        self.invalidate_store_cache(store.store_id()).await;
+    async fn close_connection(&self, store_id: StoreId, _store: &PeerStore) {
+        self.invalidate_store_cache(store_id).await;
     }
 
     /// Handle an `EpochNotMatch` error using TiKV's `current_regions` payload.
@@ -811,29 +829,23 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
     // go: client-go locate.Region.WorkStorePeer L2
     // go: client-go locate.RegionCache.GetTiKVRPCContext L2
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
-        let store_id = region.get_store_id()?;
-        let store = self.region_cache.get_store_by_id(store_id).await?;
-        if store.state == metapb::StoreState::Tombstone as i32
-            || store.node_state == metapb::NodeState::Removed as i32
-            || store.address.is_empty()
-        {
-            let ver_id = if region.region.region_epoch.is_some() {
-                let ver_id = region.ver_id();
-                self.region_cache
-                    .invalidate_region_cache(ver_id.clone())
-                    .await;
-                ver_id
-            } else {
-                RegionVerId {
-                    id: region.id(),
-                    conf_ver: 0,
-                    ver: 0,
-                }
-            };
-            return Err(Error::LeaderNotFound { region: ver_id });
-        }
-        let kv_client = self.kv_client_for(&store).await?;
+        let (store, kv_client) = self
+            .connect_to_store_of(&region, region.get_store_id()?)
+            .await?;
         Ok(RegionStore::new(region, kv_client).with_store(store))
+    }
+
+    async fn store_of_peer(
+        self: &Arc<Self>,
+        region: &RegionWithLeader,
+        peer: &metapb::Peer,
+    ) -> Result<PeerStore> {
+        let (store, client) = self.connect_to_store_of(region, peer.store_id).await?;
+        Ok(PeerStore {
+            client,
+            store: Some(store),
+            address: String::new(),
+        })
     }
 
     async fn store_address(&self, store_id: StoreId) -> Result<String> {
@@ -1195,9 +1207,8 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
         }
     }
 
-    async fn close_connection(&self, store: &RegionStore) {
-        self.close_kv_client(store.store_address(), &store.client)
-            .await;
+    async fn close_connection(&self, _store_id: StoreId, store: &PeerStore) {
+        self.close_kv_client(store.address(), &store.client).await;
     }
 
     // go: client-go locate.RegionCache.OnRegionEpochNotMatch L2
@@ -1471,6 +1482,36 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
 }
 
 impl<KvC: KvConnect + Send + Sync + 'static> PdRpcClient<KvC> {
+    /// A connection to the store `store_id`, which has a replica of `region`.
+    async fn connect_to_store_of(
+        &self,
+        region: &RegionWithLeader,
+        store_id: StoreId,
+    ) -> Result<(Arc<metapb::Store>, Arc<KvC::KvClient>)> {
+        let store = self.region_cache.get_store_by_id(store_id).await?;
+        if store.state == metapb::StoreState::Tombstone as i32
+            || store.node_state == metapb::NodeState::Removed as i32
+            || store.address.is_empty()
+        {
+            let ver_id = if region.region.region_epoch.is_some() {
+                let ver_id = region.ver_id();
+                self.region_cache
+                    .invalidate_region_cache(ver_id.clone())
+                    .await;
+                ver_id
+            } else {
+                RegionVerId {
+                    id: region.id(),
+                    conf_ver: 0,
+                    ver: 0,
+                }
+            };
+            return Err(Error::LeaderNotFound { region: ver_id });
+        }
+        let kv_client = self.kv_client_for(&store).await?;
+        Ok((store, kv_client))
+    }
+
     fn get_or_init_low_resolution_ts(&self) -> &LowResolutionTs {
         self.low_resolution_ts.get_or_init(|| {
             let weak_pd = Arc::downgrade(&self.pd);
