@@ -955,26 +955,48 @@ const LARGE_RESPONSE: usize = 64 * 1024;
 ///
 /// tonic receives all messages of a stream into one buffer, which grows to the largest message
 /// and never shrinks: every stream kept the memory of its largest coprocessor response. tonic
-/// allocates a new buffer when something else still refers to the old one, so this keeps a
-/// reference to a large message until the next message has arrived, and then frees it.
+/// allocates a new buffer when the old one has no room left and something else still refers to
+/// it; without the reference it would reuse the old one. So this keeps a reference to a large
+/// message until a message arrives in another buffer, and then frees it.
 #[derive(Default)]
 struct BatchCommandsDecoder {
-    large: Option<Bytes>,
+    large: Option<LargeMessage>,
 }
+
+struct LargeMessage {
+    /// Only keeps the buffer shared.
+    _msg: Bytes,
+    /// The address where the last message in the same buffer ends.
+    end: usize,
+}
+
+/// The gRPC header in front of each message: the compression flag and the length.
+const GRPC_HEADER: usize = 5;
 
 impl Decoder for BatchCommandsDecoder {
     type Item = BatchCommandsResponse;
     type Error = Status;
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Status> {
-        self.large = None;
         let len = buf.remaining();
+        let start = buf.chunk().as_ptr() as usize;
+        // A shared buffer is only appended to: the next message in it follows the last one.
+        if let Some(large) = &mut self.large {
+            if (large.end..=large.end + GRPC_HEADER).contains(&start) {
+                large.end = start + len;
+            } else {
+                self.large = None;
+            }
+        }
         let resp = if len < LARGE_RESPONSE {
             BatchCommandsResponse::decode(buf)
         } else {
             let msg = buf.copy_to_bytes(len); // shares the buffer, does not copy
             let resp = BatchCommandsResponse::decode(&msg[..]);
-            self.large = Some(msg);
+            self.large = Some(LargeMessage {
+                _msg: msg,
+                end: start + len,
+            });
             resp
         };
         // The status of `ProstDecoder`.
@@ -1716,7 +1738,21 @@ mod tests {
         }
     }
 
-    /// A stream does not keep the receive buffer of a large response once the next one is here.
+    fn response(value_len: usize) -> BatchCommandsResponse {
+        BatchCommandsResponse {
+            responses: vec![batch_commands_response::Response {
+                cmd: Some(BatchRespCmd::Get(kvrpcpb::GetResponse {
+                    value: vec![7; value_len],
+                    ..Default::default()
+                })),
+            }],
+            request_ids: vec![1],
+            ..Default::default()
+        }
+    }
+
+    /// A stream does not keep the receive buffer of a large response once later ones needed more
+    /// room than it had left.
     #[tokio::test]
     async fn a_large_response_does_not_stay_in_the_receive_buffer() {
         let (pieces, rx) = stream_mpsc::unbounded();
@@ -1727,25 +1763,20 @@ mod tests {
                 .add_service(RawTikv(Arc::new(Mutex::new(Some(rx)))))
                 .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
         );
-        let send = |value_len: usize| {
-            let resp = BatchCommandsResponse {
-                responses: vec![batch_commands_response::Response {
-                    cmd: Some(BatchRespCmd::Get(kvrpcpb::GetResponse {
-                        value: vec![7; value_len],
-                        ..Default::default()
-                    })),
-                }],
-                request_ids: vec![1],
-                ..Default::default()
-            };
-            let msg = resp.encode_to_vec();
-            let mut head = vec![0];
-            head.extend((msg.len() as u32).to_be_bytes());
-            pieces.unbounded_send(head).unwrap();
-            for piece in msg.chunks(16 << 10) {
+        // Sends the responses back to back: a piece can hold the end of one and the start of the
+        // next.
+        let send = |value_lens: &[usize]| -> Vec<BatchCommandsResponse> {
+            let resps: Vec<_> = value_lens.iter().map(|len| response(*len)).collect();
+            let mut bytes = Vec::new();
+            for resp in &resps {
+                bytes.push(0);
+                bytes.extend((resp.encoded_len() as u32).to_be_bytes());
+                resp.encode(&mut bytes).unwrap();
+            }
+            for piece in bytes.chunks(16 << 10) {
                 pieces.unbounded_send(piece.to_vec()).unwrap();
             }
-            resp
+            resps
         };
 
         let channel = Channel::from_shared(format!("http://{addr}")).unwrap();
@@ -1753,11 +1784,25 @@ mod tests {
             BatchGrpc::new(channel.connect().await.unwrap()).max_decoding_message_size(usize::MAX);
         let (_requests, rx) = stream_mpsc::unbounded();
         let mut stream = batch_commands(&mut grpc, rx).await.unwrap().into_inner();
-        for (value_len, kept) in [(10, 0), (HUGE, 1), (10, 0), (HUGE, 1), (HUGE, 1), (10, 0)] {
-            let sent = send(value_len);
-            assert!(stream.message().await.unwrap() == Some(sent));
-            let live = HUGE_LIVE.load(Ordering::SeqCst);
-            assert_eq!(live, kept, "huge buffers after {value_len} bytes");
+        let mut exchange = async |value_lens: &[usize]| {
+            for sent in send(value_lens) {
+                assert!(stream.message().await.unwrap() == Some(sent));
+            }
+            HUGE_LIVE.load(Ordering::SeqCst)
+        };
+        // The buffer has some room left after a huge response: about one piece, or as much again
+        // when the start of the next response made it grow. The responses that follow use it
+        // first, then the buffer must go.
+        for (huge, following) in [
+            (&[HUGE][..], 16),
+            (&[HUGE, HUGE], 16),
+            (&[HUGE, 10], HUGE / 1000),
+        ] {
+            assert_eq!(exchange(huge).await, 1, "huge buffers after {huge:?}");
+            for _ in 0..following {
+                exchange(&[1100]).await;
+            }
+            assert_eq!(exchange(&[10]).await, 0, "huge buffers left by {huge:?}");
         }
     }
 
