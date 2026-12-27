@@ -32,12 +32,19 @@ use futures::channel::mpsc as stream_mpsc;
 use log::debug;
 use log::info;
 use log::warn;
+use prost::bytes::Buf;
+use prost::bytes::Bytes;
 use prost::Message;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tonic::codec::BufferSettings;
+use tonic::codec::Codec;
+use tonic::codec::DecodeBuf;
+use tonic::codec::Decoder;
+use tonic::codec::ProstCodec;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 use tonic::IntoStreamingRequest;
@@ -913,13 +920,66 @@ async fn batch_commands(
     grpc.ready()
         .await
         .map_err(|e| Status::new(tonic::Code::Unknown, format!("Service was not ready: {e}")))?;
-    let codec =
-        tonic::codec::ProstCodec::<EncodedBatchCommandsRequest, BatchCommandsResponse>::default();
+    let codec = BatchCommandsCodec;
     let path = PathAndQuery::from_static("/tikvpb.Tikv/BatchCommands");
     let mut req = rx.into_streaming_request();
     req.extensions_mut()
         .insert(tonic::GrpcMethod::new("tikvpb.Tikv", "BatchCommands"));
     grpc.streaming(req, path, codec).await
+}
+
+type EncodeOnly = ProstCodec<EncodedBatchCommandsRequest, BatchCommandsResponse>;
+
+/// `ProstCodec` with [`BatchCommandsDecoder`] for the responses.
+struct BatchCommandsCodec;
+
+impl Codec for BatchCommandsCodec {
+    type Encode = EncodedBatchCommandsRequest;
+    type Decode = BatchCommandsResponse;
+    type Encoder = <EncodeOnly as Codec>::Encoder;
+    type Decoder = BatchCommandsDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        EncodeOnly::raw_encoder(BufferSettings::default())
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        BatchCommandsDecoder::default()
+    }
+}
+
+/// Responses of at least this size do not leave their receive buffer to the stream.
+const LARGE_RESPONSE: usize = 64 * 1024;
+
+/// `ProstDecoder` that makes the stream give up its receive buffer after a large response.
+///
+/// tonic receives all messages of a stream into one buffer, which grows to the largest message
+/// and never shrinks: every stream kept the memory of its largest coprocessor response. tonic
+/// allocates a new buffer when something else still refers to the old one, so this keeps a
+/// reference to a large message until the next message has arrived, and then frees it.
+#[derive(Default)]
+struct BatchCommandsDecoder {
+    large: Option<Bytes>,
+}
+
+impl Decoder for BatchCommandsDecoder {
+    type Item = BatchCommandsResponse;
+    type Error = Status;
+
+    fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Status> {
+        self.large = None;
+        let len = buf.remaining();
+        let resp = if len < LARGE_RESPONSE {
+            BatchCommandsResponse::decode(buf)
+        } else {
+            let msg = buf.copy_to_bytes(len); // shares the buffer, does not copy
+            let resp = BatchCommandsResponse::decode(&msg[..]);
+            self.large = Some(msg);
+            resp
+        };
+        // The status of `ProstDecoder`.
+        resp.map(Some).map_err(|e| Status::internal(e.to_string()))
+    }
 }
 
 /// client-go `batchCommandsClient` (client_batch.go:823-863), one per connection.
@@ -1596,6 +1656,134 @@ mod tests {
         match err {
             Error::GrpcAPI(status) => status.code(),
             other => panic!("not a gRPC status: {other:?}"),
+        }
+    }
+
+    /// Counts the live allocations of at least [`HUGE`] bytes, which only the test below makes.
+    struct CountHuge;
+
+    const HUGE: usize = 33 << 20;
+    static HUGE_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    #[global_allocator]
+    static GLOBAL: CountHuge = CountHuge;
+
+    // SAFETY: passes every call on to `System`; `realloc` is the default, `alloc` + `dealloc`.
+    unsafe impl std::alloc::GlobalAlloc for CountHuge {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if layout.size() >= HUGE {
+                HUGE_LIVE.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            if layout.size() >= HUGE {
+                HUGE_LIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// Answers `BatchCommands` with the given messages in small pieces, so that the server has
+    /// no huge allocation of its own.
+    #[derive(Clone)]
+    struct RawTikv(Arc<Mutex<Option<stream_mpsc::UnboundedReceiver<Vec<u8>>>>>);
+
+    impl NamedService for RawTikv {
+        const NAME: &'static str = "tikvpb.Tikv";
+    }
+
+    impl<B: Send + 'static> Service<http::Request<B>> for RawTikv {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = Infallible;
+        type Future = futures::future::Ready<Result<Self::Response, Infallible>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<B>) -> Self::Future {
+            let pieces = self.0.lock().unwrap().take().expect("one stream");
+            let body = http_body_util::StreamBody::new(
+                pieces.map(|p| Ok::<_, Status>(hyper::body::Frame::data(Bytes::from(p)))),
+            );
+            let resp = http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(tonic::body::boxed(body))
+                .unwrap();
+            futures::future::ready(Ok(resp))
+        }
+    }
+
+    /// A stream does not keep the receive buffer of a large response once the next one is here.
+    #[tokio::test]
+    async fn a_large_response_does_not_stay_in_the_receive_buffer() {
+        let (pieces, rx) = stream_mpsc::unbounded();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            Server::builder()
+                .add_service(RawTikv(Arc::new(Mutex::new(Some(rx)))))
+                .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
+        );
+        let send = |value_len: usize| {
+            let resp = BatchCommandsResponse {
+                responses: vec![batch_commands_response::Response {
+                    cmd: Some(BatchRespCmd::Get(kvrpcpb::GetResponse {
+                        value: vec![7; value_len],
+                        ..Default::default()
+                    })),
+                }],
+                request_ids: vec![1],
+                ..Default::default()
+            };
+            let msg = resp.encode_to_vec();
+            let mut head = vec![0];
+            head.extend((msg.len() as u32).to_be_bytes());
+            pieces.unbounded_send(head).unwrap();
+            for piece in msg.chunks(16 << 10) {
+                pieces.unbounded_send(piece.to_vec()).unwrap();
+            }
+            resp
+        };
+
+        let channel = Channel::from_shared(format!("http://{addr}")).unwrap();
+        let mut grpc =
+            BatchGrpc::new(channel.connect().await.unwrap()).max_decoding_message_size(usize::MAX);
+        let (_requests, rx) = stream_mpsc::unbounded();
+        let mut stream = batch_commands(&mut grpc, rx).await.unwrap().into_inner();
+        for (value_len, kept) in [(10, 0), (HUGE, 1), (10, 0), (HUGE, 1), (HUGE, 1), (10, 0)] {
+            let sent = send(value_len);
+            assert!(stream.message().await.unwrap() == Some(sent));
+            let live = HUGE_LIVE.load(Ordering::SeqCst);
+            assert_eq!(live, kept, "huge buffers after {value_len} bytes");
+        }
+    }
+
+    /// A malformed large response fails with the status of a malformed small one.
+    #[tokio::test]
+    async fn a_malformed_response_is_an_internal_error() {
+        for len in [10, LARGE_RESPONSE] {
+            let mut frame = vec![0];
+            frame.extend((len as u32).to_be_bytes());
+            frame.extend(vec![0xff; len]);
+            let body = http_body_util::Full::new(Bytes::from(frame));
+            let mut stream = tonic::Streaming::new_response(
+                BatchCommandsDecoder::default(),
+                body,
+                http::StatusCode::OK,
+                None,
+                None,
+            );
+            let err = stream.message().await.unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    Code::Internal,
+                    "failed to decode Protobuf message: invalid varint"
+                )
+            );
         }
     }
 
