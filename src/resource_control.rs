@@ -34,6 +34,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use log::info;
 use log::warn;
 use prost::Message as _;
@@ -799,23 +800,8 @@ impl ResourceGroupProvider for PdRpcClient {
         start_revision: i64,
         prev_kv: bool,
     ) -> Result<MetaStorageWatchStream> {
-        let stream = self
-            .pd_retry_client()
-            .clone()
-            .meta_storage_watch(key, prefix, start_revision, prev_kv)
-            .await?;
-        Ok(stream
-            .map(|res| match res {
-                Ok(resp) => {
-                    if let Some(err) = resp.header.and_then(|h| h.error) {
-                        Err(Error::PdClientError(err.message))
-                    } else {
-                        Ok(resp.events)
-                    }
-                }
-                Err(status) => Err(Error::from(status)),
-            })
-            .boxed())
+        let pd = self.pd_retry_client().clone();
+        Ok(watch_events(pd, key, prefix, start_revision, prev_kv))
     }
 
     async fn acquire_token_buckets(
@@ -824,6 +810,34 @@ impl ResourceGroupProvider for PdRpcClient {
     ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
         self.pd_retry_client().acquire_token_buckets(request).await
     }
+}
+
+// go: pd/client pd.client.Watch L2
+/// The events of `key`. Connects when the stream is first read: PD answers a watch, even with
+/// headers, only when there is an event, and tonic waits for them. (In Go `Watch` returns at once.)
+fn watch_events(
+    pd: Arc<crate::pd::RetryClient>,
+    key: Vec<u8>,
+    prefix: bool,
+    start_revision: i64,
+    prev_kv: bool,
+) -> MetaStorageWatchStream {
+    let responses = async move {
+        let stream = pd
+            .meta_storage_watch(key, prefix, start_revision, prev_kv)
+            .await?;
+        Ok::<_, Error>(stream.map_err(Error::from))
+    };
+    futures::stream::once(responses)
+        .try_flatten()
+        .map(|response| {
+            let response = response?;
+            match response.header.and_then(|h| h.error) {
+                Some(err) => Err(Error::PdClientError(err.message)),
+                None => Ok(response.events),
+            }
+        })
+        .boxed()
 }
 
 /// Non-owning [`ResourceGroupProvider`] adapter holding [`Weak<PdRpcClient>`] so installing a
@@ -2802,6 +2816,60 @@ mod tests {
                 })
             }
         }
+        /// PD's `Watch`: as in PD, there is no answer, not even headers, before the first event.
+        /// The group settings have one, the controller config has none.
+        #[derive(Clone)]
+        struct MockMetaSvc;
+        impl NamedService for MockMetaSvc {
+            const NAME: &'static str = "meta_storagepb.MetaStorage";
+        }
+        impl<B> Service<http::Request<B>> for MockMetaSvc
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    Ok(grpc.server_streaming(WatchSvc, req).await)
+                })
+            }
+        }
+        struct WatchSvc;
+        impl tonic::server::ServerStreamingService<meta_storagepb::WatchRequest> for WatchSvc {
+            type Response = meta_storagepb::WatchResponse;
+            type ResponseStream =
+                BoxStream<'static, std::result::Result<Self::Response, tonic::Status>>;
+            type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+            fn call(&mut self, req: tonic::Request<meta_storagepb::WatchRequest>) -> Self::Future {
+                Box::pin(async move {
+                    if req.into_inner().key == CONTROLLER_CONFIG_PATH.as_bytes() {
+                        std::future::pending::<()>().await;
+                    }
+                    let event = meta_storagepb::Event {
+                        r#type: meta_storagepb::event::EventType::Delete as i32,
+                        ..Default::default()
+                    };
+                    let response = meta_storagepb::WatchResponse {
+                        events: vec![event],
+                        ..Default::default()
+                    };
+                    let events = futures::stream::iter([Ok(response)]);
+                    Ok(tonic::Response::new(
+                        events.chain(futures::stream::pending()).boxed(),
+                    ))
+                })
+            }
+        }
         /// Answers with the number of the stream and of the request on it, as PD does: nothing,
         /// not even headers, before the first request. The group "bad" gets an error.
         struct AcquireSvc(Arc<AtomicUsize>);
@@ -2845,6 +2913,7 @@ mod tests {
             let _ = Server::builder()
                 .add_service(MockPdSvc(endpoint))
                 .add_service(MockRmSvc::default())
+                .add_service(MockMetaSvc)
                 .serve_with_incoming(incoming)
                 .await;
         });
@@ -2884,11 +2953,11 @@ mod tests {
         );
 
         // Token requests share a stream until one fails.
-        let pd = crate::pd::RetryClient::new_with_cluster(
+        let pd = Arc::new(crate::pd::RetryClient::new_with_cluster(
             Arc::new(crate::SecurityManager::default()),
             Duration::from_secs(5),
             cluster,
-        );
+        ));
         let acquire = |name: &str| {
             let request = resource_manager::TokenBucketsRequest {
                 requests: vec![resource_manager::TokenBucketRequest {
@@ -2909,6 +2978,17 @@ mod tests {
         let err = acquire("bad").await.unwrap_err();
         assert_eq!(err.to_string(), "[resource_manager] not leader");
         assert_eq!(acquire("rg").await.unwrap(), "3.1");
+
+        // A watch without an event does not keep the caller from opening the next one.
+        let watch =
+            |key: &str| watch_events(Arc::clone(&pd), key.as_bytes().to_vec(), true, 1, true);
+        let mut config = watch(CONTROLLER_CONFIG_PATH);
+        let mut groups = watch(GROUP_SETTINGS_PATH_PREFIX);
+        tokio::select! {
+            biased;
+            event = config.next() => panic!("{event:?}"),
+            events = groups.next() => assert_eq!(events.unwrap().unwrap().len(), 1),
+        }
 
         // 3. Bare `Ok(None)` from provider yields Go `NewResourceGroupNotExistErr` bare text.
         let provider = Arc::new(FakeProvider::new(None, vec![]));
