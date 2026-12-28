@@ -12,8 +12,12 @@
 //!   `GetResourceGroup`), hot-reloading both via PD MetaStorage watches, and populating outbound
 //!   `ResourceControlContext.override_priority` when unset (`0`).
 //!
-//! Client-side PD `AcquireTokenBuckets` rate limiting and `penalty` reporting are intentionally
-//! omitted here and tracked separately.
+//! - The token buckets of the groups ([`limiter`], [`group_cost`]): the controller gets tokens
+//!   from PD (`AcquireTokenBuckets`), a request waits when its group has none left, and tells
+//!   TiKV what its group consumed on other stores (`ResourceControlContext.penalty`).
+
+mod group_cost;
+mod limiter;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -30,13 +34,21 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use log::info;
 use log::warn;
 use prost::Message as _;
 use serde_derive::Deserialize;
+use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
+use self::group_cost::GroupCostController;
+use self::group_cost::Select;
+use self::group_cost::WaitConfig;
+use self::group_cost::STATE_UPDATE_INTERVAL;
+use self::group_cost::TARGET_PERIOD;
 use crate::pd::PdRpcClient;
 use crate::proto::coprocessor;
 use crate::proto::kvrpcpb;
@@ -72,6 +84,13 @@ pub const DEFAULT_CPU_MS_COST: f64 = 1.0 / 3.0;
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.7;
 
 const DEFAULT_WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// `defaultMaxWaitDuration`. PD's `ltb-max-wait-duration` has no effect in TiDB, which sets this
+/// value itself (`runaway.MaxWaitDuration`, also 30 s).
+const MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
+/// `defaultGroupCleanupInterval`.
+const GROUP_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// `slowNotifyFilterDuration`.
+const SLOW_TOKEN_REQUEST: Duration = Duration::from_millis(10);
 const INTERNAL_OTHERS_REQUEST_SOURCE: &str = "internal_others";
 
 fn default_read_base_cost() -> f64 {
@@ -140,28 +159,147 @@ impl Default for RequestUnitConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// What PD stores at `resource_group/controller` (Go `Config`), as far as it is used here.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 struct PdControllerConfigPayload {
-    #[serde(rename = "request-unit", default)]
     request_unit: RequestUnitConfig,
+    #[serde(deserialize_with = "go_duration")]
+    degraded_mode_wait_duration: Duration,
+    #[serde(deserialize_with = "go_duration")]
+    ltb_token_rpc_max_delay: Duration,
+    token_rpc_params: TokenRpcParams,
+}
+
+impl Default for PdControllerConfigPayload {
+    // go: pd/client/resource_group/controller DefaultConfig L1
+    fn default() -> Self {
+        Self {
+            request_unit: RequestUnitConfig::default(),
+            degraded_mode_wait_duration: Duration::ZERO,
+            ltb_token_rpc_max_delay: Duration::from_secs(1),
+            token_rpc_params: TokenRpcParams::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct TokenRpcParams {
+    #[serde(deserialize_with = "go_duration")]
+    wait_retry_interval: Duration,
+    wait_retry_times: u32,
+}
+
+impl Default for TokenRpcParams {
+    fn default() -> Self {
+        Self {
+            wait_retry_interval: DEFAULT_WAIT_RETRY_INTERVAL,
+            wait_retry_times: 20,
+        }
+    }
+}
+
+/// `defaultWaitRetryInterval`.
+const DEFAULT_WAIT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+fn go_duration<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Duration, D::Error> {
+    let text = <std::borrow::Cow<'de, str> as serde::Deserialize>::deserialize(d)?;
+    parse_go_duration(&text)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid duration {text:?}")))
+}
+
+/// Go `time.ParseDuration` for durations that are not negative.
+fn parse_go_duration(text: &str) -> Option<Duration> {
+    if text == "0" {
+        return Some(Duration::ZERO);
+    }
+    let mut rest = text;
+    let mut total = Duration::ZERO;
+    while !rest.is_empty() {
+        let unit = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let value: f64 = rest[..unit].parse().ok()?;
+        rest = &rest[unit..];
+        let end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let seconds = match &rest[..end] {
+            "ns" => 1e-9,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total = total.checked_add(Duration::try_from_secs_f64(value * seconds).ok()?)?;
+        rest = &rest[end..];
+    }
+    (!text.is_empty()).then_some(total)
+}
+
+/// The controller settings from PD (Go `RUConfig`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ControllerConfig {
+    request_unit: RequestUnitConfig,
+    wait: WaitConfig,
+    /// After this time without an answer from PD, groups that are low go on with their own fill
+    /// rate; zero (the default): never.
+    degraded_mode_wait: Duration,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self::from_payload(PdControllerConfigPayload::default())
+    }
+}
+
+impl ControllerConfig {
+    // go: pd/client/resource_group/controller loadServerConfig L2
+    /// Reads the JSON value PD stores; omitted fields have their defaults.
+    fn parse(json_bytes: &[u8]) -> Result<Self> {
+        if json_bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(json_bytes)
+            .map(Self::from_payload)
+            .map_err(|e| {
+                Error::PdClientError(format!(
+                    "failed to parse resource_group/controller config: {e}"
+                ))
+            })
+    }
+
+    // go: pd/client/resource_group/controller Config.Adjust L1
+    // go: pd/client/resource_group/controller GenerateRUConfig L2
+    fn from_payload(payload: PdControllerConfigPayload) -> Self {
+        let mut retry_interval = payload.token_rpc_params.wait_retry_interval;
+        if retry_interval.is_zero() {
+            retry_interval = DEFAULT_WAIT_RETRY_INTERVAL;
+        }
+        let mut retry_times = payload.token_rpc_params.wait_retry_times;
+        let max_delay = payload.ltb_token_rpc_max_delay;
+        if retry_interval.checked_mul(retry_times) != Some(max_delay) {
+            retry_times = (max_delay.as_nanos() / retry_interval.as_nanos()) as u32;
+        }
+        Self {
+            request_unit: payload.request_unit,
+            wait: WaitConfig {
+                max_wait: MAX_WAIT_DURATION,
+                retry_interval,
+                retry_times,
+            },
+            degraded_mode_wait: payload.degraded_mode_wait_duration,
+        }
+    }
 }
 
 /// Parses a JSON value stored by PD at `resource_group/controller` into [`RequestUnitConfig`].
 ///
-/// Mirrors Go `loadServerConfig` (`controller.go:205-222`): any omitted fields inherit
-/// [`RequestUnitConfig::default()`], and extra PD controller fields (such as Go duration strings
-/// or string-encoded booleans) are ignored.
-// go: pd/client/resource_group/controller loadServerConfig L2
+/// Omitted fields inherit [`RequestUnitConfig::default()`], and PD controller fields that are not
+/// used here are ignored.
 pub fn parse_pd_controller_config(json_bytes: &[u8]) -> Result<RequestUnitConfig> {
-    if json_bytes.is_empty() {
-        return Ok(RequestUnitConfig::default());
-    }
-    let payload: PdControllerConfigPayload = serde_json::from_slice(json_bytes).map_err(|e| {
-        Error::PdClientError(format!(
-            "failed to parse resource_group/controller config: {e}"
-        ))
-    })?;
-    Ok(payload.request_unit)
+    ControllerConfig::parse(json_bytes).map(|c| c.request_unit)
 }
 
 /// Resource consumption computed for a single KV/coprocessor RPC phase
@@ -175,6 +313,104 @@ pub struct RuConsumption {
     pub total_cpu_time_ms: f64,
     pub kv_read_rpc_count: u64,
     pub kv_write_rpc_count: u64,
+}
+
+impl RuConsumption {
+    // go: pd/client/resource_group/controller getRUValueFromConsumption L1
+    /// Read and write request units together.
+    pub fn ru(&self) -> f64 {
+        self.rru + self.wru
+    }
+
+    // go: pd/client/resource_group/controller add L1
+    fn add(&mut self, other: &Self) {
+        self.rru += other.rru;
+        self.wru += other.wru;
+        self.read_bytes += other.read_bytes;
+        self.write_bytes += other.write_bytes;
+        self.total_cpu_time_ms += other.total_cpu_time_ms;
+        self.kv_read_rpc_count += other.kv_read_rpc_count;
+        self.kv_write_rpc_count += other.kv_write_rpc_count;
+    }
+
+    // go: pd/client/resource_group/controller sub L1
+    fn sub(&mut self, other: &Self) {
+        self.rru -= other.rru;
+        self.wru -= other.wru;
+        self.read_bytes -= other.read_bytes;
+        self.write_bytes -= other.write_bytes;
+        self.total_cpu_time_ms -= other.total_cpu_time_ms;
+        self.kv_read_rpc_count -= other.kv_read_rpc_count;
+        self.kv_write_rpc_count -= other.kv_write_rpc_count;
+    }
+
+    // go: pd/client/resource_group/controller updateDeltaConsumption L1
+    /// Moves `self` on to `now` and returns the difference. A value that went back (a request
+    /// that was not sent gave back its cost) stays, and counts as no difference.
+    fn advance_to(&mut self, now: &Self) -> Self {
+        fn step<T: Copy + PartialOrd + Default + std::ops::Sub<Output = T>>(
+            last: &mut T,
+            now: T,
+        ) -> T {
+            if now >= *last {
+                let delta = now - *last;
+                *last = now;
+                delta
+            } else {
+                T::default()
+            }
+        }
+        Self {
+            rru: step(&mut self.rru, now.rru),
+            wru: step(&mut self.wru, now.wru),
+            read_bytes: step(&mut self.read_bytes, now.read_bytes),
+            write_bytes: step(&mut self.write_bytes, now.write_bytes),
+            total_cpu_time_ms: step(&mut self.total_cpu_time_ms, now.total_cpu_time_ms),
+            kv_read_rpc_count: step(&mut self.kv_read_rpc_count, now.kv_read_rpc_count),
+            kv_write_rpc_count: step(&mut self.kv_write_rpc_count, now.kv_write_rpc_count),
+        }
+    }
+}
+
+impl From<RuConsumption> for resource_manager::Consumption {
+    fn from(c: RuConsumption) -> Self {
+        Self {
+            r_r_u: c.rru,
+            w_r_u: c.wru,
+            read_bytes: c.read_bytes,
+            write_bytes: c.write_bytes,
+            total_cpu_time_ms: c.total_cpu_time_ms,
+            kv_read_rpc_count: c.kv_read_rpc_count as f64,
+            kv_write_rpc_count: c.kv_write_rpc_count as f64,
+            ..Default::default()
+        }
+    }
+}
+
+/// What the cost of a request depends on (Go `RequestInfo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestInfo {
+    pub is_write: bool,
+    pub write_bytes: u64,
+    pub replica_number: i64,
+    pub store_id: u64,
+}
+
+/// A request whose cost was charged to its resource group before it is sent; the response is
+/// charged with [`ResourceGroupController::on_response`].
+#[derive(Debug)]
+pub struct RequestCharge {
+    /// What the request costs.
+    pub consumption: RuConsumption,
+    /// How long it waited for tokens.
+    pub wait_duration: Duration,
+    /// For `ResourceControlContext.penalty`.
+    pub penalty: RuConsumption,
+    /// For `ResourceControlContext.override_priority`.
+    pub priority: u32,
+    is_write: bool,
+    store_id: u64,
+    group: Arc<GroupCostController>,
 }
 
 /// KV-side RU cost calculator (`pd/client/resource_group/controller/model.go:67-144`).
@@ -526,6 +762,12 @@ pub trait ResourceGroupProvider: Send + Sync + 'static {
         start_revision: i64,
         prev_kv: bool,
     ) -> Result<MetaStorageWatchStream>;
+
+    /// Reports the consumption of the groups to PD and gets tokens for them.
+    async fn acquire_token_buckets(
+        &self,
+        request: resource_manager::TokenBucketsRequest,
+    ) -> Result<Vec<resource_manager::TokenBucketResponse>>;
 }
 
 #[async_trait]
@@ -558,24 +800,44 @@ impl ResourceGroupProvider for PdRpcClient {
         start_revision: i64,
         prev_kv: bool,
     ) -> Result<MetaStorageWatchStream> {
-        let stream = self
-            .pd_retry_client()
-            .clone()
+        let pd = self.pd_retry_client().clone();
+        Ok(watch_events(pd, key, prefix, start_revision, prev_kv))
+    }
+
+    async fn acquire_token_buckets(
+        &self,
+        request: resource_manager::TokenBucketsRequest,
+    ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+        self.pd_retry_client().acquire_token_buckets(request).await
+    }
+}
+
+// go: pd/client pd.client.Watch L2
+/// The events of `key`. Connects when the stream is first read: PD answers a watch, even with
+/// headers, only when there is an event, and tonic waits for them. (In Go `Watch` returns at once.)
+fn watch_events(
+    pd: Arc<crate::pd::RetryClient>,
+    key: Vec<u8>,
+    prefix: bool,
+    start_revision: i64,
+    prev_kv: bool,
+) -> MetaStorageWatchStream {
+    let responses = async move {
+        let stream = pd
             .meta_storage_watch(key, prefix, start_revision, prev_kv)
             .await?;
-        Ok(stream
-            .map(|res| match res {
-                Ok(resp) => {
-                    if let Some(err) = resp.header.and_then(|h| h.error) {
-                        Err(Error::PdClientError(err.message))
-                    } else {
-                        Ok(resp.events)
-                    }
-                }
-                Err(status) => Err(Error::from(status)),
-            })
-            .boxed())
-    }
+        Ok::<_, Error>(stream.map_err(Error::from))
+    };
+    futures::stream::once(responses)
+        .try_flatten()
+        .map(|response| {
+            let response = response?;
+            match response.header.and_then(|h| h.error) {
+                Some(err) => Err(Error::PdClientError(err.message)),
+                None => Ok(response.events),
+            }
+        })
+        .boxed()
 }
 
 /// Non-owning [`ResourceGroupProvider`] adapter holding [`Weak<PdRpcClient>`] so installing a
@@ -619,6 +881,16 @@ impl ResourceGroupProvider for WeakPdProvider {
         pd.meta_storage_watch(key, prefix, start_revision, prev_kv)
             .await
     }
+
+    async fn acquire_token_buckets(
+        &self,
+        request: resource_manager::TokenBucketsRequest,
+    ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+        let Some(pd) = self.0.upgrade() else {
+            return Err(Error::PdClientError("pd client closed".to_owned()));
+        };
+        ResourceGroupProvider::acquire_token_buckets(&*pd, request).await
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -626,20 +898,32 @@ struct CachedGroup {
     /// Shared: every request looks at it.
     meta: Arc<resource_manager::ResourceGroup>,
     tombstone: bool,
+    /// Made by the first request of the group and dropped when it is not used any more: PD
+    /// divides the tokens of a group between the clients that ask for them.
+    cost: Option<Arc<GroupCostController>>,
+}
+
+impl CachedGroup {
+    fn new(meta: resource_manager::ResourceGroup) -> Self {
+        Self {
+            meta: Arc::new(meta),
+            tombstone: false,
+            cost: None,
+        }
+    }
 }
 
 /// Client-side resource group controller implementing RU calculation, PD RU coefficient
-/// loading/hot-reload, resource group metadata caching/hot-reload, and per-group priority
-/// override (`ResourceControlContext.override_priority`).
+/// loading/hot-reload, resource group metadata caching/hot-reload, per-group priority
+/// override (`ResourceControlContext.override_priority`), and the token buckets of the groups.
 ///
-/// Mirrors Go `pd/client/resource_group/controller.ResourceGroupsController` (without client-side
-/// token-bucket waiting / `AcquireTokenBuckets`).
+/// Mirrors Go `pd/client/resource_group/controller.ResourceGroupsController`.
 // go: pd/client/resource_group/controller ResourceGroupsController L2
 pub struct ResourceGroupController {
     provider: Arc<dyn ResourceGroupProvider>,
     enabled: AtomicBool,
     // Every request reads these two; they hardly ever change.
-    ru_config: ArcSwap<RequestUnitConfig>,
+    config: ArcSwap<ControllerConfig>,
     groups: ArcSwap<HashMap<String, CachedGroup>>,
     initial_cfg_revision: AtomicU64,
     initial_meta_revision: AtomicU64,
@@ -647,6 +931,12 @@ pub struct ResourceGroupController {
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
     watch_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Identifies this process to PD.
+    client_unique_id: AtomicU64,
+    low_tokens: mpsc::Sender<Instant>,
+    /// Taken by the token loop when it starts.
+    low_tokens_rx: Mutex<Option<mpsc::Receiver<Instant>>>,
+    token_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for ResourceGroupController {
@@ -689,11 +979,11 @@ impl ResourceGroupController {
             .header
             .as_ref()
             .map_or(0, |h| h.revision.max(0) as u64);
-        let ru_config = if let Some(kv) = cfg_resp.kvs.first() {
-            parse_pd_controller_config(&kv.value)?
+        let config = if let Some(kv) = cfg_resp.kvs.first() {
+            ControllerConfig::parse(&kv.value)?
         } else {
             warn!("[resource group controller] server does not save config, using default RU coefficients");
-            RequestUnitConfig::default()
+            ControllerConfig::default()
         };
 
         let mut groups = HashMap::new();
@@ -707,13 +997,7 @@ impl ResourceGroupController {
                 for kv in &resp.kvs {
                     if let Ok(group) = resource_manager::ResourceGroup::decode(kv.value.as_slice())
                     {
-                        groups.insert(
-                            group.name.clone(),
-                            CachedGroup {
-                                meta: Arc::new(group),
-                                tombstone: false,
-                            },
-                        );
+                        groups.insert(group.name.clone(), CachedGroup::new(group));
                     }
                 }
             }
@@ -723,14 +1007,15 @@ impl ResourceGroupController {
         }
 
         info!(
-            "loaded resource controller RU config: {:?} (groups: {})",
-            ru_config,
+            "loaded resource controller config: {:?} (groups: {})",
+            config,
             groups.len()
         );
+        let (low_tokens, low_tokens_rx) = mpsc::channel(1);
         Ok(Arc::new(Self {
             provider,
             enabled: AtomicBool::new(false),
-            ru_config: ArcSwap::from_pointee(ru_config),
+            config: ArcSwap::from_pointee(config),
             groups: ArcSwap::from_pointee(groups),
             initial_cfg_revision: AtomicU64::new(cfg_revision),
             initial_meta_revision: AtomicU64::new(meta_revision),
@@ -738,6 +1023,10 @@ impl ResourceGroupController {
             stop_flag: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
             watch_handle: Mutex::new(None),
+            client_unique_id: AtomicU64::new(0),
+            low_tokens,
+            low_tokens_rx: Mutex::new(Some(low_tokens_rx)),
+            token_handle: Mutex::new(None),
         }))
     }
 
@@ -768,12 +1057,21 @@ impl ResourceGroupController {
     /// Returns the currently active [`RequestUnitConfig`].
     // go: pd/client/resource_group/controller ResourceGroupsController.GetConfig L2
     pub fn ru_config(&self) -> RequestUnitConfig {
-        **self.ru_config.load()
+        self.config.load().request_unit
+    }
+
+    /// Sets the number by which PD tells this process from the others that use the same groups
+    /// (Go: TiDB's server ID).
+    pub fn set_client_unique_id(&self, id: u64) {
+        self.client_unique_id.store(id, Ordering::Relaxed);
     }
 
     /// Replaces the active [`RequestUnitConfig`] (for tests or explicit overrides).
     pub fn set_ru_config(&self, config: RequestUnitConfig) {
-        self.ru_config.store(Arc::new(config));
+        self.config.rcu(|current| ControllerConfig {
+            request_unit: config,
+            ..**current
+        });
     }
 
     /// Returns the [`KvCalculator`] using the current [`RequestUnitConfig`].
@@ -831,10 +1129,7 @@ impl ResourceGroupController {
             });
         };
 
-        let fetched = CachedGroup {
-            meta: Arc::new(group),
-            tombstone: false,
-        };
+        let fetched = CachedGroup::new(group);
         // The watch may have added it, or its tombstone, in the meantime: that one is newer.
         self.update_groups(|groups| {
             groups
@@ -900,22 +1195,44 @@ impl ResourceGroupController {
             .await
     }
 
-    /// Pre-RPC hook matching `client-go` `interceptedClient.SendRequest` (`client_interceptor.go:48-66`)
-    /// and `ResourceGroupsController.OnRequestWait` (`controller.go:639-647`, without token-bucket wait).
+    /// The cost controller of the group `name`, made now if this is its first request.
+    async fn cost_controller(
+        &self,
+        name: &str,
+        entry: &CachedGroup,
+    ) -> Result<Arc<GroupCostController>> {
+        if let Some(cost) = &entry.cost {
+            return Ok(Arc::clone(cost));
+        }
+        let new = Arc::new(GroupCostController::new(
+            Arc::clone(&entry.meta),
+            self.low_tokens.clone(),
+        )?);
+        self.update_groups(|groups| {
+            if let Some(entry) = groups.get_mut(name) {
+                entry.cost.get_or_insert_with(|| Arc::clone(&new));
+            }
+        });
+        // Another request may have been first.
+        let cost = self.groups.load().get(name).and_then(|e| e.cost.clone());
+        Ok(cost.unwrap_or(new))
+    }
+
+    /// Before a request is sent: charges it to its group, waiting for tokens when the group has
+    /// none left (`client-go` `interceptedClient.SendRequest`, `client_interceptor.go:48-66`, and
+    /// `ResourceGroupsController.OnRequestWait`).
     ///
-    /// Returns `Ok(None)` when resource control is disabled, `resource_group_name` is empty, or the
-    /// request is bypassed (`internal_others` or background job). Otherwise returns
-    /// `Ok(Some((consumption, group_priority)))`, or `Err(Error::ResourceGroupError)` if the
-    /// resource group does not exist in PD.
+    /// Returns `Ok(None)` when resource control is disabled, `resource_group_name` is empty, or
+    /// the request is not charged (`internal_others` or a background job). It fails with
+    /// [`Error::ResourceGroupError`] if PD has no such group and with
+    /// [`Error::ResourceGroupThrottled`] if the tokens would take too long to come.
     // go: pd/client/resource_group/controller ResourceGroupsController.OnRequestWait L2
     pub async fn on_request(
         &self,
         resource_group_name: &str,
         request_source: &str,
-        is_write: bool,
-        write_bytes: u64,
-        replica_number: i64,
-    ) -> Result<Option<(RuConsumption, u32)>> {
+        info: RequestInfo,
+    ) -> Result<Option<RequestCharge>> {
         if resource_group_name.is_empty() || !self.is_enabled() {
             return Ok(None);
         }
@@ -923,6 +1240,7 @@ impl ResourceGroupController {
             return Ok(None);
         }
         // Almost always: the group, and the default group if its settings are needed, are cached.
+        let mut cached = None;
         {
             let groups = self.groups.load();
             if let Some(entry) = groups.get(resource_group_name) {
@@ -936,13 +1254,46 @@ impl ResourceGroupController {
                     if !entry.tombstone && is_background_job(settings, request_source) {
                         return Ok(None);
                     }
-                    let consumption =
-                        self.calculator()
-                            .before_kv_request(is_write, write_bytes, replica_number);
-                    return Ok(Some((consumption, entry.meta.priority)));
+                    cached = entry.cost.clone().map(|cost| (cost, entry.meta.priority));
                 }
             }
         }
+        let (group, priority) = match cached {
+            Some(cached) => cached,
+            None => {
+                let Some(first) =
+                    Box::pin(self.first_request(resource_group_name, request_source)).await?
+                else {
+                    return Ok(None);
+                };
+                first
+            }
+        };
+        let (wait, calculator) = {
+            let config = self.config.load();
+            (config.wait, KvCalculator::new(config.request_unit))
+        };
+        let consumption =
+            calculator.before_kv_request(info.is_write, info.write_bytes, info.replica_number);
+        let (penalty, wait_duration) = group.on_request(&wait, &consumption, info.store_id).await?;
+        Ok(Some(RequestCharge {
+            consumption,
+            wait_duration,
+            penalty,
+            priority,
+            is_write: info.is_write,
+            store_id: info.store_id,
+            group,
+        }))
+    }
+
+    /// The cost controller and priority of a group that has none yet, or is not cached; `None`
+    /// for a background job.
+    async fn first_request(
+        &self,
+        resource_group_name: &str,
+        request_source: &str,
+    ) -> Result<Option<(Arc<GroupCostController>, u32)>> {
         let entry = self
             .try_get_resource_group_entry(resource_group_name, true)
             .await?;
@@ -953,22 +1304,34 @@ impl ResourceGroupController {
         {
             return Ok(None);
         }
-        let consumption =
-            self.calculator()
-                .before_kv_request(is_write, write_bytes, replica_number);
-        Ok(Some((consumption, entry.meta.priority)))
+        let cost = self.cost_controller(resource_group_name, &entry).await?;
+        Ok(Some((cost, entry.meta.priority)))
     }
 
-    /// Post-RPC hook matching `ResourceGroupsController.OnResponseWait`
-    /// (`controller.go:662-671`, without token-bucket wait).
+    /// After a response: charges it to the group of its request. A large response of a group that
+    /// is short of tokens waits for them. Returns the cost and how long it waited.
     // go: pd/client/resource_group/controller ResourceGroupsController.OnResponseWait L2
-    pub fn on_response(&self, is_write: bool, read_bytes: u64, kv_cpu: Duration) -> RuConsumption {
-        self.calculator()
-            .after_kv_request(is_write, read_bytes, kv_cpu)
+    pub async fn on_response(
+        &self,
+        request: &RequestCharge,
+        read_bytes: u64,
+        kv_cpu: Duration,
+    ) -> Result<(RuConsumption, Duration)> {
+        let (wait, calculator) = {
+            let config = self.config.load();
+            (config.wait, KvCalculator::new(config.request_unit))
+        };
+        let consumption = calculator.after_kv_request(request.is_write, read_bytes, kv_cpu);
+        let waited = request
+            .group
+            .on_response(&wait, &consumption, &request.consumption, request.store_id)
+            .await?;
+        Ok((consumption, waited))
     }
 
     /// Starts the background PD MetaStorage watch loop for `resource_group/controller` (RU
-    /// coefficient hot updates) and `resource_group/settings` (group priority / tombstone updates).
+    /// coefficient hot updates) and `resource_group/settings` (group priority / tombstone updates),
+    /// and the loop that gets tokens for the groups from PD.
     ///
     /// The watch task holds only a [`Weak`] reference to `self`, so dropping the last external
     /// `Arc<ResourceGroupController>` automatically runs [`Drop`] → [`Self::stop`] without leaking
@@ -999,9 +1362,23 @@ impl ResourceGroupController {
             initial_meta_rev,
         ));
         *handle_guard = Some(handle);
+
+        let low_tokens = self
+            .low_tokens_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(low_tokens) = low_tokens {
+            let handle = tokio::spawn(Self::token_loop(
+                Arc::downgrade(self),
+                Arc::clone(&self.provider),
+                low_tokens,
+            ));
+            *self.token_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
     }
 
-    /// Stops the background watch task, if running.
+    /// Stops the background tasks, if running.
     // go: pd/client/resource_group/controller ResourceGroupsController.Stop L2
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -1014,6 +1391,207 @@ impl ResourceGroupController {
         {
             handle.abort();
         }
+        if let Some(handle) = self
+            .token_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    fn for_each_cost_controller(&self, f: impl Fn(&GroupCostController)) {
+        for entry in self.groups.load().values() {
+            if let Some(cost) = &entry.cost {
+                f(cost);
+            }
+        }
+    }
+
+    // go: pd/client/resource_group/controller ResourceGroupsController.cleanUpResourceGroup L2
+    /// Forgets the token buckets of groups that are not used any more, and deleted groups.
+    fn clean_up_groups(&self) {
+        let groups = self.groups.load_full();
+        let unused: Vec<&String> = groups
+            .iter()
+            .filter(|(_, entry)| match &entry.cost {
+                Some(cost) => cost.is_unused(entry.tombstone),
+                None => entry.tombstone,
+            })
+            .map(|(name, _)| name)
+            .collect();
+        if unused.is_empty() {
+            return;
+        }
+        self.update_groups(|groups| {
+            for name in &unused {
+                match groups.get_mut(*name) {
+                    Some(entry) if !entry.tombstone => entry.cost = None,
+                    _ => {
+                        groups.remove(*name);
+                    }
+                }
+            }
+        });
+    }
+
+    // go: pd/client/resource_group/controller ResourceGroupsController.collectTokenBucketRequests L1
+    fn collect_token_requests(&self, select: Select) -> Vec<resource_manager::TokenBucketRequest> {
+        self.groups
+            .load()
+            .values()
+            .filter_map(|entry| entry.cost.as_ref()?.collect_request(select))
+            .collect()
+    }
+
+    // go: pd/client/resource_group/controller ResourceGroupsController.handleTokenBucketResponse L2
+    fn handle_token_responses(&self, responses: &[resource_manager::TokenBucketResponse]) {
+        let groups = self.groups.load();
+        for response in responses {
+            let name = response.resource_group_name.as_str();
+            match groups.get(name).and_then(|entry| entry.cost.as_ref()) {
+                Some(cost) => cost.handle_token_response(response),
+                None => warn!(
+                    name;
+                    "[resource group controller] a non-existent resource group was found when handle token response"
+                ),
+            }
+        }
+    }
+
+    /// Gets tokens for the groups from PD: every second for those that need some or have
+    /// consumption to report, and at once when a group runs low.
+    // go: pd/client/resource_group/controller ResourceGroupsController.Start L2 (the token part; the watches are `watch_loop`)
+    async fn token_loop(
+        weak: Weak<Self>,
+        provider: Arc<dyn ResourceGroupProvider>,
+        mut low_tokens: mpsc::Receiver<Instant>,
+    ) {
+        let ticker = |period| {
+            let mut ticker = tokio::time::interval_at(Instant::now() + period, period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker
+        };
+        let mut cleanup = ticker(GROUP_CLEANUP_INTERVAL);
+        let mut state_update = ticker(STATE_UPDATE_INTERVAL);
+        let mut emergency = ticker(TARGET_PERIOD);
+        let (response_tx, mut responses) = mpsc::channel(1);
+        // Whether a request to PD is under way. A group that runs low sends another one.
+        let mut requested = false;
+        // When to stop waiting for PD; set by the first request after an answer.
+        let mut response_deadline: Option<Instant> = None;
+        let mut in_degraded_mode = false;
+        loop {
+            let deadline = async {
+                match response_deadline {
+                    Some(at) if !in_degraded_mode => tokio::time::sleep_until(at).await,
+                    _ => std::future::pending().await,
+                }
+            };
+            enum Event {
+                CleanUp,
+                StateUpdate,
+                Emergency,
+                ResponseDeadline,
+                Response(Option<Vec<resource_manager::TokenBucketResponse>>),
+                LowTokens(Instant),
+            }
+            let event = tokio::select! {
+                _ = cleanup.tick() => Event::CleanUp,
+                _ = state_update.tick() => Event::StateUpdate,
+                _ = emergency.tick() => Event::Emergency,
+                _ = deadline => Event::ResponseDeadline,
+                Some(response) = responses.recv() => Event::Response(response),
+                Some(since) = low_tokens.recv() => Event::LowTokens(since),
+            };
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let (select, source, since) = match event {
+                Event::CleanUp => {
+                    this.clean_up_groups();
+                    continue;
+                }
+                Event::Emergency => {
+                    this.for_each_cost_controller(|g| g.reset_emergency_token_acquisition());
+                    continue;
+                }
+                Event::ResponseDeadline => {
+                    in_degraded_mode = true;
+                    this.for_each_cost_controller(|g| g.apply_degraded_mode());
+                    warn!("[resource group controller] enter degraded mode");
+                    continue;
+                }
+                Event::Response(response) => {
+                    requested = false;
+                    if let Some(response) = response {
+                        response_deadline = None;
+                        in_degraded_mode = false;
+                        this.for_each_cost_controller(|g| g.update_run_state());
+                        this.handle_token_responses(&response);
+                    }
+                    continue;
+                }
+                Event::StateUpdate => (Select::PeriodicReport, "period_report", None),
+                Event::LowTokens(since) => (Select::LowTokens, "low_ru", Some(since)),
+            };
+            this.for_each_cost_controller(|g| g.update_run_state());
+            this.for_each_cost_controller(|g| g.update_avg_ru_per_sec());
+            if select == Select::LowTokens || !requested {
+                let requests = this.collect_token_requests(select);
+                requested = !requests.is_empty();
+                if requested {
+                    let degraded_mode_wait = this.config.load().degraded_mode_wait;
+                    if !degraded_mode_wait.is_zero() && response_deadline.is_none() {
+                        response_deadline = Some(Instant::now() + degraded_mode_wait);
+                    }
+                    let request = resource_manager::TokenBucketsRequest {
+                        requests,
+                        target_request_period_ms: TARGET_PERIOD.as_millis() as u64,
+                        client_unique_id: this.client_unique_id.load(Ordering::Relaxed),
+                    };
+                    tokio::spawn(Self::send_token_requests(
+                        Arc::clone(&provider),
+                        request,
+                        source,
+                        since,
+                        response_tx.clone(),
+                    ));
+                }
+            }
+            if select == Select::LowTokens && in_degraded_mode {
+                this.for_each_cost_controller(|g| g.apply_degraded_mode());
+            }
+        }
+    }
+
+    // go: pd/client/resource_group/controller ResourceGroupsController.sendTokenBucketRequests L2
+    async fn send_token_requests(
+        provider: Arc<dyn ResourceGroupProvider>,
+        request: resource_manager::TokenBucketsRequest,
+        source: &'static str,
+        since: Option<Instant>,
+        response_tx: mpsc::Sender<Option<Vec<resource_manager::TokenBucketResponse>>>,
+    ) {
+        let response = match provider.acquire_token_buckets(request).await {
+            Ok(response) => Some(response),
+            Err(err) => {
+                warn!(error:% = err; "[resource group controller] token bucket rpc error");
+                None
+            }
+        };
+        if let Some(cost) = since
+            .map(|s| s.elapsed())
+            .filter(|c| *c > SLOW_TOKEN_REQUEST)
+        {
+            warn!(
+                source, cost:? = cost;
+                "[resource group controller] slow token bucket request"
+            );
+        }
+        // Fails when the loop has ended.
+        let _ = response_tx.send(response).await;
     }
 
     async fn watch_loop(
@@ -1050,10 +1628,10 @@ impl ResourceGroupController {
                             for ev in events {
                                 if let Some(kv) = ev.kv {
                                     cfg_rev = kv.mod_revision;
-                                    match parse_pd_controller_config(&kv.value) {
+                                    match ControllerConfig::parse(&kv.value) {
                                         Ok(cfg) => {
-                                            this.set_ru_config(cfg);
-                                            info!("reloaded resource controller RU config: {:?}", cfg);
+                                            this.config.store(Arc::new(cfg));
+                                            info!("reloaded resource controller config: {:?}", cfg);
                                         }
                                         Err(err) => {
                                             warn!(error:% = err; "[resource group controller] failed to parse updated RU config");
@@ -1159,13 +1737,20 @@ impl ResourceGroupController {
                     else {
                         continue;
                     };
-                    let entry = CachedGroup {
-                        meta: Arc::new(group),
-                        tombstone: false,
-                    };
+                    let new = CachedGroup::new(group);
                     self.update_groups(|groups| {
-                        groups.insert(entry.meta.name.clone(), entry.clone());
+                        let mut entry = new.clone();
+                        // A group that was deleted and is there again starts anew.
+                        if let Some(old) = groups.get(&new.meta.name).filter(|g| !g.tombstone) {
+                            entry.cost = old.cost.clone();
+                        }
+                        groups.insert(new.meta.name.clone(), entry);
                     });
+                    self.groups
+                        .load()
+                        .get(&new.meta.name)
+                        .and_then(|entry| entry.cost.as_ref())
+                        .inspect(|cost| cost.modify_meta(Arc::clone(&new.meta)));
                 }
                 Ok(meta_storagepb::event::EventType::Delete) => {
                     // Mirrors Go `controller.go:381-393`: decode group name from prev_kv and mark
@@ -1186,11 +1771,13 @@ impl ResourceGroupController {
                         let default_meta = groups
                             .get(DEFAULT_RESOURCE_GROUP_NAME)
                             .map(|g| g.meta.clone());
-                        if let Some(default_meta) = default_meta {
-                            if let Some(entry) = groups.get_mut(&group.name) {
-                                entry.meta = default_meta;
-                                entry.tombstone = true;
-                            }
+                        // Statements that run in the group go on with the settings of the default
+                        // group. If there are none, the group is just gone.
+                        let used = groups.get_mut(&group.name).filter(|g| g.cost.is_some());
+                        if let (Some(default_meta), Some(entry)) = (default_meta, used) {
+                            entry.meta = default_meta;
+                            entry.tombstone = true;
+                            entry.cost = None;
                         } else {
                             groups.remove(&group.name);
                         }
@@ -1222,6 +1809,26 @@ async fn next_watch_item(
     }
 }
 
+/// A group like PD's "default": no limit on its request units.
+#[cfg(test)]
+pub(crate) fn unlimited_group(name: &str) -> resource_manager::ResourceGroup {
+    resource_manager::ResourceGroup {
+        name: name.to_owned(),
+        mode: resource_manager::GroupMode::RuMode as i32,
+        r_u_settings: Some(resource_manager::GroupRequestUnitSettings {
+            r_u: Some(resource_manager::TokenBucket {
+                settings: Some(resource_manager::TokenLimitSettings {
+                    fill_rate: i32::MAX as u64,
+                    burst_limit: -1,
+                    max_tokens: 0.0,
+                }),
+                tokens: 0.0,
+            }),
+        }),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -1237,6 +1844,11 @@ mod tests {
         meta_watch_tx: Mutex<Option<mpsc::UnboundedSender<Result<Vec<meta_storagepb::Event>>>>>,
         cfg_watch_opens: AtomicUsize,
         meta_watch_opens: AtomicUsize,
+        token_requests: Mutex<Vec<resource_manager::TokenBucketsRequest>>,
+        /// The answer to every group of a token request; `None` is an error.
+        token_answer: Mutex<Option<resource_manager::GrantedRuTokenBucket>>,
+        /// How long PD takes for it.
+        token_delay: Mutex<Duration>,
     }
 
     impl FakeProvider {
@@ -1249,6 +1861,9 @@ mod tests {
                 meta_watch_tx: Mutex::new(None),
                 cfg_watch_opens: AtomicUsize::new(0),
                 meta_watch_opens: AtomicUsize::new(0),
+                token_requests: Mutex::default(),
+                token_answer: Mutex::default(),
+                token_delay: Mutex::default(),
             }
         }
 
@@ -1386,13 +2001,39 @@ mod tests {
             }
             Ok(rx.boxed())
         }
+
+        async fn acquire_token_buckets(
+            &self,
+            request: resource_manager::TokenBucketsRequest,
+        ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+            let names: Vec<_> = request
+                .requests
+                .iter()
+                .map(|r| r.resource_group_name.clone())
+                .collect();
+            self.token_requests.lock().unwrap().push(request);
+            let delay = *self.token_delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
+            let Some(granted) = self.token_answer.lock().unwrap().clone() else {
+                return Err(Error::PdClientError("no tokens today".to_owned()));
+            };
+            Ok(names
+                .into_iter()
+                .map(
+                    |resource_group_name| resource_manager::TokenBucketResponse {
+                        resource_group_name,
+                        granted_r_u_tokens: vec![granted.clone()],
+                        ..Default::default()
+                    },
+                )
+                .collect())
+        }
     }
 
     fn make_group(name: &str, priority: u32) -> resource_manager::ResourceGroup {
         resource_manager::ResourceGroup {
-            name: name.to_owned(),
             priority,
-            ..Default::default()
+            ..unlimited_group(name)
         }
     }
 
@@ -1573,7 +2214,7 @@ mod tests {
         assert_eq!(ctrl.ru_config().read_base_cost, 0.25);
         // Disabled by default -> returns Ok(None) even for unknown group.
         assert!(ctrl
-            .on_request("nonexistent", "", false, 0, 0)
+            .on_request("nonexistent", "", RequestInfo::default())
             .await
             .unwrap()
             .is_none());
@@ -1581,17 +2222,17 @@ mod tests {
         ctrl.set_enabled(true);
 
         // Known group returns base RU cost + group priority.
-        let (cons, pri) = ctrl
-            .on_request("rg1", "external_select", false, 0, 0)
+        let charge = ctrl
+            .on_request("rg1", "external_select", RequestInfo::default())
             .await
             .unwrap()
             .unwrap();
-        assert!((cons.rru - (0.25 + 0.5 * 0.7)).abs() < 1e-12);
-        assert_eq!(pri, 16);
+        assert!((charge.consumption.rru - (0.25 + 0.5 * 0.7)).abs() < 1e-12);
+        assert_eq!(charge.priority, 16);
 
         // Case-sensitive mismatch fails with ResourceGroupError (matches Go 8249).
         let err = ctrl
-            .on_request("RG1", "external_select", false, 0, 0)
+            .on_request("RG1", "external_select", RequestInfo::default())
             .await
             .unwrap_err();
         assert!(
@@ -1601,7 +2242,7 @@ mod tests {
 
         // internal_others request is bypassed.
         assert!(ctrl
-            .on_request("rg1", "internal_others", false, 0, 0)
+            .on_request("rg1", "internal_others", RequestInfo::default())
             .await
             .unwrap()
             .is_none());
@@ -1670,12 +2311,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(ctrl.get_resource_group("rg1").await.is_err());
-        let (_, pri) = ctrl
-            .on_request("rg1", "", false, 0, 0)
+        let charge = ctrl
+            .on_request("rg1", "", RequestInfo::default())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pri, 8);
+        assert_eq!(charge.priority, 8);
 
         ctrl.stop();
     }
@@ -1698,12 +2339,12 @@ mod tests {
 
         // Falls back to default group's background_settings.
         assert!(ctrl
-            .on_request("rg_no_bg", "internal_br", false, 0, 0)
+            .on_request("rg_no_bg", "internal_br", RequestInfo::default())
             .await
             .unwrap()
             .is_none());
         assert!(ctrl
-            .on_request("rg_no_bg", "external_select", false, 0, 0)
+            .on_request("rg_no_bg", "external_select", RequestInfo::default())
             .await
             .unwrap()
             .is_some());
@@ -2115,8 +2756,10 @@ mod tests {
             }
         }
 
-        #[derive(Clone)]
-        struct MockRmSvc;
+        #[derive(Clone, Default)]
+        struct MockRmSvc {
+            token_streams: Arc<AtomicUsize>,
+        }
         impl NamedService for MockRmSvc {
             const NAME: &'static str = "resource_manager.ResourceManager";
         }
@@ -2161,9 +2804,103 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
             fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let streams = Arc::clone(&self.token_streams);
                 Box::pin(async move {
+                    if req.uri().path().ends_with("/AcquireTokenBuckets") {
+                        let mut grpc =
+                            tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        return Ok(grpc.streaming(AcquireSvc(streams), req).await);
+                    }
                     let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
                     Ok(grpc.unary(GetRgSvc, req).await)
+                })
+            }
+        }
+        /// PD's `Watch`: as in PD, there is no answer, not even headers, before the first event.
+        /// The group settings have one, the controller config has none.
+        #[derive(Clone)]
+        struct MockMetaSvc;
+        impl NamedService for MockMetaSvc {
+            const NAME: &'static str = "meta_storagepb.MetaStorage";
+        }
+        impl<B> Service<http::Request<B>> for MockMetaSvc
+        where
+            B: Body + Send + 'static,
+            B::Error: Into<StdError> + Send + 'static,
+        {
+            type Response = http::Response<BoxBody>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    Ok(grpc.server_streaming(WatchSvc, req).await)
+                })
+            }
+        }
+        struct WatchSvc;
+        impl tonic::server::ServerStreamingService<meta_storagepb::WatchRequest> for WatchSvc {
+            type Response = meta_storagepb::WatchResponse;
+            type ResponseStream =
+                BoxStream<'static, std::result::Result<Self::Response, tonic::Status>>;
+            type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+            fn call(&mut self, req: tonic::Request<meta_storagepb::WatchRequest>) -> Self::Future {
+                Box::pin(async move {
+                    if req.into_inner().key == CONTROLLER_CONFIG_PATH.as_bytes() {
+                        std::future::pending::<()>().await;
+                    }
+                    let event = meta_storagepb::Event {
+                        r#type: meta_storagepb::event::EventType::Delete as i32,
+                        ..Default::default()
+                    };
+                    let response = meta_storagepb::WatchResponse {
+                        events: vec![event],
+                        ..Default::default()
+                    };
+                    let events = futures::stream::iter([Ok(response)]);
+                    Ok(tonic::Response::new(
+                        events.chain(futures::stream::pending()).boxed(),
+                    ))
+                })
+            }
+        }
+        /// Answers with the number of the stream and of the request on it, as PD does: nothing,
+        /// not even headers, before the first request. The group "bad" gets an error.
+        struct AcquireSvc(Arc<AtomicUsize>);
+        impl tonic::server::StreamingService<resource_manager::TokenBucketsRequest> for AcquireSvc {
+            type Response = resource_manager::TokenBucketsResponse;
+            type ResponseStream =
+                BoxStream<'static, std::result::Result<Self::Response, tonic::Status>>;
+            type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+            fn call(
+                &mut self,
+                req: tonic::Request<tonic::Streaming<resource_manager::TokenBucketsRequest>>,
+            ) -> Self::Future {
+                let stream = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut requests = req.into_inner();
+                Box::pin(async move {
+                    let first = requests.next().await.expect("a request opens the stream");
+                    let all = futures::stream::once(async { first }).chain(requests);
+                    let answers = all.enumerate().map(move |(i, request)| {
+                        let name = &request?.requests[0].resource_group_name;
+                        let error = (name == "bad").then(|| resource_manager::Error {
+                            message: "not leader".to_owned(),
+                        });
+                        Ok(resource_manager::TokenBucketsResponse {
+                            error,
+                            responses: vec![resource_manager::TokenBucketResponse {
+                                resource_group_name: format!("{stream}.{}", i + 1),
+                                ..Default::default()
+                            }],
+                        })
+                    });
+                    Ok(tonic::Response::new(answers.boxed()))
                 })
             }
         }
@@ -2175,7 +2912,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let _ = Server::builder()
                 .add_service(MockPdSvc(endpoint))
-                .add_service(MockRmSvc)
+                .add_service(MockRmSvc::default())
+                .add_service(MockMetaSvc)
                 .serve_with_incoming(incoming)
                 .await;
         });
@@ -2214,6 +2952,44 @@ mod tests {
             "get resource group MISSING_RG failed, rpc error: code = Unknown desc = resource group not found"
         );
 
+        // Token requests share a stream until one fails.
+        let pd = Arc::new(crate::pd::RetryClient::new_with_cluster(
+            Arc::new(crate::SecurityManager::default()),
+            Duration::from_secs(5),
+            cluster,
+        ));
+        let acquire = |name: &str| {
+            let request = resource_manager::TokenBucketsRequest {
+                requests: vec![resource_manager::TokenBucketRequest {
+                    resource_group_name: name.to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let answer = pd.acquire_token_buckets(request);
+            async { answer.await.map(|r| r[0].resource_group_name.clone()) }
+        };
+        assert_eq!(acquire("rg").await.unwrap(), "1.1");
+        assert_eq!(acquire("rg").await.unwrap(), "1.2");
+        let (a, b) = tokio::join!(acquire("rg"), acquire("rg"));
+        assert_eq!((a.unwrap(), b.unwrap()), ("1.3".into(), "1.4".into()));
+        assert!(futures::poll!(Box::pin(acquire("rg"))).is_pending());
+        assert_eq!(acquire("rg").await.unwrap(), "2.1", "given up in between");
+        let err = acquire("bad").await.unwrap_err();
+        assert_eq!(err.to_string(), "[resource_manager] not leader");
+        assert_eq!(acquire("rg").await.unwrap(), "3.1");
+
+        // A watch without an event does not keep the caller from opening the next one.
+        let watch =
+            |key: &str| watch_events(Arc::clone(&pd), key.as_bytes().to_vec(), true, 1, true);
+        let mut config = watch(CONTROLLER_CONFIG_PATH);
+        let mut groups = watch(GROUP_SETTINGS_PATH_PREFIX);
+        tokio::select! {
+            biased;
+            event = config.next() => panic!("{event:?}"),
+            events = groups.next() => assert_eq!(events.unwrap().unwrap().len(), 1),
+        }
+
         // 3. Bare `Ok(None)` from provider yields Go `NewResourceGroupNotExistErr` bare text.
         let provider = Arc::new(FakeProvider::new(None, vec![]));
         let ctl = ResourceGroupController::load_with_provider(provider)
@@ -2226,6 +3002,308 @@ mod tests {
         assert_eq!(err_none.to_string(), "bare_missing does not exist");
 
         server.abort();
+    }
+
+    fn limited_group(name: &str, fill_rate: u64) -> resource_manager::ResourceGroup {
+        resource_manager::ResourceGroup {
+            r_u_settings: Some(resource_manager::GroupRequestUnitSettings {
+                r_u: Some(granted(0.0, fill_rate, 0).granted_tokens.unwrap()),
+            }),
+            ..make_group(name, 8)
+        }
+    }
+
+    fn granted(
+        tokens: f64,
+        fill_rate: u64,
+        trickle_time_ms: i64,
+    ) -> resource_manager::GrantedRuTokenBucket {
+        resource_manager::GrantedRuTokenBucket {
+            r#type: resource_manager::RequestUnitType::Ru as i32,
+            granted_tokens: Some(resource_manager::TokenBucket {
+                settings: Some(resource_manager::TokenLimitSettings {
+                    fill_rate,
+                    ..Default::default()
+                }),
+                tokens,
+            }),
+            trickle_time_ms,
+        }
+    }
+
+    /// Lets the tasks that are ready run, without moving the paused clock.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn enabled(provider: &Arc<FakeProvider>) -> Arc<ResourceGroupController> {
+        let ctl = ResourceGroupController::load_with_provider(provider.clone())
+            .await
+            .unwrap();
+        ctl.set_enabled(true);
+        ctl.set_client_unique_id(42);
+        ctl.start_watch();
+        settle().await;
+        ctl
+    }
+
+    #[test]
+    fn controller_config_reads_go_durations_and_adjusts_the_retries() {
+        // What PD v8.5.8 stores.
+        let stored = br#"{"degraded-mode-wait-duration":"0s","ltb-max-wait-duration":"30s",
+            "ltb-token-rpc-max-delay":"1s","request-unit":{"read-base-cost":0.25},
+            "enable-controller-trace-log":"false"}"#;
+        let config = ControllerConfig::parse(stored).unwrap();
+        assert_eq!(config.request_unit.read_base_cost, 0.25);
+        assert_eq!(config.degraded_mode_wait, Duration::ZERO);
+        assert_eq!(config.wait, ControllerConfig::default().wait);
+        assert_eq!(config.wait.retry_interval, Duration::from_millis(50));
+        assert_eq!(config.wait.retry_times, 20);
+
+        let config = ControllerConfig::parse(
+            br#"{"degraded-mode-wait-duration":"1m30s","ltb-token-rpc-max-delay":"500ms",
+                "token-rpc-params":{"wait-retry-interval":"100ms","wait-retry-times":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.degraded_mode_wait, Duration::from_secs(90));
+        assert_eq!(config.wait.retry_interval, Duration::from_millis(100));
+        assert_eq!(config.wait.retry_times, 5);
+
+        assert!(ControllerConfig::parse(br#"{"ltb-token-rpc-max-delay":"soon"}"#).is_err());
+        for (text, expected) in [
+            ("0", Some(0)),
+            ("1.5s", Some(1500)),
+            ("1h0m1s", Some(3_601_000)),
+            ("1", None),
+            ("", None),
+            ("s", None),
+        ] {
+            let got = parse_go_duration(text).map(|d| d.as_millis());
+            assert_eq!(got, expected, "{text}");
+        }
+    }
+
+    // go: pd/client/resource_group/controller TestControllerWithTwoGroupRequestConcurrency L2
+    #[tokio::test(start_paused = true)]
+    async fn only_used_groups_ask_for_tokens_and_a_low_one_asks_at_once() {
+        let provider = Arc::new(FakeProvider::new(
+            None,
+            vec![make_group("default", 8), limited_group("rg1", 1000)],
+        ));
+        *provider.token_answer.lock().unwrap() = Some(granted(0.0, 1000, 0));
+        let ctl = enabled(&provider).await;
+        let asked = || std::mem::take(&mut *provider.token_requests.lock().unwrap());
+        // Between two ticks.
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        assert!(asked().is_empty(), "no group is used");
+
+        let info = RequestInfo::default();
+        let charge = ctl.on_request("rg1", "", info).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let first = asked();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].client_unique_id, 42);
+        assert_eq!(first[0].target_request_period_ms, 5000);
+        assert_eq!(first[0].requests.len(), 1);
+        assert_eq!(first[0].requests[0].resource_group_name, "rg1");
+        let used = first[0].requests[0].consumption_since_last_request.clone();
+        assert_eq!(used.unwrap().r_r_u, charge.consumption.rru);
+
+        // PD does not answer the request of the next period.
+        *provider.token_delay.lock().unwrap() = Duration::from_secs(1000);
+        ctl.on_response(&charge, 200 * 64 * 1024, Duration::ZERO)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(asked().len(), 1);
+        // The group runs low: it asks again at once.
+        *provider.token_delay.lock().unwrap() = Duration::ZERO;
+        ctl.on_response(&charge, 9000 * 64 * 1024, Duration::ZERO)
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(asked().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limited_group_runs_at_the_rate_pd_gives_it() {
+        let provider = Arc::new(FakeProvider::new(
+            None,
+            vec![make_group("default", 8), limited_group("rg1", 100)],
+        ));
+        // The group asks every 3.75 s, for which PD has 375 RU, and gives them over 5 s. What has
+        // not come in by then is added to the next ones.
+        *provider.token_answer.lock().unwrap() = Some(granted(375.0, 0, 5000));
+        let ctl = enabled(&provider).await;
+        let start = Instant::now();
+        let mut ru = 0.0;
+        let mut waited = Duration::ZERO;
+        while start.elapsed() < Duration::from_secs(60) {
+            let info = RequestInfo::default();
+            let charge = ctl.on_request("rg1", "", info).await.unwrap().unwrap();
+            let (cost, wait) = ctl
+                .on_response(&charge, 64 * 1024, Duration::from_millis(3))
+                .await
+                .unwrap();
+            ru += charge.consumption.ru() + cost.ru();
+            waited += charge.wait_duration + wait;
+        }
+        let rate = ru / start.elapsed().as_secs_f64();
+        assert!((90.0..115.0).contains(&rate), "{rate} RU/s");
+        assert!(waited > Duration::from_secs(50), "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_pd_a_request_is_refused_unless_there_is_a_degraded_mode() {
+        for degraded in [false, true] {
+            let config = degraded.then(|| br#"{"degraded-mode-wait-duration":"2s"}"#.to_vec());
+            let provider = Arc::new(FakeProvider::new(
+                config,
+                vec![make_group("default", 8), limited_group("rg1", 100)],
+            ));
+            let ctl = enabled(&provider).await;
+            let info = RequestInfo::default();
+            let charge = ctl.on_request("rg1", "", info).await.unwrap().unwrap();
+            ctl.on_response(&charge, 150 * 64 * 1024, Duration::ZERO)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert!(
+                provider.token_requests.lock().unwrap().len() >= 3,
+                "it goes on asking"
+            );
+            let result = ctl.on_request("rg1", "", info).await;
+            assert_eq!(result.is_ok(), degraded, "{result:?}");
+        }
+    }
+
+    // go: pd/client/resource_group/controller TestTryGetController L2
+    #[tokio::test(start_paused = true)]
+    async fn unused_groups_are_forgotten() {
+        let provider = Arc::new(FakeProvider::new(
+            None,
+            vec![
+                make_group("default", 8),
+                make_group("rg1", 16),
+                make_group("rg2", 16),
+            ],
+        ));
+        *provider.token_answer.lock().unwrap() = Some(granted(0.0, 1000, 0));
+        let ctl = enabled(&provider).await;
+        let info = RequestInfo::default();
+        ctl.on_request("rg1", "", info).await.unwrap().unwrap();
+        ctl.on_request("rg2", "", info).await.unwrap().unwrap();
+        let group = |name: &str| ctl.groups.load().get(name).cloned();
+        assert!(group("rg1").unwrap().cost.is_some());
+
+        // Deleted while in use: it goes on as the default group.
+        provider.groups.lock().unwrap().remove("rg2");
+        provider.send_meta_delete(&make_group("rg2", 16), 22);
+        settle().await;
+        assert!(ctl.get_resource_group("rg2").await.is_err());
+        let charge = ctl.on_request("rg2", "", info).await.unwrap().unwrap();
+        assert_eq!(charge.priority, 8);
+
+        tokio::time::sleep(GROUP_CLEANUP_INTERVAL + Duration::from_secs(1)).await;
+        assert!(group("rg1").unwrap().cost.is_some());
+        assert!(group("rg2").is_none());
+        let err = ctl.on_request("rg2", "", info).await.unwrap_err();
+        assert_eq!(err.to_string(), "rg2 does not exist");
+
+        tokio::time::sleep(GROUP_CLEANUP_INTERVAL).await;
+        assert!(group("rg1").unwrap().cost.is_none());
+        provider.token_requests.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(provider.token_requests.lock().unwrap().is_empty());
+        assert!(ctl.on_request("rg1", "", info).await.unwrap().is_some());
+
+        // Deleted while it is not in use: it is just gone.
+        ctl.clean_up_groups();
+        provider.groups.lock().unwrap().remove("default");
+        provider.send_meta_delete(&make_group("default", 8), 23);
+        settle().await;
+        assert!(group("default").is_some(), "never deleted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_request_is_not_sent_and_not_tried_again() {
+        use crate::backoff::Backoff;
+        use crate::mock::MockKvClient;
+        use crate::mock::MockPdClient;
+        use crate::region::RegionVerId;
+        use crate::request::Keyspace;
+        use crate::timestamp::TimestampExt;
+        use crate::transaction::CopSender;
+        use crate::Timestamp;
+
+        // No tokens after the first 100 RU.
+        let provider = Arc::new(FakeProvider::new(
+            None,
+            vec![make_group("default", 8), limited_group("rg1", 100)],
+        ));
+        let ctl = enabled(&provider).await;
+        let penalties = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&penalties);
+        let kv_client = MockKvClient::with_dispatch_hook(move |req: &dyn Any| {
+            let req = req.downcast_ref::<coprocessor::Request>().unwrap();
+            let context = req.context.as_ref().unwrap();
+            let rc = context.resource_control_context.as_ref().unwrap();
+            seen.lock().unwrap().push(rc.penalty.clone().unwrap().r_r_u);
+            Ok(Box::new(coprocessor::Response {
+                data: vec![0; 200 * 64 * 1024],
+                ..Default::default()
+            }))
+        });
+        let pd = Arc::new(MockPdClient::new(kv_client).with_resource_control(Arc::clone(&ctl)));
+        let sender = CopSender::new(pd, Keyspace::Disable, Timestamp::from_version(10)).unwrap();
+        // Another store has consumed something since the last request to the store of the region
+        // (41), which is remembered from its first one.
+        let other = |store_id| RequestInfo {
+            store_id,
+            ..Default::default()
+        };
+        ctl.on_request("rg1", "", other(41)).await.unwrap();
+        let charge = ctl.on_request("rg1", "", other(7)).await.unwrap().unwrap();
+        ctl.on_response(&charge, 64 * 1024, Duration::ZERO)
+            .await
+            .unwrap();
+
+        let send = || async {
+            let request = coprocessor::Request {
+                context: Some(kvrpcpb::Context {
+                    resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                        resource_group_name: "rg1".to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let region = RegionVerId {
+                id: 1,
+                conf_ver: 0,
+                ver: 0,
+            };
+            let mut bo = Backoff::no_backoff();
+            sender
+                .send(&mut bo, &region, request, Duration::from_secs(5))
+                .await
+        };
+        send().await.unwrap();
+        assert_eq!(*penalties.lock().unwrap(), [1.475]);
+
+        let start = Instant::now();
+        let ru = Arc::new(RuDetails::new());
+        let err = with_ru_details(Arc::clone(&ru), send()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::ResourceGroupThrottled { .. }),
+            "{err:?}"
+        );
+        assert_eq!(penalties.lock().unwrap().len(), 1, "not sent");
+        assert!(start.elapsed() < Duration::from_secs(2), "tried once");
+        assert_eq!(ru.rru(), 0.0);
     }
 
     #[tokio::test]
@@ -2350,6 +3428,13 @@ mod tests {
                     .inner
                     .meta_storage_watch(key, prefix, start_revision, prev_kv)
                     .await
+            }
+
+            async fn acquire_token_buckets(
+                &self,
+                _request: resource_manager::TokenBucketsRequest,
+            ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+                Ok(Vec::new())
             }
         }
 

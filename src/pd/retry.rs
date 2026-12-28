@@ -18,6 +18,7 @@ use crate::internal_err;
 use crate::metrics;
 use crate::metrics::PdCmd;
 use crate::pd::cluster::meta_storage_prefix_end;
+use crate::pd::cluster::TokenStream;
 use crate::pd::Cluster;
 use crate::pd::Connection;
 use crate::proto::keyspacepb;
@@ -283,6 +284,9 @@ pub struct RetryClient<Cl = Cluster> {
     // Lossless watch-based wake signal + shutdown trigger for the background reconnect loop
     // (matching Go `pdServiceDiscovery.checkMembershipCh` / `updateMemberLoop`).
     reconnect_worker: Option<ReconnectWorkerHandle>,
+    // The open token stream and the epoch of the cluster it belongs to; the lock is held during a
+    // request, so there is one at a time.
+    token_stream: tokio::sync::Mutex<Option<(u64, TokenStream)>>,
 }
 
 impl<Cl> RetryClient<Cl> {
@@ -317,6 +321,7 @@ impl<Cl> RetryClient<Cl> {
             }),
             cluster_id: 0,
             reconnect_worker: None,
+            token_stream: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -493,6 +498,7 @@ impl RetryClient<Cluster> {
                 trigger: trigger_tx,
                 shutdown: shutdown_tx,
             }),
+            token_stream: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -581,6 +587,47 @@ impl RetryClient<Cluster> {
         let (cluster, _) = self.shared.current_cluster().await;
         let res = cluster.get_resource_group(name, self.shared.timeout).await;
         stats.done(res)
+    }
+
+    // go: pd/client pd.client.AcquireTokenBuckets L2
+    // go: pd/client pd.client.handleResourceTokenDispatcher L2 (the lock instead of a dispatcher goroutine)
+    /// Reports the consumption of resource groups and gets tokens for them, on a stream that stays
+    /// open. After an error the next call opens a new one.
+    pub(crate) async fn acquire_token_buckets(
+        &self,
+        request: resource_manager::TokenBucketsRequest,
+    ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+        let stats = pd_stats("acquire_token_buckets");
+        let mut slot = self.token_stream.lock().await;
+        let (cluster, epoch) = self.shared.current_cluster().await;
+        // Taken out until the answer is there: if this call is given up, so is the stream, and a
+        // late answer cannot be taken for the one of the next request.
+        let open = slot.take().filter(|(e, _)| *e == epoch);
+        let exchange = async {
+            match open {
+                Some((_, mut stream)) => {
+                    let response = stream.exchange(request).await?;
+                    Ok((stream, response))
+                }
+                None => cluster.open_token_stream(request).await,
+            }
+        };
+        let res = match tokio::time::timeout(self.shared.timeout, exchange).await {
+            Ok(res) => res,
+            Err(_) => Err(Error::PdClientError(
+                "[resource_manager] token request timed out".to_owned(),
+            )),
+        };
+        stats.done(match res {
+            Ok((stream, response)) => {
+                *slot = Some((epoch, stream));
+                Ok(response)
+            }
+            Err(err) => {
+                self.schedule_reconnect(epoch);
+                Err(err)
+            }
+        })
     }
 
     // go: pd/client pd.client.Get L2

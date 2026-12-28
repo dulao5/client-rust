@@ -430,6 +430,8 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             request.set_lock_hints(resolved, committed);
         }
 
+        // As in client-go, the time of the attempt includes the wait for tokens.
+        let start = tokio::time::Instant::now();
         let mut resource_control = None;
         if let Some(controller) = self.pd_client.resource_control() {
             let (is_write, write_bytes) = crate::resource_control::request_write_info(request);
@@ -441,15 +443,25 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 )
             });
             let charged = controller
-                .on_request(group, source, is_write, write_bytes, replica_number as i64)
+                .on_request(
+                    group,
+                    source,
+                    crate::RequestInfo {
+                        is_write,
+                        write_bytes,
+                        replica_number: replica_number as i64,
+                        store_id: peer.store_id,
+                    },
+                )
                 .await?;
-            if let Some((consumption, priority)) = charged {
-                request.set_override_priority_if_unset(u64::from(priority));
+            if let Some(charge) = charged {
+                request.set_override_priority_if_unset(u64::from(charge.priority));
+                request.set_resource_group_penalty(charge.penalty.into());
                 let ru_details = crate::resource_control::current_ru_details();
                 if let Some(d) = &ru_details {
-                    d.update(&consumption, Duration::ZERO);
+                    d.update(&charge.consumption, charge.wait_duration);
                 }
-                resource_control = Some((controller, is_write, ru_details));
+                resource_control = Some((controller, charge, ru_details));
             }
         }
 
@@ -457,7 +469,7 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
             observer.observe(store.address());
         }
         let stats = tikv_stats(request.label());
-        let start = tokio::time::Instant::now();
+        let sent = tokio::time::Instant::now();
         let (result, trace) = if self.options.rpc_trace_observer.is_some() {
             let wall_start = std::time::SystemTime::now();
             let dispatch = store.client.dispatch(request);
@@ -467,24 +479,29 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
         } else {
             (store.client.dispatch(request).await, None)
         };
-        let elapsed = start.elapsed();
-        drop(store_token);
+        let rpc_elapsed = sent.elapsed();
         let result = stats.done(result).map(|response| {
             response
                 .downcast::<T>()
                 .unwrap_or_else(|_| panic!("{}: unexpected response type", request.label()))
         });
 
-        if let (Some((controller, is_write, ru_details)), Ok(response)) =
-            (resource_control, &result)
+        let mut refused = None;
+        if let (Some((controller, charge, ru_details)), Ok(response)) = (resource_control, &result)
         {
             let (read_bytes, kv_cpu) =
                 crate::resource_control::extract_response_info(response.as_ref());
-            let consumption = controller.on_response(is_write, read_bytes, kv_cpu);
-            if let Some(d) = &ru_details {
-                d.update(&consumption, Duration::ZERO);
+            match controller.on_response(&charge, read_bytes, kv_cpu).await {
+                Ok((consumption, waited)) => {
+                    if let Some(d) = &ru_details {
+                        d.update(&consumption, waited);
+                    }
+                }
+                Err(err) => refused = Some(err),
             }
         }
+        drop(store_token);
+        let elapsed = start.elapsed();
         if let Some(stats) = self.options.runtime_stats {
             stats.record_rpc(exec_details::cmd_type_from_label(request.label()), elapsed);
         }
@@ -498,13 +515,17 @@ impl<'a, PdC: PdClient> RegionRequestSender<'a, PdC> {
                 store_addr: store.address().to_owned(),
                 cmd_type: exec_details::cmd_type_from_label(request.label()),
                 start: wall_start,
-                duration: elapsed,
+                duration: rpc_elapsed,
                 exec_details_v2: result
                     .as_ref()
                     .ok()
                     .and_then(|r| exec_details::extract_exec_details_v2(r.as_ref())),
                 batch_receive,
             });
+        }
+        // Not tried again, as in client-go (`onSendFail`).
+        if let Some(err) = refused {
+            return Err(err);
         }
         Ok(Attempt {
             result,

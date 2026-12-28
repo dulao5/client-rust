@@ -9,6 +9,7 @@ use tonic::IntoRequest;
 
 use crate::proto::kvrpcpb;
 use crate::proto::metapb;
+use crate::proto::resource_manager;
 use crate::proto::tikvpb::tikv_client::TikvClient;
 use crate::store::batch::BatchCmd;
 use crate::store::batch::BatchRespCmd;
@@ -110,6 +111,9 @@ pub trait Request: Any + Sync + Send + 'static {
     /// Matches `client-go` `interceptedClient.SendRequest` (`client_interceptor.go:58-60`):
     /// preserves any explicit non-zero override (such as runaway `COOLDOWN = 1`).
     fn set_override_priority_if_unset(&mut self, _priority: u64) {}
+    /// Set `Context.resource_control_context.penalty`. A type that overrides
+    /// `set_override_priority_if_unset` needs this one too.
+    fn set_resource_group_penalty(&mut self, _penalty: resource_manager::Consumption) {}
     // go: client-go locate.patchRequestSource L2
     /// Rewrite `Context.request_source` for the replica this attempt is sent to, as client-go's
     /// `patchRequestSource` does (see [`patch_request_source`]). Only the transactional reads
@@ -519,6 +523,14 @@ macro_rules! impl_request {
                 if rc.override_priority == 0 {
                     rc.override_priority = priority;
                 }
+            }
+
+            fn set_resource_group_penalty(&mut self, penalty: resource_manager::Consumption) {
+                self.context
+                    .get_or_insert_with(kvrpcpb::Context::default)
+                    .resource_control_context
+                    .get_or_insert_with(kvrpcpb::ResourceControlContext::default)
+                    .penalty = Some(penalty);
             }
 
             fn patch_request_source(&mut self, state: &mut RequestSourceState, is_leader: bool) {

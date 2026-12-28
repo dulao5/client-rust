@@ -191,6 +191,24 @@ Use the async TransactionClient instead, or create and use SyncTransactionClient
     /// `ErrClientGetResourceGroup` / `NewResourceGroupNotExistErr`).
     #[error("{message}")]
     ResourceGroupError { name: String, message: String },
+    // go: pd/client errs.ErrClientResourceGroupConfigUnavailable L1
+    /// The settings of the resource group have no request units (`RU_PER_SEC`).
+    #[error("[PD:client:ErrClientResourceGroupConfigUnavailable]resource group config is unavailable, {0}")]
+    ResourceGroupConfigUnavailable(String),
+    // go: pd/client errs.ErrClientResourceGroupThrottled L1
+    /// The resource group has no tokens left, and it would take too long until they come. The
+    /// request is not tried again.
+    #[error(
+        "[PD:client:ErrClientResourceGroupThrottled]exceeded resource group quota limitation, estimated wait time {}, ltb state is {rate:.2}:{tokens:.2}",
+        crate::util::log::format_go_duration(*wait)
+    )]
+    ResourceGroupThrottled {
+        wait: std::time::Duration,
+        /// Tokens per second.
+        rate: f64,
+        /// What would be left after the request; negative.
+        tokens: f64,
+    },
     // go: client-go error.ErrTokenLimit.Error L1
     /// Per-store in-flight request limit (`tidb_store_limit`) was reached for `store_id`.
     #[error("Store token is up to the limit, store id = {store_id}.")]

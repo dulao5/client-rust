@@ -165,6 +165,15 @@ impl Request for CoprocessorRpc {
         self.inner.context.as_ref()
     }
 
+    fn set_resource_group_penalty(&mut self, penalty: crate::proto::resource_manager::Consumption) {
+        self.inner
+            .context
+            .get_or_insert_with(Default::default)
+            .resource_control_context
+            .get_or_insert_with(Default::default)
+            .penalty = Some(penalty);
+    }
+
     fn set_override_priority_if_unset(&mut self, priority: u64) {
         if priority == 0 {
             return;
