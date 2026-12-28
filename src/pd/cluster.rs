@@ -314,6 +314,25 @@ impl Cluster {
         Ok(resp.group)
     }
 
+    // go: pd/client pd.client.tryResourceManagerConnect L2 (one attempt)
+    /// Opens a stream for token requests by sending `request`; returns it with the answer. (PD
+    /// answers the call only when it has the first request.)
+    pub(super) async fn open_token_stream(
+        &self,
+        request: resource_manager::TokenBucketsRequest,
+    ) -> Result<(TokenStream, Vec<resource_manager::TokenBucketResponse>)> {
+        let (requests, rx) = futures::channel::mpsc::unbounded();
+        let _ = requests.unbounded_send(request);
+        let mut client = self.resource_manager_client.clone();
+        let responses = client.acquire_token_buckets(rx).await?.into_inner();
+        let mut stream = TokenStream {
+            requests,
+            responses,
+        };
+        let response = stream.receive().await?;
+        Ok((stream, response))
+    }
+
     // go: pd/client pd.client.Get L2
     pub async fn meta_storage_get(
         &self,
@@ -404,6 +423,39 @@ impl Cluster {
             .keyspace
             .ok_or_else(|| Error::KeyspaceNotFound(keyspace.to_owned()))?;
         Ok(keyspace)
+    }
+}
+
+/// An open `AcquireTokenBuckets` stream. It carries one request at a time.
+pub(super) struct TokenStream {
+    requests: futures::channel::mpsc::UnboundedSender<resource_manager::TokenBucketsRequest>,
+    responses: tonic::Streaming<resource_manager::TokenBucketsResponse>,
+}
+
+impl TokenStream {
+    // go: pd/client pd.client.processTokenRequests L2 (an error in the answer ends the request; in Go it hangs)
+    pub async fn exchange(
+        &mut self,
+        request: resource_manager::TokenBucketsRequest,
+    ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+        // If the stream has ended, `receive` tells why.
+        let _ = self.requests.unbounded_send(request);
+        self.receive().await
+    }
+
+    async fn receive(&mut self) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+        let Some(response) = self.responses.message().await? else {
+            return Err(Error::PdClientError(
+                "[resource_manager] token stream is closed".to_owned(),
+            ));
+        };
+        match response.error {
+            Some(err) => Err(Error::PdClientError(format!(
+                "[resource_manager] {}",
+                err.message
+            ))),
+            None => Ok(response.responses),
+        }
     }
 }
 

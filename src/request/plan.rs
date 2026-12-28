@@ -2,7 +2,6 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_recursion::async_recursion;
 use async_trait::async_trait;
@@ -233,7 +232,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     async fn execute(&self) -> Result<Self::Result> {
         // go: client-go locate.RegionRequestSender.trySend L2
-        let _store_token = match &self.store_limiter {
+        let store_token = match &self.store_limiter {
             Some(limiter) if self.target_store_id != 0 => limiter.acquire_if_enabled(
                 self.target_store_id,
                 self.target_addr.as_deref().unwrap_or(""),
@@ -255,10 +254,11 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         });
 
         // Client-side resource control pre-RPC hook (client-go `interceptedClient.SendRequest`,
-        // `client_interceptor.go:48-66`): computes base RU cost, validates resource group, and fills
-        // `override_priority` when currently unset (`0`).
-        let mut rc_active: Option<(Arc<crate::ResourceGroupController>, bool)> = None;
-        let mut rc_override_priority: u64 = 0;
+        // `client_interceptor.go:48-66`): charges the base RU cost to the resource group, waiting for
+        // tokens if it has none left, and fills `penalty` and `override_priority` when currently
+        // unset (`0`).
+        let mut rc_active: Option<(Arc<crate::ResourceGroupController>, crate::RequestCharge)> =
+            None;
         let ru_details = if let Some(controller) = &self.resource_control {
             let ctx = self.request.kvrpc_context();
             let rg_name = ctx
@@ -267,22 +267,24 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             let req_source = ctx.map_or("", |c| c.request_source.as_str());
             let (is_write, write_bytes) =
                 crate::resource_control::request_write_info(&self.request);
-            if let Some((consumption, priority)) = controller
+            if let Some(charge) = controller
                 .on_request(
                     rg_name,
                     req_source,
-                    is_write,
-                    write_bytes,
-                    self.replica_number.max(1),
+                    crate::RequestInfo {
+                        is_write,
+                        write_bytes,
+                        replica_number: self.replica_number.max(1),
+                        store_id: self.target_store_id,
+                    },
                 )
                 .await?
             {
-                rc_override_priority = u64::from(priority);
                 let details = crate::resource_control::current_ru_details();
                 if let Some(d) = &details {
-                    d.update(&consumption, Duration::ZERO);
+                    d.update(&charge.consumption, charge.wait_duration);
                 }
-                rc_active = Some((Arc::clone(controller), is_write));
+                rc_active = Some((Arc::clone(controller), charge));
                 details
             } else {
                 None
@@ -291,14 +293,8 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             None
         };
 
-        let need_rc_priority = rc_override_priority != 0
-            && self
-                .request
-                .kvrpc_context()
-                .and_then(|c| c.resource_control_context.as_ref())
-                .is_none_or(|rc| rc.override_priority == 0);
         let changed;
-        let request = if clear_replica_read || source_stmt.is_some() || need_rc_priority {
+        let request = if clear_replica_read || source_stmt.is_some() || rc_active.is_some() {
             let mut request = self.request.clone();
             if clear_replica_read {
                 request.clear_replica_read();
@@ -306,8 +302,9 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             if let Some(info) = source_stmt {
                 request.set_source_stmt(info.connection_id, &info.session_alias);
             }
-            if need_rc_priority {
-                request.set_override_priority_if_unset(rc_override_priority);
+            if let Some((_, charge)) = &rc_active {
+                request.set_override_priority_if_unset(u64::from(charge.priority));
+                request.set_resource_group_penalty(charge.penalty.into());
             }
             changed = request;
             &changed
@@ -331,26 +328,40 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         } else {
             (kv_client.dispatch(request).await, None)
         };
-        drop(_store_token);
-        let result = stats.done(result);
-        if let Some(lost_replies) = &self.lost_replies {
-            lost_replies.record(request.as_any(), &result);
-        }
-        if let (Some((controller, is_write)), Ok(resp)) = (rc_active, &result) {
-            let (read_bytes, kv_cpu) =
-                crate::resource_control::extract_response_info(resp.as_ref());
-            let consumption = controller.on_response(is_write, read_bytes, kv_cpu);
-            if let Some(d) = &ru_details {
-                d.update(&consumption, Duration::ZERO);
+        let result: Result<Req::Response> = {
+            let result = stats.done(result);
+            if let Some(lost_replies) = &self.lost_replies {
+                lost_replies.record(request.as_any(), &result);
+            }
+            result.map(|r| {
+                *r.downcast()
+                    .expect("Downcast failed: request and response type mismatch")
+            })
+        };
+        let response_info = result
+            .as_ref()
+            .ok()
+            .map(|r| crate::resource_control::extract_response_info(r));
+        let mut refused = None;
+        if let (Some((controller, charge)), Some((read_bytes, kv_cpu))) = (rc_active, response_info)
+        {
+            match controller.on_response(&charge, read_bytes, kv_cpu).await {
+                Ok((consumption, waited)) => {
+                    if let Some(d) = &ru_details {
+                        d.update(&consumption, waited);
+                    }
+                }
+                Err(err) => refused = Some(err),
             }
         }
+        drop(store_token);
         if let (Some(observer), Some((start, duration, batch_receive))) =
             (&self.rpc_trace_observer, trace_timing)
         {
             let exec_details_v2 = result
                 .as_ref()
                 .ok()
-                .and_then(|r| crate::util::exec_details::extract_exec_details_v2(r.as_ref()));
+                .and_then(|r| crate::util::exec_details::extract_exec_details_v2(r));
             let send_seq = if self.trace_send_seq != 0 {
                 self.trace_send_seq
             } else {
@@ -369,10 +380,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             };
             observer.observe(&event);
         }
-        result.map(|r| {
-            *r.downcast()
-                .expect("Downcast failed: request and response type mismatch")
-        })
+        if let Some(err) = refused {
+            return Err(err);
+        }
+        result
     }
 }
 
@@ -6397,9 +6408,8 @@ mod test {
             ) -> Result<Option<resource_manager::ResourceGroup>> {
                 Ok(
                     (name == "default").then(|| resource_manager::ResourceGroup {
-                        name: "default".to_owned(),
                         priority: 8,
-                        ..Default::default()
+                        ..crate::resource_control::unlimited_group("default")
                     }),
                 )
             }
@@ -6418,6 +6428,13 @@ mod test {
                 _prev_kv: bool,
             ) -> Result<crate::MetaStorageWatchStream> {
                 unreachable!()
+            }
+
+            async fn acquire_token_buckets(
+                &self,
+                _request: resource_manager::TokenBucketsRequest,
+            ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+                Ok(Vec::new())
             }
         }
 
@@ -6507,9 +6524,8 @@ mod test {
             ) -> Result<Option<resource_manager::ResourceGroup>> {
                 Ok(
                     (name == "default").then(|| resource_manager::ResourceGroup {
-                        name: "default".to_owned(),
                         priority: 8,
-                        ..Default::default()
+                        ..crate::resource_control::unlimited_group("default")
                     }),
                 )
             }
@@ -6528,6 +6544,13 @@ mod test {
                 _prev_kv: bool,
             ) -> Result<crate::MetaStorageWatchStream> {
                 unreachable!()
+            }
+
+            async fn acquire_token_buckets(
+                &self,
+                _request: resource_manager::TokenBucketsRequest,
+            ) -> Result<Vec<resource_manager::TokenBucketResponse>> {
+                Ok(Vec::new())
             }
         }
 

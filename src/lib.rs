@@ -192,6 +192,10 @@ pub use crate::resource_control::KvCalculator;
 #[doc(inline)]
 pub use crate::resource_control::MetaStorageWatchStream;
 #[doc(inline)]
+pub use crate::resource_control::RequestCharge;
+#[doc(inline)]
+pub use crate::resource_control::RequestInfo;
+#[doc(inline)]
 pub use crate::resource_control::RequestUnitConfig;
 #[doc(inline)]
 pub use crate::resource_control::ResourceGroupController;
